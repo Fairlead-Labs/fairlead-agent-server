@@ -158,6 +158,28 @@ describe("the entry point", () => {
     expect(output).not.toContain(CANARY);
   });
 
+  it("IM3: INSTANCE_MODEL_KEYS names the installation's keys, read at the start and never echoed", async () => {
+    const keys = { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "anthropic-eu", env: "INSTANCE_KEY_ANTHROPIC" }]), INSTANCE_KEY_ANTHROPIC: `sk-${CANARY}` };
+    const { output } = await start({ ...PORTABLE, ...keys });
+    expect(output).toContain("fairlead-agent-server listening on port");
+    expect(output).toContain("instance model keys: anthropic-eu");
+    expect(output).not.toContain(CANARY);
+    expect((await start(PORTABLE)).output).toContain("instance model keys: none");
+  });
+
+  it.each([
+    ["not JSON", { INSTANCE_MODEL_KEYS: `{${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
+    ["a bad name", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "Has Space", env: "INSTANCE_KEY_A" }]), INSTANCE_KEY_A: `sk-${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
+    ["a name twice", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "a", env: "INSTANCE_KEY_A" }, { name: "a", env: "INSTANCE_KEY_A" }]), INSTANCE_KEY_A: `sk-${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
+    ["an unset variable", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "a", env: "INSTANCE_KEY_MISSING" }]) }, "INSTANCE_KEY_MISSING is required"],
+    ["a bad identity", { INSTANCE_IDENTITY: "aws" }, "INSTANCE_IDENTITY must be google"],
+  ])("negative (IM3): %s stops the start, naming the variable and never a value", async (_case, env, message) => {
+    const { code, output } = await start({ ...PORTABLE, ...env });
+    expect(code).toBe(1);
+    expect(output).toContain(message);
+    expect(output).not.toContain(CANARY);
+  });
+
   it("DL4: ACCOUNT_DELETION_* name the sign-in service's identity at POST /users/deleted; one of the three alone stops the start", async () => {
     const deletion = { ACCOUNT_DELETION_ISSUER: "https://accounts.example.test", ACCOUNT_DELETION_AUDIENCE: "https://agents.example.test/users/deleted", ACCOUNT_DELETION_SUBJECT: "sign-in@example.test" };
     expect((await start({ ...PORTABLE, ...deletion })).output).toContain("deleted accounts told by tokens of https://accounts.example.test");

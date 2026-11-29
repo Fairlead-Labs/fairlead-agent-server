@@ -15,6 +15,7 @@ import {
   type WorkEvent,
 } from "../../src/index.js";
 import { createDirectory, type Directory } from "../../src/directory/index.js";
+import { PostgresInstanceModelStore } from "../../src/instance-models.js";
 import { startFakeAnthropic, startFakeMcp, type FakeAnthropic, type FakeMcp, type FakeTool } from "../../src/testing/index.js";
 import { database, newAgent, newProfile, sealerFor } from "./db.js";
 
@@ -63,6 +64,8 @@ export interface World {
   store: PostgresRunStore;
   agents: PostgresAgentStore;
   connections: PostgresConnectionStore;
+  /** The installation's models; the key `anthropic` is the fake's. */
+  instanceModels: PostgresInstanceModelStore;
   sealer: ReturnType<typeof sealerFor>;
   anthropic: FakeAnthropic;
   host: FakeMcp;
@@ -91,6 +94,7 @@ export async function startWorld(): Promise<World> {
   world.agents = new PostgresAgentStore(db);
   world.connections = new PostgresConnectionStore(db);
   world.sealer = sealerFor(db);
+  world.instanceModels = new PostgresInstanceModelStore(db);
   world.anthropic = await startFakeAnthropic();
   world.hostTools = [];
   world.host = await startFakeMcp({ tools: world.hostTools, auth: { token: HOST_TOKEN } });
@@ -104,6 +108,7 @@ export async function startWorld(): Promise<World> {
     sealer: world.sealer,
     tools,
     identity: noIdentity,
+    instance: { models: world.instanceModels, keys: new Map([["anthropic", world.anthropic.apiKey]]) },
     notifier,
     now,
     client: (choice, context) => createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: world.anthropic.url } : choice.target, context),

@@ -130,9 +130,17 @@ export interface Step {
   at: string;
   tool: string | null;
   toolCallId: string | null;
+  /** Every input token of a model call, cache reads and writes included. */
   inputTokens: number;
   outputTokens: number;
+  cachedRead: number;
+  cacheWrite: number;
+  /** An instance model's call (requirement 0006): its model and cost in micro-euros; null on a team's own account. */
+  instanceModelId: string | null;
+  costMicros: number | null;
 }
+/** A step as stored: the cache tokens, model and cost only for a model call. */
+export type NewStep = Omit<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros"> & Partial<Pick<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros">>;
 
 export interface Question {
   id: string;
@@ -160,7 +168,14 @@ export interface UsageRow {
   runs: number;
   inputTokens: number;
   outputTokens: number;
+  cachedReadTokens: number;
+  cacheWriteTokens: number;
+  /** Instance models' calls only (requirement 0006). */
+  costMicros: number;
+  /** The instance model the row counts; null for the team's own accounts (and for sessions and runs). */
+  instanceModelId: string | null;
 }
+export type UsageDelta = Partial<Pick<UsageRow, "sessions" | "runs" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros">>;
 
 export type SessionChanges = Partial<Pick<Session, "state" | "closeReason" | "ownerUserIds" | "updatedAt" | "lastActivityAt" | "closedAt">>;
 export type RunChanges = Partial<
@@ -222,7 +237,7 @@ export interface TeamRunStore {
   claim(id: string, now: Date): Promise<Run | undefined>;
 
   /** Stored before the next; a step's number is unique in its run. */
-  insertStep(step: Step): Promise<void>;
+  insertStep(step: NewStep): Promise<void>;
   listSteps(runId: string): Promise<Step[]>;
 
   insertQuestion(question: Question): Promise<void>;
@@ -231,7 +246,8 @@ export interface TeamRunStore {
   updateQuestion(id: string, version: number, changes: QuestionChanges): Promise<Question | undefined>;
 
   /** Adds to the day's counters of an agent and user. */
-  addUsage(day: string, agentId: string, userId: string | null, delta: Partial<Omit<UsageRow, "day" | "agentId" | "userId">>): Promise<void>;
+  /** Added to the day's row of the agent, user and instance model (none: the team's own account). */
+  addUsage(day: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId?: string | null): Promise<void>;
   listUsage(from: string, to: string): Promise<UsageRow[]>;
 
   /** Drops transcripts, summaries, results and delivered triggers' bodies of runs ended before `before`; answers how many runs. */
@@ -657,12 +673,12 @@ class PostgresTeamRunStore implements TeamRunStore {
     });
   }
 
-  async insertStep(step: Step) {
+  async insertStep(step: NewStep) {
     await this.tx((tx) =>
       tx.query(
-        `INSERT INTO steps (id, team_id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [step.id, this.teamId, step.runId, step.n, step.kind, step.at, step.tool, step.toolCallId, step.inputTokens, step.outputTokens],
+        `INSERT INTO steps (id, team_id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        [step.id, this.teamId, step.runId, step.n, step.kind, step.at, step.tool, step.toolCallId, step.inputTokens, step.outputTokens, step.cachedRead ?? 0, step.cacheWrite ?? 0, step.instanceModelId ?? null, step.costMicros ?? null],
       ),
     );
   }
@@ -670,7 +686,7 @@ class PostgresTeamRunStore implements TeamRunStore {
   async listSteps(runId: string) {
     if (!UUID.test(runId)) return [];
     const { rows } = await this.tx((tx) =>
-      tx.query<Row>("SELECT id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens FROM steps WHERE team_id = $1 AND run_id = $2 ORDER BY n", [this.teamId, runId]),
+      tx.query<Row>("SELECT id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros FROM steps WHERE team_id = $1 AND run_id = $2 ORDER BY n", [this.teamId, runId]),
     );
     return rows.map((row) => ({
       id: row["id"] as string,
@@ -682,6 +698,10 @@ class PostgresTeamRunStore implements TeamRunStore {
       toolCallId: (row["tool_call_id"] as string | null) ?? null,
       inputTokens: Number(row["input_tokens"]),
       outputTokens: Number(row["output_tokens"]),
+      cachedRead: Number(row["cached_read"]),
+      cacheWrite: Number(row["cache_write"]),
+      instanceModelId: (row["instance_model_id"] as string | null) ?? null,
+      costMicros: row["cost_micros"] === null ? null : Number(row["cost_micros"]),
     }));
   }
 
@@ -727,13 +747,29 @@ class PostgresTeamRunStore implements TeamRunStore {
     return this.update("questions", QUESTION_COLUMNS, QUESTION_FIELDS, questionOf, id, version, changes);
   }
 
-  async addUsage(on: string, agentId: string, userId: string | null, delta: Partial<Omit<UsageRow, "day" | "agentId" | "userId">>) {
+  async addUsage(on: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId: string | null = null) {
     await this.tx((tx) =>
       tx.query(
-        `INSERT INTO usage (team_id, day, agent_id, user_id, sessions, runs, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (team_id, day, agent_id, user_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
-           input_tokens = usage.input_tokens + EXCLUDED.input_tokens, output_tokens = usage.output_tokens + EXCLUDED.output_tokens`,
-        [this.teamId, on, agentId, userId ?? "", delta.sessions ?? 0, delta.runs ?? 0, delta.inputTokens ?? 0, delta.outputTokens ?? 0],
+        `INSERT INTO usage (team_id, day, agent_id, user_id, instance_model_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (team_id, day, agent_id, user_id, instance_model_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
+           input_tokens = usage.input_tokens + EXCLUDED.input_tokens, output_tokens = usage.output_tokens + EXCLUDED.output_tokens,
+           cached_read_tokens = usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
+           cost_micros = usage.cost_micros + EXCLUDED.cost_micros`,
+        [
+          this.teamId,
+          on,
+          agentId,
+          userId ?? "",
+          instanceModelId ?? "",
+          delta.sessions ?? 0,
+          delta.runs ?? 0,
+          delta.inputTokens ?? 0,
+          delta.outputTokens ?? 0,
+          delta.cachedReadTokens ?? 0,
+          delta.cacheWriteTokens ?? 0,
+          delta.costMicros ?? 0,
+        ],
       ),
     );
   }
@@ -741,7 +777,7 @@ class PostgresTeamRunStore implements TeamRunStore {
   async listUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        "SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens FROM usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id",
+        "SELECT day, agent_id, user_id, instance_model_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id",
         [this.teamId, from, to],
       ),
     );
@@ -753,6 +789,10 @@ class PostgresTeamRunStore implements TeamRunStore {
       runs: Number(row["runs"]),
       inputTokens: Number(row["input_tokens"]),
       outputTokens: Number(row["output_tokens"]),
+      cachedReadTokens: Number(row["cached_read_tokens"]),
+      cacheWriteTokens: Number(row["cache_write_tokens"]),
+      costMicros: Number(row["cost_micros"]),
+      instanceModelId: (row["instance_model_id"] as string) || null,
     }));
   }
 

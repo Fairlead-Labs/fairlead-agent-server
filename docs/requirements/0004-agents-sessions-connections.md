@@ -81,7 +81,9 @@
   only ever found in its own team, so no agent uses another team's.
   (A vendor's app subscription is
   not API access; a profile needs an API address and key, or a cloud
-  account of the space.)
+  account of the space.) A profile may instead name one of the
+  installation's instance models, with no key of its own
+  ([requirement 0006](0006-instance-models-and-credit.md)).
 
 ## Sessions
 
@@ -213,8 +215,10 @@ uses, never its sessions.
 
 ## Usage and budgets
 
-The server records sessions, runs and model tokens per day, team, agent and
-the user a session was started for, and offers them through the API to the
+The server records sessions, runs and model tokens (cache reads and writes
+apart) per day, team, agent, the user a session was started for and, for
+instance models, the model with the calls' cost
+([requirement 0006](0006-instance-models-and-credit.md)), and offers them through the API to the
 team's admins; an installation admin sees each team's totals. Limits per team, per agent and per user, which the server
 then enforces (at a limit no new run starts, and the session says why), come
 next. The safety limits in code (steps, time, delegation depth) are not

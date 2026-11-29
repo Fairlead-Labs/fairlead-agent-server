@@ -112,6 +112,9 @@
      bill.
    - No token budget in the server: the provider's own spend limit is the
      money cap, and limits per run and per task bound a runaway run.
+     (Amended by [ADR 0007](0007-instance-models-and-credit.md): an
+     installation's own instance models are priced per call and paid from
+     a team's credit.)
 
 ## Rejected alternatives
 
