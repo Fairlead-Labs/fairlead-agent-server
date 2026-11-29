@@ -9,7 +9,8 @@ import type { Effort, ModelTarget } from "./model/index.js";
  * team's own identity reaches it, `TeamIdentity`).
  */
 
-export const PROFILE_PROVIDERS = ["claude-api", "vertex", "bedrock", "openai", "azure-openai"] as const;
+/** `instance`: one of the installation's own models (requirement 0006), paid from the team's credit. */
+export const PROFILE_PROVIDERS = ["claude-api", "vertex", "bedrock", "openai", "azure-openai", "instance"] as const;
 export type ProfileProvider = (typeof PROFILE_PROVIDERS)[number];
 
 /** What a profile holds besides its key. Fields a provider does not use are null. */
@@ -31,6 +32,8 @@ export interface ProfileSettings {
   /** Azure OpenAI by federation: the team's Entra tenant and app; null with an API key. */
   tenantId: string | null;
   clientId: string | null;
+  /** Provider `instance`: the instance model; null otherwise. */
+  instanceModelId: string | null;
 }
 
 export interface Profile extends ProfileSettings {
@@ -43,7 +46,7 @@ export interface Profile extends ProfileSettings {
   version: number;
 }
 
-/** The runner's target for a profile, its API key opened. */
+/** The runner's target for a profile, its API key opened; an instance model's is the runner's to build (`instanceTargetOf`). */
 export function modelTargetOf(profile: ProfileSettings, apiKey: string | undefined): ModelTarget | undefined {
   switch (profile.provider) {
     case "claude-api":
@@ -54,6 +57,8 @@ export function modelTargetOf(profile: ProfileSettings, apiKey: string | undefin
       return profile.project && profile.region ? { provider: "vertex", model: profile.model, project: profile.project, region: profile.region } : undefined;
     case "bedrock":
       return profile.region && profile.roleArn ? { provider: "bedrock", model: profile.model, region: profile.region, roleArn: profile.roleArn } : undefined;
+    case "instance":
+      return undefined;
     case "azure-openai": {
       if (!profile.endpoint) return undefined;
       if (profile.tenantId && profile.clientId) return { provider: "azure-openai", model: profile.model, endpoint: profile.endpoint, auth: { tenantId: profile.tenantId, clientId: profile.clientId } };

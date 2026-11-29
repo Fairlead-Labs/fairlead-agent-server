@@ -59,6 +59,8 @@ export type ProfileChanges = Partial<Pick<Profile, keyof ProfileSettings | "apiK
 /** The agent's model, opened (an API key unsealed). */
 export interface ModelChoice {
   target: ModelTarget;
+  /** An instance model's run (requirement 0006): its calls are priced, and reach a cloud route as the installation. */
+  instanceModelId?: string;
   effort?: Effort;
   cacheTtl?: "5m" | "1h";
 }
@@ -114,8 +116,8 @@ const agentOf = (row: Row): Agent => ({
 });
 
 const settingsOf = (profile: ProfileSettings): ProfileSettings => {
-  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId } = profile;
-  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId };
+  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId } = profile;
+  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId: instanceModelId ?? null };
 };
 const profileOf = (row: Row): Profile => ({
   ...settingsOf(row["doc"] as ProfileSettings),

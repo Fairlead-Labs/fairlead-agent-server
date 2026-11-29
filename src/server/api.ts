@@ -8,6 +8,7 @@ import { isSecureUrl } from "../google.js";
 import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
+import { INSTANCE_PROVIDERS, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { OPEN_RUN_STATES, type Question, type Run, type RunStore, type Session } from "../store.js";
 import { WorkError, type Work } from "../work.js";
@@ -35,6 +36,8 @@ export interface ApiDependencies {
   sealer: TeamSealer;
   work: Work;
   senders: TriggerSenders;
+  /** The installation's models (requirement 0006) and the names of its configured keys (never their values). */
+  instance?: { models: PostgresInstanceModelStore; keyNames: readonly string[] };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
   /** This server's public address, for the OAuth callback and its client ID metadata document. */
@@ -93,10 +96,19 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   check(PROFILE_PROVIDERS.includes(provider));
   const effort = "effort" in given ? given["effort"] : (base?.effort ?? null);
   check(effort === null || ["low", "medium", "high", "xhigh", "max"].includes(effort as string));
-  const cacheWindow = "cacheWindow" in given ? given["cacheWindow"] : (base?.cacheWindow ?? null);
-  check(cacheWindow === null || cacheWindow === "5m" || cacheWindow === "1h");
   const name = "name" in given ? given["name"] : base?.name;
   check(NAME(name));
+  if (provider === "instance") {
+    // An instance model's profile holds its name and effort only (requirement 0006): the route is the installation's.
+    for (const key of ["apiKey", "region", "project", "roleArn", "endpoint", "tenantId", "clientId", "cacheWindow"]) check(given[key] === undefined || given[key] === null);
+    const instanceModelId = given["instanceModelId"] ?? base?.instanceModelId;
+    check(typeof instanceModelId === "string" && UUID.test(instanceModelId));
+    const none = { region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null };
+    return { name: (name as string).trim(), provider, model: base?.model ?? "", effort: effort as ProfileSettings["effort"], cacheWindow: null, ...none, instanceModelId: instanceModelId as string };
+  }
+  check(given["instanceModelId"] === undefined || given["instanceModelId"] === null);
+  const cacheWindow = "cacheWindow" in given ? given["cacheWindow"] : (base?.cacheWindow ?? null);
+  check(cacheWindow === null || cacheWindow === "5m" || cacheWindow === "1h");
   const model = text("model");
   check(model !== null);
   return {
@@ -111,7 +123,34 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
     endpoint: text("endpoint"),
     tenantId: text("tenantId"),
     clientId: text("clientId"),
+    instanceModelId: null,
   };
+}
+
+const MICROS = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 1e12;
+function priceOf(given: Json): Price {
+  for (const key of ["input", "cacheRead", "cacheWrite", "output"]) check(MICROS(given[key]));
+  return { input: given["input"] as number, cacheRead: given["cacheRead"] as number, cacheWrite: given["cacheWrite"] as number, output: given["output"] as number };
+}
+
+/** A new instance model's settings: a key route names a configured key, Vertex AI a project and location; the cache window is the Anthropic routes'. */
+function instanceSettingsOf(given: Json, keyNames: readonly string[]): InstanceModelSettings {
+  const provider = given["provider"] as InstanceModelSettings["provider"];
+  check(NAME(given["name"]) && INSTANCE_PROVIDERS.includes(provider) && WORD(given["model"]));
+  const optional = (key: string) => {
+    if (given[key] === undefined || given[key] === null) return null;
+    check(WORD(given[key]));
+    return given[key] as string;
+  };
+  const [keyName, region, project] = [optional("keyName"), optional("region"), optional("project")];
+  const effort = given["effort"] ?? null;
+  check(effort === null || ["low", "medium", "high", "xhigh", "max"].includes(effort as string));
+  const cacheWindow = given["cacheWindow"] ?? (provider === "openai" ? null : "5m");
+  if (provider === "vertex") check(keyName === null && project !== null && region !== null && (cacheWindow === "5m" || cacheWindow === "1h"));
+  else check(keyName !== null && keyNames.includes(keyName) && project === null);
+  if (provider === "claude-api") check(region === null && (cacheWindow === "5m" || cacheWindow === "1h"));
+  if (provider === "openai") check((region === null || region === "eu") && cacheWindow === null);
+  return { name: (given["name"] as string).trim(), provider, model: given["model"] as string, keyName, region, project, effort: effort as InstanceModelSettings["effort"], cacheWindow: cacheWindow as InstanceModelSettings["cacheWindow"] };
 }
 
 const agentView = (a: Agent) => ({
@@ -134,6 +173,8 @@ const agentView = (a: Agent) => ({
   version: a.version,
 });
 
+/** An instance model as a team sees it: never its key's name. */
+const instanceModelView = ({ keyName: _key, retiredAt: _retired, version: _version, ...rest }: InstanceModel) => rest;
 const profileView = ({ apiKey, teamId: _team, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
 const connectionView = ({ teamId: _team, oauthClient, ...rest }: Connection) => ({ ...rest, oauthClientId: oauthClient?.clientId ?? null });
 const credentialView = (c: AgentCredential, name: string | undefined) => ({ connectionId: c.connectionId, connection: name ?? null, kind: c.kind, state: c.state, scope: c.scope, updatedAt: c.updatedAt });
@@ -461,17 +502,26 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return given["apiKey"] === null ? null : sealer.seal(teamOf(c), "model-key", given["apiKey"] as string);
   };
 
+  /** A profile on an instance model names a live one, whose model it shows (requirement 0006); kept as it was when the profile already named it. */
+  const withInstanceModel = async (settings: ProfileSettings, base?: Profile): Promise<ProfileSettings> => {
+    if (settings.provider !== "instance" || (base?.provider === "instance" && base.instanceModelId === settings.instanceModelId)) return settings;
+    const model = deps.instance ? await deps.instance.models.find(settings.instanceModelId!, now().toISOString()) : undefined;
+    check(model !== undefined && model.retiredAt === null);
+    return { ...settings, model: model!.model };
+  };
+
   app.post("/teams/:teamId/profiles", async (c) => {
     const role = await roleIn(c);
     if (!role) return notFound(c, "Team not found");
     const given = await body(c);
     if (role !== "admin") return forbidden(c, "Team admin required");
     const stamp = now().toISOString();
+    const settings = await withInstanceModel(profileFields(given));
     const profile: Profile = {
-      ...profileFields(given),
+      ...settings,
       id: randomUUID(),
       teamId: teamOf(c),
-      apiKey: (await apiKeyOf(c, given)) ?? null,
+      apiKey: settings.provider === "instance" ? null : ((await apiKeyOf(c, given)) ?? null),
       createdAt: stamp,
       updatedAt: stamp,
       version: 1,
@@ -485,9 +535,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (found.response) return found.response;
     const given = await body(c);
     check(Number.isInteger(given["version"]));
-    const apiKey = await apiKeyOf(c, given);
+    const settings = await withInstanceModel(profileFields(given, found.profile), found.profile);
+    const apiKey = settings.provider === "instance" ? null : await apiKeyOf(c, given);
     const next = await agents.forTeam(teamOf(c)).updateProfile(found.profile.id, given["version"] as number, {
-      ...profileFields(given, found.profile),
+      ...settings,
       ...(apiKey !== undefined ? { apiKey } : {}),
       updatedAt: now().toISOString(),
     });
@@ -800,6 +851,82 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(await questionView(teamOf(c), answered));
   });
 
+  // ---- instance models (requirement 0006): the installation's admins keep them; every signed-in user lists the live ones, never a key's name
+
+  const installationAdmin = (c: Context<Env>) => (c.get("caller").admin ? undefined : forbidden(c, "Installation admin required"));
+  const instanceModels = () => deps.instance?.models;
+  const instanceModelOf = async (c: Context<Env>) => {
+    const refused = installationAdmin(c);
+    if (refused) return { response: refused };
+    const model = await instanceModels()?.find(c.req.param("modelId")!, now().toISOString());
+    return model ? { model } : { response: notFound(c, "Instance model not found") };
+  };
+
+  app.get("/instance-models", async (c) => {
+    const models = instanceModels();
+    if (!models) return c.json({ instanceModels: [] });
+    if (c.get("caller").admin) return c.json({ instanceModels: await models.list({}, now().toISOString()) });
+    return c.json({ instanceModels: (await models.list({ live: true }, now().toISOString())).map(instanceModelView) });
+  });
+
+  app.post("/instance-models", async (c) => {
+    const refused = installationAdmin(c);
+    if (refused) return refused;
+    const given = await body(c);
+    if (!deps.instance) return c.json({ error: "No instance model keys configured" }, 409);
+    check(typeof given["price"] === "object" && given["price"] !== null);
+    const settings = instanceSettingsOf(given, deps.instance.keyNames);
+    return c.json(await deps.instance.models.create(settings, priceOf(given["price"] as Json), now().toISOString()), 201);
+  });
+
+  app.patch("/instance-models/:modelId", async (c) => {
+    const found = await instanceModelOf(c);
+    if (found.response) return found.response;
+    const given = await body(c);
+    check(Number.isInteger(given["version"]));
+    const changes: InstanceModelChanges = {};
+    if ("name" in given) {
+      check(NAME(given["name"]));
+      changes.name = (given["name"] as string).trim();
+    }
+    if ("effort" in given) {
+      check(given["effort"] === null || ["low", "medium", "high", "xhigh", "max"].includes(given["effort"] as string));
+      changes.effort = given["effort"] as InstanceModel["effort"];
+    }
+    if ("keyName" in given) {
+      check(found.model.provider !== "vertex" && typeof given["keyName"] === "string" && deps.instance!.keyNames.includes(given["keyName"]));
+      changes.keyName = given["keyName"] as string;
+    }
+    const next = await deps.instance!.models.update(found.model.id, given["version"] as number, changes, now().toISOString());
+    return next ? c.json(next) : c.json({ error: "Changed meanwhile" }, 409);
+  });
+
+  app.post("/instance-models/:modelId/retire", async (c) => {
+    const found = await instanceModelOf(c);
+    if (found.response) return found.response;
+    const retired = await deps.instance!.models.retire(found.model.id, now().toISOString());
+    return retired ? c.json(retired) : c.json({ error: "Already retired" }, 409);
+  });
+
+  app.get("/instance-models/:modelId/prices", async (c) => {
+    const found = await instanceModelOf(c);
+    if (found.response) return found.response;
+    return c.json({ prices: await deps.instance!.models.prices(found.model.id) });
+  });
+
+  app.post("/instance-models/:modelId/prices", async (c) => {
+    const found = await instanceModelOf(c);
+    if (found.response) return found.response;
+    const given = await body(c);
+    const stamp = now().toISOString();
+    const validFrom = given["validFrom"] ?? stamp;
+    check(typeof validFrom === "string" && !Number.isNaN(Date.parse(validFrom)) && Date.parse(validFrom) >= Date.parse(stamp));
+    const price = priceOf(given);
+    if ((await deps.instance!.models.prices(found.model.id)).some((row) => Date.parse(row.validFrom) === Date.parse(validFrom as string))) return c.json({ error: "A price starts then already" }, 409);
+    await deps.instance!.models.addPrice(found.model.id, price, new Date(validFrom as string).toISOString());
+    return c.json({ prices: await deps.instance!.models.prices(found.model.id) }, 201);
+  });
+
   // ---- usage: the team's admins; an installation admin sees each team's totals only
 
   const range = (c: Context<Env>) => {
@@ -823,8 +950,19 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const teams = [];
     for (const team of await directory.allTeams()) {
       const rows = await store.forTeam(team.id).listUsage(from, to);
-      const sum = (key: "sessions" | "runs" | "inputTokens" | "outputTokens") => rows.reduce((total, row) => total + row[key], 0);
-      teams.push({ teamId: team.id, name: team.name, kind: team.kind, sessions: sum("sessions"), runs: sum("runs"), inputTokens: sum("inputTokens"), outputTokens: sum("outputTokens") });
+      const sum = (key: "sessions" | "runs" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros") => rows.reduce((total, row) => total + row[key], 0);
+      teams.push({
+        teamId: team.id,
+        name: team.name,
+        kind: team.kind,
+        sessions: sum("sessions"),
+        runs: sum("runs"),
+        inputTokens: sum("inputTokens"),
+        outputTokens: sum("outputTokens"),
+        cachedReadTokens: sum("cachedReadTokens"),
+        cacheWriteTokens: sum("cacheWriteTokens"),
+        costMicros: sum("costMicros"),
+      });
     }
     return c.json({ from, to, teams });
   });

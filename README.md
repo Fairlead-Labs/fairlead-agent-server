@@ -1,7 +1,8 @@
 # Fairlead agent server (working name)
 
 A multi-team agent server. One installation hosts agents for many teams;
-each team brings its own model account and its own tool connections. The
+each team brings its own model account (or uses the installation's
+instance models) and its own tool connections. The
 server works each piece of work as a session with named owners, in short
 runs that park in Postgres while they wait, and it asks the owners when it
 needs a decision. Tools come only over MCP, apart from a short fixed list
@@ -25,6 +26,7 @@ built yet*).
 | `src/tools.ts`, `src/connections.ts` | A run's tools: the host's and the team's own connections with each agent's credential, renewed when refused |
 | `src/store.ts`, `src/runs.ts` | Sessions, runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
+| `src/instance-models.ts` | The installation's own models and their prices, the cost of a call |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
@@ -51,7 +53,9 @@ runtime and Postgres, no particular cloud.
 
 - **Coordinators**, delegation and a project memory
   ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)).
-- **Usage limits** per team, agent and user (usage is recorded).
+- **Credit** for instance models and usage limits per team, agent and user
+  (usage and the cost of instance models' calls are recorded;
+  [requirement 0006](docs/requirements/0006-instance-models-and-credit.md)).
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
   outbox for webhook events.
@@ -66,6 +70,7 @@ Requirements (what it does, with criteria mapped to tests):
 - [0003 The directory](docs/requirements/0003-directory.md)
 - [0004 Agents, sessions and connections](docs/requirements/0004-agents-sessions-connections.md)
 - [0005 Coordinators and the project memory](docs/requirements/0005-coordinators-and-memory.md)
+- [0006 Instance models and credit](docs/requirements/0006-instance-models-and-credit.md)
 
 Decisions:
 
@@ -75,6 +80,7 @@ Decisions:
 - [ADR 0004 Open protocols for held actions, run states and MCP](docs/adr/0004-open-protocols.md)
 - [ADR 0005 Coordinators, summaries and a project memory](docs/adr/0005-coordinators-summaries-memory.md)
 - [ADR 0006 A host trusted for every team](docs/adr/0006-the-host.md)
+- [ADR 0007 Instance models paid from a team's credit](docs/adr/0007-instance-models-and-credit.md)
 
 Also: [configuration](docs/configuration.md) and the
 [behaviour evaluation](docs/eval.md).

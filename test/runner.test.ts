@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createScheduler, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
-import { newAgent } from "./support/db.js";
+import { newAgent, newProfile } from "./support/db.js";
 import { call, MODEL, say, sentTo, startWorld, type World } from "./support/world.js";
 
 /**
@@ -577,5 +577,69 @@ describe("closing after a run and the cap of active sessions (requirement 0004)"
     w.anthropic.script(say("Done B."), say("Summary B."));
     await Promise.all(await woken.tick());
     expect(await lastRun(teamId, waiting.sessionId)).toMatchObject({ state: "completed" });
+  });
+});
+
+describe("instance models and the cost of every call (requirement 0006)", () => {
+  const PRICE = { input: 2_760_000, cacheRead: 276_000, cacheWrite: 3_450_000, output: 13_800_000 };
+  const SETTINGS = { name: "Claude Sonnet", provider: "claude-api" as const, model: MODEL, keyName: "anthropic", region: null, project: null, effort: null, cacheWindow: "5m" as const };
+  /** A team whose agent's profile is on a new instance model. */
+  async function onInstance() {
+    const model = await w.instanceModels.create(SETTINGS, PRICE, w.at.toISOString());
+    const { teamId, agent } = await w.team();
+    const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
+    await w.agents.forTeam(teamId).insertProfile(profile);
+    const current = (await w.agents.forTeam(teamId).findAgent(agent.id))!;
+    await w.agents.forTeam(teamId).updateAgent(agent.id, current.version, { profileId: profile.id });
+    return { teamId, agent, model };
+  }
+  // `say`'s usage: 10 uncached input tokens, the rest written to the cache.
+  const cost = (input: number, output: number, price = PRICE) => Math.ceil((10 * price.input + (input - 10) * price.cacheWrite + output * price.output) / 1_000_000);
+
+  it("IM6: a run on an instance model calls it with the installation's key; each step carries its cache tokens, the model and its exact cost; usage sums them per model; a price changed later costs the next call more", async () => {
+    const { teamId, agent, model } = await onInstance();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(say("Done.", { input: 2_000, output: 40 }), say("Summary.", { input: 2_100, output: 30 }));
+    await w.tick();
+    const run = await lastRun(teamId, sessionId);
+    expect(run).toMatchObject({ state: "completed", stopReason: "final" });
+    expect(w.anthropic.requests.every((r) => r.headers["x-api-key"] === w.anthropic.apiKey)).toBe(true);
+    const steps = await w.store.forTeam(teamId).listSteps(run.id);
+    expect(steps).toEqual([
+      expect.objectContaining({ kind: "model", inputTokens: 2_000, cachedRead: 0, cacheWrite: 1_990, outputTokens: 40, instanceModelId: model.id, costMicros: cost(2_000, 40) }),
+      expect.objectContaining({ kind: "summary", inputTokens: 2_100, cacheWrite: 2_090, outputTokens: 30, instanceModelId: model.id, costMicros: cost(2_100, 30) }),
+    ]);
+    const usage = await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30");
+    expect(usage.find((row) => row.instanceModelId === model.id)).toMatchObject({ inputTokens: 4_100, cacheWriteTokens: 4_080, outputTokens: 70, costMicros: cost(2_000, 40) + cost(2_100, 30) });
+
+    // A dearer price from now on: the next call costs more, the earlier steps the same.
+    const dearer = { ...PRICE, output: PRICE.output * 3 };
+    w.advance(MINUTE);
+    await w.instanceModels.addPrice(model.id, dearer, w.at.toISOString());
+    await hostTrigger(teamId, agent.id, { task: "Again" }, randomUUID(), sessionId);
+    w.anthropic.script(say("Done again.", { input: 2_000, output: 40 }), say("Summary.", { input: 2_100, output: 30 }));
+    await w.tick();
+    const next = await lastRun(teamId, sessionId);
+    expect((await w.store.forTeam(teamId).listSteps(next.id))[0]).toMatchObject({ costMicros: cost(2_000, 40, dearer) });
+    expect((await w.store.forTeam(teamId).listSteps(run.id))[0]).toMatchObject({ costMicros: cost(2_000, 40) });
+  });
+
+  it("negative (IM7): a run on a retired instance model fails `model-retired` without a model call", async () => {
+    const { teamId, agent, model } = await onInstance();
+    await w.instanceModels.retire(model.id, w.at.toISOString());
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "model-retired" });
+    expect(w.anthropic.requests).toEqual([]);
+  });
+
+  it("IM8: on a team's own account every step records its cache tokens, without a cost or model", async () => {
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    const steps = await w.store.forTeam(teamId).listSteps((await lastRun(teamId, sessionId)).id);
+    expect(steps[0]).toMatchObject({ kind: "model", inputTokens: 1_000, cachedRead: 0, cacheWrite: 990, costMicros: null, instanceModelId: null });
+    expect((await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30"))[0]).toMatchObject({ cacheWriteTokens: 1_980, costMicros: 0, instanceModelId: null });
   });
 });

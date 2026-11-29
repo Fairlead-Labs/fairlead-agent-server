@@ -41,6 +41,10 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   service impersonates for Vertex AI, Bedrock (STS, audience
  *   AWS_STS_AUDIENCE, default sts.amazonaws.com) and Azure (Entra).
  *   Unset, only API-key profiles run; a cloud profile's run ends unfinished.
+ * - Instance models (requirement 0006, optional): INSTANCE_MODEL_KEYS, a
+ *   JSON list of `{ name, env }` naming each of the installation's API keys
+ *   and the variable it is read from; INSTANCE_IDENTITY `google`, the
+ *   installation's own identity (the metadata server) for Vertex AI.
  */
 
 function fail(message: string): never {
@@ -111,6 +115,23 @@ const rolesClaim = word("OIDC_ROLES_CLAIM", "groups");
 const adminRole = word("OIDC_ADMIN_ROLE", "agent-server-admin");
 const teamCreation = env["TEAM_CREATION"] || "admins";
 if (teamCreation !== "users" && teamCreation !== "admins") fail("TEAM_CREATION must be users or admins");
+const instanceKeys = new Map<string, string>();
+if (env["INSTANCE_MODEL_KEYS"]) {
+  let list: unknown;
+  try {
+    list = JSON.parse(env["INSTANCE_MODEL_KEYS"]);
+  } catch {
+    // reported below
+  }
+  const ok =
+    Array.isArray(list) &&
+    list.every((entry) => typeof entry === "object" && entry !== null && /^[a-z][a-z0-9-]{0,49}$/.test(String(entry.name)) && /^[A-Z][A-Z0-9_]{0,99}$/.test(String(entry.env)));
+  if (!ok || new Set((list as { name: string }[]).map((entry) => entry.name)).size !== (list as unknown[]).length)
+    fail("INSTANCE_MODEL_KEYS must be a JSON list of { name, env }: names in lower case, each once, env a variable name");
+  for (const entry of list as { name: string; env: string }[]) instanceKeys.set(entry.name, required(entry.env));
+}
+const instanceIdentity = env["INSTANCE_IDENTITY"] || undefined;
+if (instanceIdentity !== undefined && instanceIdentity !== "google") fail("INSTANCE_IDENTITY must be google");
 const port = Number(env["PORT"] ?? 3000);
 if (!Number.isInteger(port) || port < 0 || port > 65_535) fail("PORT must be a port number");
 
@@ -150,6 +171,8 @@ const { app, scheduler } = createServer({
   ...(hostWebhook
     ? { notifier: createWebhookNotifier({ url: hostWebhook.url, ...("portable" in hostWebhook.way ? { secret: hostWebhook.way.portable } : { token: tokenFor(hostWebhook.way) }) }) }
     : {}),
+  instanceModelKeys: instanceKeys,
+  ...(instanceIdentity === "google" ? { instanceIdentity: { googleAccessToken: metadataAccessToken(metadata) } } : {}),
   ...(identityProject !== undefined ? { identity: createTeamIdentity({ project: identityProject, runnerToken: metadataAccessToken(metadata), ...(awsAudience ? { awsAudience } : {}) }) } : {}),
 });
 
@@ -159,5 +182,6 @@ console.log(`fairlead-agent-server: host tools ${hostMcp ? `at ${hostMcp.url}` :
 console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `told by tokens of ${env["ACCOUNT_DELETION_ISSUER"]}` : "not taken"}`);
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);
 console.log(identityProject === undefined ? "fairlead-agent-server: no team identities (no TEAM_IDENTITY_PROJECT): API-key profiles only" : `fairlead-agent-server: team identities in ${identityProject}`);
+console.log(`fairlead-agent-server: instance model keys: ${instanceKeys.size === 0 ? "none" : [...instanceKeys.keys()].join(", ")}; instance identity ${instanceIdentity ?? "none"}`);
 scheduler.start();
 serve({ fetch: app.fetch, port }, (info) => console.log(`fairlead-agent-server listening on port ${info.port}`));

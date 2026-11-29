@@ -307,12 +307,55 @@ const TEAM_PROFILES: readonly string[] = [
   `ALTER TABLE profiles DROP COLUMN owner_user_id`,
 ];
 
+/**
+ * Instance models and the cost of every call (requirement 0006): the
+ * installation's models and prices, outside team scope like the directory;
+ * cache tokens on every step and usage row, and for an instance model its
+ * id and the call's cost, usage kept per instance model ('' for none).
+ */
+const INSTANCE_MODELS: readonly string[] = [
+  `CREATE TABLE instance_models (
+        id           uuid PRIMARY KEY,
+        name         text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+        provider     text NOT NULL CHECK (provider IN ('claude-api', 'openai', 'vertex')),
+        model        text NOT NULL,
+        key_name     text,
+        region       text,
+        project      text,
+        effort       text,
+        cache_window text CHECK (cache_window IN ('5m', '1h')),
+        retired_at   timestamptz,
+        created_at   timestamptz NOT NULL,
+        updated_at   timestamptz NOT NULL,
+        version      integer NOT NULL CHECK (version >= 1)
+      )`,
+  `CREATE TABLE instance_model_prices (
+        model_id    uuid NOT NULL REFERENCES instance_models (id),
+        valid_from  timestamptz NOT NULL,
+        input       bigint NOT NULL CHECK (input >= 0),
+        cache_read  bigint NOT NULL CHECK (cache_read >= 0),
+        cache_write bigint NOT NULL CHECK (cache_write >= 0),
+        output      bigint NOT NULL CHECK (output >= 0),
+        PRIMARY KEY (model_id, valid_from)
+      )`,
+  `ALTER TABLE steps ADD COLUMN cached_read bigint NOT NULL DEFAULT 0 CHECK (cached_read >= 0),
+        ADD COLUMN cache_write bigint NOT NULL DEFAULT 0 CHECK (cache_write >= 0),
+        ADD COLUMN cost_micros bigint CHECK (cost_micros >= 0),
+        ADD COLUMN instance_model_id uuid`,
+  `ALTER TABLE usage ADD COLUMN cached_read_tokens bigint NOT NULL DEFAULT 0,
+        ADD COLUMN cache_write_tokens bigint NOT NULL DEFAULT 0,
+        ADD COLUMN cost_micros bigint NOT NULL DEFAULT 0,
+        ADD COLUMN instance_model_id text NOT NULL DEFAULT ''`,
+  `ALTER TABLE usage DROP CONSTRAINT usage_pkey, ADD PRIMARY KEY (team_id, day, agent_id, user_id, instance_model_id)`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
   { name: "0003-active-sessions-cap", statements: CAP },
   { name: "0004-host-runs-session", statements: HOST_SESSION },
   { name: "0005-team-profiles", statements: TEAM_PROFILES },
+  { name: "0006-instance-models", statements: INSTANCE_MODELS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

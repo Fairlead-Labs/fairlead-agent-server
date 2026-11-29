@@ -102,6 +102,8 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 | `CORS_ORIGINS` | Comma-separated origins whose browsers may call the API, each `https://host[:port]` without a path (http only on loopback). Their preflights are answered; any other origin gets no CORS header. Unset, none. |
 | `TEAM_IDENTITY_PROJECT` | The Google Cloud project holding a service account per team, for model accounts reached by identity (Vertex AI, Bedrock, Azure) and not by API key. Unset, only API-key profiles run. |
 | `AWS_STS_AUDIENCE` | The audience for AWS STS, default `sts.amazonaws.com`. |
+| `INSTANCE_MODEL_KEYS` | The installation's own API keys for instance models ([requirement 0006](requirements/0006-instance-models-and-credit.md)): a JSON list of `{ "name": "anthropic-eu", "env": "INSTANCE_KEY_ANTHROPIC_EU" }`, each name lower case and once, each value read from the variable it names (put those in your secret store). An installation admin's instance model names a key by its name; no value is stored, returned or logged. Unset, none. |
+| `INSTANCE_IDENTITY` | `google`: instance models on Vertex AI are reached as this service's own identity (the metadata server). Unset, none. |
 | `KMS_ENDPOINT`, `GCE_METADATA_HOST` | Other addresses for Cloud KMS and the metadata server, for tests. |
 
 ## A host on the same database
