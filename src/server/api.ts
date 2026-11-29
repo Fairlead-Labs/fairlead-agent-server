@@ -8,6 +8,7 @@ import { isSecureUrl } from "../google.js";
 import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
+import type { CreditStore } from "../credit.js";
 import { INSTANCE_PROVIDERS, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { OPEN_RUN_STATES, type Question, type Run, type RunStore, type Session } from "../store.js";
@@ -37,7 +38,7 @@ export interface ApiDependencies {
   work: Work;
   senders: TriggerSenders;
   /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
-  instance?: { models: PostgresInstanceModelStore; keyNames: readonly string[]; identity?: boolean };
+  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
   /** This server's public address, for the OAuth callback and its client ID metadata document. */
@@ -153,6 +154,14 @@ function instanceSettingsOf(given: Json, keyNames: readonly string[], identity: 
   return { name: (given["name"] as string).trim(), provider, model: given["model"] as string, keyName, region, project, effort: effort as InstanceModelSettings["effort"], cacheWindow: cacheWindow as InstanceModelSettings["cacheWindow"] };
 }
 
+/** A grant's reference: the payer's own id, printable, unique per team. */
+const REFERENCE = (value: unknown): value is string => typeof value === "string" && /^[\x21-\x7e]{1,200}$/.test(value);
+/** Micro-euros a call may count in: zero to a million euros. */
+const AMOUNT = (value: unknown): value is number => Number.isSafeInteger(value) && Math.abs(value as number) <= 1e12;
+
+/** The fields of a body, none but those named. */
+const only = (given: Json, keys: readonly string[]) => Object.keys(given).every((key) => keys.includes(key));
+
 const agentView = (a: Agent) => ({
   id: a.id,
   name: a.name,
@@ -254,6 +263,39 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!given || !WORD(given["issuer"]) || !WORD(given["subject"])) return c.json({ error: "Invalid request" }, 400);
     await deps.accountDeletion.deleteUser({ issuer: given["issuer"], subject: given["subject"] });
     return c.body(null, 204);
+  });
+
+  // The host's credit for a team (requirement 0006): its monthly budget and prepaid threshold, and prepaid grants. An installation admin's own calls go on below the sign-in.
+  const hostFor = async (c: Context<Env>) => {
+    const admitted = await deps.senders.admit(c.req.header("Authorization"));
+    if (!admitted) return undefined;
+    const teamId = c.req.param("teamId")!;
+    if (admitted.teams !== "any" && !admitted.teams.includes(teamId)) return { response: c.json({ error: "Invalid credential" }, 401) };
+    if (!deps.instance || !(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
+    return { teamId, credit: deps.instance.credit.forTeam(teamId) };
+  };
+
+  app.put("/teams/:teamId/credit", async (c, next) => {
+    const host = await hostFor(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
+    const micros = (v: unknown) => v === null || (MICROS(v) && (v as number) >= 0);
+    if (!only(given, ["monthlyMicros", "lowMicros"]) || !("monthlyMicros" in given) || !micros(given["monthlyMicros"]) || ("lowMicros" in given && !micros(given["lowMicros"])))
+      return c.json({ error: "Invalid request" }, 400);
+    await host.credit.setMonthly(given["monthlyMicros"] as number | null, "lowMicros" in given ? (given["lowMicros"] as number | null) : undefined, now());
+    return c.json(await host.credit.get(now()));
+  });
+
+  app.post("/teams/:teamId/credit/grants", async (c, next) => {
+    const host = await hostFor(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
+    // The host adds what was paid; a correction is an installation admin's.
+    if (!only(given, ["amountMicros", "reference"]) || !AMOUNT(given["amountMicros"]) || (given["amountMicros"] as number) <= 0 || !REFERENCE(given["reference"])) return c.json({ error: "Invalid request" }, 400);
+    const { grant, created } = await host.credit.grant({ amountMicros: given["amountMicros"] as number, reference: given["reference"] as string, note: null, grantedBy: "host" }, now());
+    return c.json(grant, created ? 201 : 200);
   });
 
   app.get("/oauth/client-metadata.json", (c) => c.json(clientMetadata(metadataUrl, redirectUri)));
@@ -510,6 +552,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return { ...settings, model: model!.model };
   };
 
+  /** An instance model is paid from the team's credit (requirement 0006): without any, no profile turns to one. */
+  const hasCredit = async (c: Context<Env>) => (await deps.instance!.credit.forTeam(teamOf(c)).get(now())).hasCredit;
+
   app.post("/teams/:teamId/profiles", async (c) => {
     const role = await roleIn(c);
     if (!role) return notFound(c, "Team not found");
@@ -517,6 +562,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (role !== "admin") return forbidden(c, "Team admin required");
     const stamp = now().toISOString();
     const settings = await withInstanceModel(profileFields(given));
+    if (settings.provider === "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
     const profile: Profile = {
       ...settings,
       id: randomUUID(),
@@ -536,6 +582,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = await body(c);
     check(Number.isInteger(given["version"]));
     const settings = await withInstanceModel(profileFields(given, found.profile), found.profile);
+    if (settings.provider === "instance" && found.profile.provider !== "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
     const apiKey = settings.provider === "instance" ? null : await apiKeyOf(c, given);
     const next = await agents.forTeam(teamOf(c)).updateProfile(found.profile.id, given["version"] as number, {
       ...settings,
@@ -926,6 +973,81 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(typeof validFrom === "string" && !Number.isNaN(Date.parse(validFrom)) && Date.parse(validFrom) >= Date.parse(stamp));
     if (!(await deps.instance!.models.addPrice(found.model.id, priceOf(given), new Date(validFrom as string).toISOString()))) return c.json({ error: "A price starts then already" }, 409);
     return c.json({ prices: await deps.instance!.models.prices(found.model.id) }, 201);
+  });
+
+  // ---- credit (requirement 0006): every member reads the team's; an installation admin overrides the budget and adds or corrects grants; the team's admins set caps
+
+  const creditOf = async (c: Context<Env>) => {
+    const role = await roleIn(c);
+    if (!role && !c.get("caller").admin) return { response: notFound(c, "Team not found") };
+    if (!deps.instance || !(await directory.findTeam(teamOf(c)))) return { response: notFound(c, "Team not found") };
+    return { role, credit: deps.instance.credit.forTeam(teamOf(c)) };
+  };
+
+  app.get("/teams/:teamId/credit", async (c) => {
+    const found = await creditOf(c);
+    if (found.response) return found.response;
+    return c.json(await found.credit.get(now()));
+  });
+
+  app.put("/teams/:teamId/credit", async (c) => {
+    const found = await creditOf(c);
+    if (found.response) return found.response;
+    if (!c.get("caller").admin) return forbidden(c, "Installation admin required");
+    const given = await body(c);
+    check(only(given, ["overrideMicros"]) && "overrideMicros" in given && (given["overrideMicros"] === null || MICROS(given["overrideMicros"])));
+    await found.credit.setOverride(given["overrideMicros"] as number | null, now());
+    return c.json(await found.credit.get(now()));
+  });
+
+  app.get("/teams/:teamId/credit/grants", async (c) => {
+    const found = await creditOf(c);
+    if (found.response) return found.response;
+    if (found.role !== "admin" && !c.get("caller").admin) return forbidden(c, "Team admin required");
+    return c.json({ grants: await found.credit.listGrants() });
+  });
+
+  app.post("/teams/:teamId/credit/grants", async (c) => {
+    const found = await creditOf(c);
+    if (found.response) return found.response;
+    if (!c.get("caller").admin) return forbidden(c, "Installation admin required");
+    const given = await body(c);
+    // An admin's grant may correct one (a negative amount), always with a note.
+    check(only(given, ["amountMicros", "reference", "note"]) && AMOUNT(given["amountMicros"]) && given["amountMicros"] !== 0 && REFERENCE(given["reference"]) && NAME(given["note"], 500));
+    const { grant, created } = await found.credit.grant({ amountMicros: given["amountMicros"] as number, reference: given["reference"] as string, note: (given["note"] as string).trim(), grantedBy: "admin" }, now());
+    return c.json(grant, created ? 201 : 200);
+  });
+
+  /** A cap's subject in the team: a live agent of it, or one of its members. */
+  const capOf = async (c: Context<Env>) => {
+    const found = await creditOf(c);
+    if (found.response) return found;
+    if (found.role !== "admin") return { response: forbidden(c, "Team admin required") };
+    const subject = c.req.param("subject");
+    const id = c.req.param("subjectId")!;
+    if (subject === "agent") {
+      const agent = UUID.test(id) ? await agents.forTeam(teamOf(c)).findAgent(id) : undefined;
+      if (!agent || agent.removedAt !== null) return { response: notFound(c, "Agent not found") };
+    } else if (subject === "user") {
+      if (!(await directory.roleOf(teamOf(c), id))) return { response: notFound(c, "Member not found") };
+    } else return { response: notFound(c) };
+    return { credit: found.credit, subject: subject as "agent" | "user", id };
+  };
+
+  app.put("/teams/:teamId/credit/caps/:subject/:subjectId", async (c) => {
+    const found = await capOf(c);
+    if (found.response) return found.response;
+    const given = await body(c);
+    check(only(given, ["monthlyMicros"]) && MICROS(given["monthlyMicros"]));
+    await found.credit.setCap(found.subject, found.id, given["monthlyMicros"] as number);
+    return c.json(await found.credit.get(now()));
+  });
+
+  app.delete("/teams/:teamId/credit/caps/:subject/:subjectId", async (c) => {
+    const found = await capOf(c);
+    if (found.response) return found.response;
+    if (!(await found.credit.removeCap(found.subject, found.id))) return notFound(c, "Cap not found");
+    return c.body(null, 204);
   });
 
   // ---- usage: the team's admins; an installation admin sees each team's totals only

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createScheduler, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
+import { createScheduler, inTeam, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
 import { newAgent, newProfile } from "./support/db.js";
 import { call, MODEL, say, sentTo, startWorld, type World } from "./support/world.js";
 
@@ -584,14 +584,16 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
   const PRICE = { input: 2_760_000, cacheRead: 276_000, cacheWrite: 3_450_000, output: 13_800_000 };
   const SETTINGS = { name: "Claude Sonnet", provider: "claude-api" as const, model: MODEL, keyName: "anthropic", region: null, project: null, effort: null, cacheWindow: "5m" as const };
   /** A team whose agent's profile is on a new instance model. */
-  async function onInstance() {
+  /** A team whose agent runs on an instance model, with this monthly credit (none: null). */
+  async function onInstance(credit: number | null = 100_000_000) {
     const model = await w.instanceModels.create(SETTINGS, PRICE, w.at.toISOString());
-    const { teamId, agent } = await w.team();
+    const { teamId, agent, member } = await w.team();
     const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
     await w.agents.forTeam(teamId).insertProfile(profile);
     const current = (await w.agents.forTeam(teamId).findAgent(agent.id))!;
     await w.agents.forTeam(teamId).updateAgent(agent.id, current.version, { profileId: profile.id });
-    return { teamId, agent, model };
+    if (credit !== null) await w.credit.forTeam(teamId).setOverride(credit, w.at);
+    return { teamId, agent, model, profile, member };
   }
   // `say`'s usage: 10 uncached input tokens, the rest written to the cache.
   const cost = (input: number, output: number, price = PRICE) => Math.ceil((10 * price.input + (input - 10) * price.cacheWrite + output * price.output) / 1_000_000);
@@ -648,5 +650,141 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     expect(steps[0]).toMatchObject({ kind: "model", inputTokens: 1_000, cachedRead: 0, cacheWrite: 990, costMicros: null, instanceModelId: null });
     expect((await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30"))[0]).toMatchObject({ cacheWriteTokens: 1_980, costMicros: 0 });
     expect(await w.store.forTeam(teamId).listInstanceUsage("2026-11-01", "2026-11-30")).toEqual([]);
+  });
+  // ---- credit (requirement 0006, phase 2)
+
+  /** A call that reads this many input tokens (all but 10 written to the cache): about 3,450 micro-euros per thousand. */
+  const big = (input: number) => ({ input, output: 20 });
+  const credit = (teamId: string) => w.credit.forTeam(teamId).get(w.at);
+  const creditEvents = () => w.events.filter((e) => e.type.startsWith("credit.") || e.type.startsWith("prepaid.") || (e.type === "run.waiting" && e.state === "queued"));
+
+  it("CR1: each call's worst case is reserved, then its exact cost charged to the month and the reserve released; the month's budget is spent before the prepaid balance", async () => {
+    const { teamId, agent } = await onInstance(10_000);
+    await w.credit.forTeam(teamId).grant({ amountMicros: 1_000_000, reference: "invoice-1", note: null, grantedBy: "host" }, w.at);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(say("Done.", { input: 2_000, output: 40 }), say("Summary.", { input: 2_100, output: 30 }));
+    await w.tick();
+    const { id: runId, ...ended } = await lastRun(teamId, sessionId);
+    expect(ended).toMatchObject({ state: "completed", stopReason: "final" });
+    const spent = cost(2_000, 40) + cost(2_100, 30);
+    expect(await credit(teamId)).toMatchObject({ limitMicros: 10_000, month: "2026-11", resetsAt: "2026-12-01T00:00:00.000Z", spentMicros: spent, reservedMicros: 0, prepaidSpentMicros: spent - 10_000, prepaidMicros: 1_000_000 - (spent - 10_000) });
+    const run = await inTeam(w.db, teamId, (tx) => tx.query<{ reserve: unknown }>("SELECT reserve FROM runs WHERE id = $1", [runId]));
+    expect(run.rows).toEqual([{ reserve: null }]);
+  });
+
+  it("CR2: a call that cannot be reserved is never made: the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at 80 % and 100 %", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent } = await onInstance(150_000);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(call("read_invoice", { id: "7" }, undefined, big(40_000)), say("Booked."), say("Summary."));
+    await w.tick();
+    const run = await lastRun(teamId, sessionId);
+    expect(run).toMatchObject({ state: "queued", steps: 1, waitingOn: { kind: "credit", scope: "team" } });
+    expect(w.anthropic.requests).toHaveLength(1);
+    expect((await credit(teamId)).spentMicros).toBe(cost(40_000, 20));
+    expect(creditEvents()).toEqual([
+      expect.objectContaining({ type: "credit.threshold", teamId, month: "2026-11", scope: "team", subjectId: null, percent: 80 }),
+      expect.objectContaining({ type: "credit.threshold", teamId, scope: "team", percent: 100 }),
+      expect.objectContaining({ type: "run.waiting", runId: run.id, state: "queued", waitingOn: "credit" }),
+    ]);
+    // Still short: not claimed at all, so no model call and no service opened.
+    const hostCalls = w.host.requests.length;
+    w.advance(MINUTE);
+    await w.tick();
+    expect(w.anthropic.requests).toHaveLength(1);
+    expect(w.host.requests).toHaveLength(hostCalls);
+    expect((await lastRun(teamId, sessionId)).version).toBe(run.version);
+  });
+
+  it("CR3: a raised budget, a grant or a new month makes a waiting run claimable at the next tick; it goes on from its checkpoint", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent } = await onInstance(150_000);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(call("read_invoice", { id: "7" }, undefined, big(40_000)), say("Booked."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit" } });
+    await w.credit.forTeam(teamId).setOverride(1_000_000, w.at);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed", stopReason: "final", steps: 2, waitingOn: null });
+    expect(sentTo(w.anthropic, 1)).toContain("Invoice 7: 120 EUR");
+    expect(creditEvents().filter((e) => e.type === "run.waiting")).toHaveLength(1);
+
+    // A grant wakes one too.
+    const again = async () => {
+      await hostTrigger(teamId, agent.id, { task: "Again" }, randomUUID(), sessionId);
+      await w.tick();
+      expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit" } });
+    };
+    await w.credit.forTeam(teamId).setOverride(0, w.at);
+    await again();
+    await w.credit.forTeam(teamId).grant({ amountMicros: 2_000_000, reference: "invoice-2", note: null, grantedBy: "host" }, w.at);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+
+    // And so does the next month: November's budget used up, the prepaid balance taken back by a correction.
+    const { spentMicros, prepaidSpentMicros, prepaidMicros } = await credit(teamId);
+    await w.credit.forTeam(teamId).setOverride(spentMicros - prepaidSpentMicros, w.at);
+    await w.credit.forTeam(teamId).grant({ amountMicros: -prepaidMicros, reference: "correction-1", note: "Taken back", grantedBy: "admin" }, w.at);
+    await again();
+    w.at = new Date("2026-12-01T00:00:00.000Z");
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+    expect((await credit(teamId)).month).toBe("2026-12");
+  });
+
+  it("negative (CR3): a team without credit makes no call on an instance model: its run waits on credit from the start", async () => {
+    const { teamId, agent } = await onInstance(null);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", steps: 0, waitingOn: { kind: "credit", scope: "team" } });
+    expect(w.anthropic.requests).toEqual([]);
+    expect(creditEvents().filter((e) => e.type === "credit.threshold")).toEqual([]);
+  });
+
+  it("CR4: a cap below the pool holds only its agent's or user's runs; another agent of the team goes on", async () => {
+    const { teamId, agent, profile, member } = await onInstance();
+    const other = newAgent(teamId, { profileId: profile.id, name: "Other" });
+    await w.agents.forTeam(teamId).insertAgent(other);
+    await w.credit.forTeam(teamId).setCap("agent", agent.id, 0);
+    const held = await hostTrigger(teamId, agent.id);
+    const going = await hostTrigger(teamId, other.id);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, held.sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit", scope: "agent" } });
+    expect(await lastRun(teamId, going.sessionId)).toMatchObject({ state: "completed" });
+    expect((await credit(teamId)).caps).toEqual([{ subject: "agent", subjectId: agent.id, monthlyMicros: 0, spentMicros: 0, reservedMicros: 0 }]);
+
+    // A user's cap: the sessions they start, whichever agent works them.
+    await w.credit.forTeam(teamId).setCap("user", member, 0);
+    const theirs = await w.work.receive({ teamId, agentId: other.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: JSON.stringify({ text: "Book it" }) });
+    await w.tick();
+    expect(await lastRun(teamId, theirs.sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit", scope: "user", userId: member } });
+  });
+
+  it("CR6: a reserve left by a call cut off (the process stopped) is given back when the run is claimed again", async () => {
+    const { teamId, agent } = await onInstance(200_000);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const run = await lastRun(teamId, sessionId);
+    expect((await w.credit.forTeam(teamId).reserve(run.id, { month: "2026-11", micros: 150_000, agentId: agent.id, userId: null })).ok).toBe(true);
+    expect((await credit(teamId)).reservedMicros).toBe(150_000);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+    expect(await credit(teamId)).toMatchObject({ reservedMicros: 0, spentMicros: cost(1_000, 20) * 2 });
+  });
+
+  it("CR7: the prepaid balance pays past the month's budget; the host hears when it falls below its threshold and when it runs empty", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent } = await onInstance(null);
+    await w.credit.forTeam(teamId).setMonthly(null, 100_000, w.at);
+    await w.credit.forTeam(teamId).grant({ amountMicros: 300_000, reference: "invoice-1", note: null, grantedBy: "host" }, w.at);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(call("read_invoice", { id: "7" }, undefined, big(60_000)), say("Booked."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit", scope: "team" } });
+    expect(await credit(teamId)).toMatchObject({ prepaidMicros: 300_000 - cost(60_000, 20), prepaidSpentMicros: cost(60_000, 20) });
+    expect(creditEvents().map((e) => e.type)).toEqual(["prepaid.low", "prepaid.empty", "run.waiting"]);
   });
 });

@@ -362,6 +362,58 @@ const INSTANCE_MODELS: readonly string[] = [
   ...rls("instance_usage"),
 ];
 
+/**
+ * A team's credit for instance models (requirement 0006, phase 2): its
+ * budget and prepaid balance, the prepaid grants (once per reference), the
+ * caps inside it and the meter of each pool per month; a call's reserve
+ * is kept on its run until charged or released.
+ */
+const CREDIT: readonly string[] = [
+  `CREATE TABLE credit (
+        team_id         text PRIMARY KEY,
+        monthly_micros  bigint CHECK (monthly_micros >= 0),
+        override_micros bigint CHECK (override_micros >= 0),
+        low_micros      bigint CHECK (low_micros >= 0),
+        prepaid_micros  bigint NOT NULL DEFAULT 0,
+        low_notified    boolean NOT NULL DEFAULT false,
+        updated_at      timestamptz NOT NULL
+      )`,
+  ...rls("credit"),
+  `CREATE TABLE credit_grants (
+        id            uuid PRIMARY KEY,
+        team_id       text NOT NULL,
+        amount_micros bigint NOT NULL CHECK (amount_micros <> 0),
+        reference     text NOT NULL CHECK (char_length(reference) BETWEEN 1 AND 200),
+        note          text,
+        granted_by    text NOT NULL CHECK (granted_by IN ('host', 'admin')),
+        granted_at    timestamptz NOT NULL,
+        seq           bigint GENERATED ALWAYS AS IDENTITY,
+        UNIQUE (team_id, reference)
+      )`,
+  ...rls("credit_grants"),
+  `CREATE TABLE credit_caps (
+        team_id        text NOT NULL,
+        subject        text NOT NULL CHECK (subject IN ('agent', 'user')),
+        subject_id     text NOT NULL,
+        monthly_micros bigint NOT NULL CHECK (monthly_micros >= 0),
+        PRIMARY KEY (team_id, subject, subject_id)
+      )`,
+  ...rls("credit_caps"),
+  `CREATE TABLE credit_months (
+        team_id         text NOT NULL,
+        month           text NOT NULL CHECK (month ~ '^[0-9]{4}-[0-9]{2}$'),
+        subject         text NOT NULL CHECK (subject IN ('team', 'agent', 'user')),
+        subject_id      text NOT NULL DEFAULT '',
+        spent_micros    bigint NOT NULL DEFAULT 0,
+        prepaid_micros  bigint NOT NULL DEFAULT 0,
+        reserved_micros bigint NOT NULL DEFAULT 0 CHECK (reserved_micros >= 0),
+        notified        smallint NOT NULL DEFAULT 0,
+        PRIMARY KEY (team_id, month, subject, subject_id)
+      )`,
+  ...rls("credit_months"),
+  `ALTER TABLE runs ADD COLUMN reserve jsonb`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -369,6 +421,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0004-host-runs-session", statements: HOST_SESSION },
   { name: "0005-team-profiles", statements: TEAM_PROFILES },
   { name: "0006-instance-models", statements: INSTANCE_MODELS },
+  { name: "0007-credit", statements: CREDIT },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

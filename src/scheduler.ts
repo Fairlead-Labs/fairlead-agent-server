@@ -2,6 +2,7 @@ import type { AgentStore } from "./agents.js";
 import type { Directory } from "./directory/index.js";
 import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type RunStore } from "./store.js";
+import type { CreditStore } from "./credit.js";
 
 /**
  * The server's own scheduler (requirement 0001, *Decided*; requirement
@@ -11,7 +12,9 @@ import { dueRuns, RUN_SLICE_MS, type RunStore } from "./store.js";
  * summary before the cache goes cold, sessions asked to close after their
  * run close once it has ended, and due runs are handed to the runner, per
  * agent as many as its cap of active sessions leaves, none of a paused or
- * disabled agent. A run waiting for a free session is so picked up at the
+ * disabled agent, none waiting on credit (requirement 0006) while its pools
+ * have less left than its call's reserve: a raised budget or cap, a grant
+ * or a new month makes it claimable again. A run waiting for a free session is so picked up at the
  * first tick after one stops working, a fresh process's first included. Hourly,
  * transcripts of runs ended longer ago than the team's retention
  * (`directory.teams.retention_days`, 30 days when none is set) are purged
@@ -30,6 +33,7 @@ export function createScheduler({
   agents,
   directory,
   runner,
+  credit,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
@@ -38,6 +42,8 @@ export function createScheduler({
   agents: AgentStore;
   directory: Pick<Directory, "allTeams" | "roleOf" | "retentionDays">;
   runner: Runner;
+  /** The teams' credit for instance models; without it no run waits on credit. */
+  credit?: CreditStore;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
@@ -62,6 +68,8 @@ export function createScheduler({
     for (const run of dueRuns(await runs.listRuns({ states: ["queued", "working"] }), at, (agentId) => caps.get(agentId) ?? 1)) {
       if (working.size >= concurrency) return;
       if (working.has(run.id) || (await agentHold(await team.findAgent(run.agentId), directory)) !== undefined) continue;
+      // A cheap look before the claim; the reserve in the run stays the guard.
+      if (run.waitingOn?.kind === "credit" && credit && (await credit.forTeam(teamId).headroom(run.agentId, run.waitingOn.userId, at)) < run.waitingOn.needMicros) continue;
       working.add(run.id);
       started.push(
         runner

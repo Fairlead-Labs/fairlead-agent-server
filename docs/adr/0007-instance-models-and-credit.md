@@ -1,11 +1,10 @@
 # ADR 0007: Instance models paid from a team's credit
 
-- Status: **proposed**. Phase 1 (instance models and the cost of every
-  call) built.
+- Status: **accepted**, built.
 - Requirement: [0006](../requirements/0006-instance-models-and-credit.md).
 - Amends [ADR 0001](0001-architecture.md) §9 (*The team's own model
   account*) and [ADR 0006](0006-the-host.md) §1 (the host may also set a
-  team's credit, from phase 2).
+  team's credit).
 
 ## Context
 
@@ -38,11 +37,13 @@ the money is spent, not after.
    what was charged never moves. Integers throughout, rounded up per call.
 5. **A team's own account is not priced.** Its steps carry tokens, cache
    tokens included, but no cost: the provider bills the team.
-6. **Credit before the call (phase 2).** A reserve of the call's worst
+6. **Credit before the call.** A reserve of the call's worst
    case, taken atomically against the team's month and any cap, is the
    only guard; a run that cannot reserve parks in the queue, like any run
    waiting, and nothing is skipped. The host sets a team's credit and adds
-   prepaid grants; the server never charges anyone.
+   prepaid grants; the server never charges anyone. The month's budget is
+   spent before the prepaid balance; the reserve lives on the run, so a
+   reserve left by a stopped process is released at the run's next claim.
 
 ## Rejected
 

@@ -154,7 +154,8 @@
   its run's priority and due date (the trigger's), so a host can order
   them beside its own items; `POST …/questions/:id/answer` answers as the
   caller. The host webhook hears of each new question, each answer and
-  each run that ends or waits, by ids and kinds only: never a question's
+  each run that ends or waits (and of a team's credit, [requirement
+  0006](0006-instance-models-and-credit.md)), by ids and kinds only: never a question's
   text or answer, which people read through the API. A webhook per team
   is a later adapter.
 - **Held actions are the service's,** as MCP tasks

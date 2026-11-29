@@ -12,6 +12,7 @@ import {
   type JsonObject,
   type Message,
   type ModelClient,
+  type ModelRequest,
   type ModelTurn,
   type TeamIdentity,
   type ToolCallPart,
@@ -19,6 +20,7 @@ import {
   type UserPart,
 } from "./model/index.js";
 import { noNotifier, type Notifier } from "./notify.js";
+import { monthOf, type CreditStore } from "./credit.js";
 import { costMicros, instanceTargetOf, type InstanceIdentity, type PostgresInstanceModelStore } from "./instance-models.js";
 import { modelTargetOf } from "./profiles.js";
 import { ASK_PERSON, ASK_PERSON_TOOL, ASKING_PLAYBOOK, envelope, loadPlaybooks, READ_PLAYBOOK, READ_PLAYBOOK_TOOL, systemPrompt, WORK_PLAYBOOK, type Playbook, type PlaybookLanguage } from "./prompt.js";
@@ -38,6 +40,7 @@ import {
   type TeamRunStore,
   type Trigger,
   type WaitingOn,
+  type CreditScope,
 } from "./store.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
@@ -64,8 +67,8 @@ export interface RunnerDependencies {
   /** The host's record of calls; without one a cut-off write is an unknown outcome. */
   calls?: RunCallLog;
   identity: TeamIdentity;
-  /** The installation's own models (requirement 0006): their store, the configured keys by name, its cloud identity. */
-  instance?: { models: PostgresInstanceModelStore; keys: ReadonlyMap<string, string>; identity?: InstanceIdentity };
+  /** The installation's own models (requirement 0006): their store, the teams' credit for them, the configured keys by name, its cloud identity. */
+  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keys: ReadonlyMap<string, string>; identity?: InstanceIdentity };
   notifier?: Notifier;
   now?: () => Date;
   /** Characters of one tool answer the model sees (RN5). */
@@ -204,9 +207,39 @@ export function createRunner(deps: RunnerDependencies) {
     return { ...tokens, instanceModelId: choice.instanceModelId, costMicros: costMicros(usage, price) };
   }
 
-  /** The day's usage of a model call, per instance model. */
-  const usageOf = (step: Awaited<ReturnType<typeof metered>>) =>
-    [{ inputTokens: step.inputTokens, outputTokens: step.outputTokens, cachedReadTokens: step.cachedRead, cacheWriteTokens: step.cacheWrite, costMicros: step.costMicros ?? 0 }, step.instanceModelId] as const;
+  /** The user whose credit cap a run's calls count against: a personal agent's owner, else who started the session. */
+  const capUserOf = (agent: Agent, session: Session) => agent.ownerUserId ?? session.startedByUserId;
+
+  /**
+   * Before a call on an instance model (requirement 0006, *Credit*): its
+   * worst case reserved against the team's month and the agent's and
+   * user's caps, at the price in force: the request's characters ÷ 3 as
+   * input tokens at the input price, the output limit at the output price.
+   * True when reserved (or on a team's own account), else the pool that
+   * refused and the reserve it would need.
+   */
+  async function reserveCall(teamId: string, runId: string, agent: Agent, userId: string | null, choice: ModelChoice, request: ModelRequest, calledAt: Date): Promise<true | { scope: CreditScope; micros: number }> {
+    if (choice.instanceModelId === undefined) return true;
+    const price = await deps.instance!.models.priceAt(choice.instanceModelId, calledAt.toISOString());
+    if (!price) throw new Error("An instance model without a price");
+    // ponytail: characters ÷ 3 for the input; a provider's token count if the overshoot (one call at most) shows in practice.
+    const input = Math.ceil(JSON.stringify([request.system, request.messages, request.tools]).length / 3);
+    const micros = Math.ceil((input * price.input + request.maxOutputTokens * price.output) / 1_000_000);
+    const reserved = await deps.instance!.credit.forTeam(teamId).reserve(runId, { month: monthOf(calledAt), micros, agentId: agent.id, userId });
+    for (const event of reserved.events) notifier.notify(event);
+    return reserved.ok ? true : { scope: reserved.scope, micros };
+  }
+
+  /** A model call's usage: on an instance model charged to the team's credit with it, in one transaction; on a team's own account added. */
+  async function bill(teamId: string, runId: string, agentId: string, userId: string | null, step: Awaited<ReturnType<typeof metered>>) {
+    const delta = { inputTokens: step.inputTokens, outputTokens: step.outputTokens, cachedReadTokens: step.cachedRead, cacheWriteTokens: step.cacheWrite, costMicros: step.costMicros ?? 0 };
+    if (step.instanceModelId === null) return deps.store.forTeam(teamId).addUsage(dayOf(now()), agentId, userId, delta);
+    const events = await deps.instance!.credit.forTeam(teamId).charge(runId, step.costMicros!, { day: dayOf(now()), userId, delta, instanceModelId: step.instanceModelId });
+    for (const event of events) notifier.notify(event);
+  }
+
+  /** A call that never returned gives its reserve back. */
+  const release = (teamId: string, runId: string) => deps.instance?.credit.forTeam(teamId).release(runId);
 
   /** Claims a queued run and works it until it ends, waits, reaches the end of its slice or is stopped. */
   async function work(teamId: string, runId: string): Promise<WorkOutcome> {
@@ -223,6 +256,8 @@ export function createRunner(deps: RunnerDependencies) {
     if (!session || session.state !== "open") return stop("cancelled", "session-closed");
     if (hold === "removed") return stop("cancelled", "agent-removed");
     if (hold) return stop("queued", hold);
+    // A reserve left by a call cut off (the process stopped) is given back before the next is taken.
+    await release(teamId, claimed.id);
     if (claimed.transcript === null && claimed.steps === 0) await runs.addUsage(dayOf(now()), claimed.agentId, session.startedByUserId, { runs: 1 });
     try {
       return await new Work(teamId, runs, claimed, session, agent!).go();
@@ -239,6 +274,7 @@ export function createRunner(deps: RunnerDependencies) {
     private choice!: ModelChoice;
     private n = 0;
     private summaryText: string | undefined;
+    private waitedOnCredit = false;
 
     constructor(
       private readonly teamId: string,
@@ -249,6 +285,7 @@ export function createRunner(deps: RunnerDependencies) {
     ) {}
 
     async go(): Promise<WorkOutcome> {
+      this.waitedOnCredit = this.run.waitingOn?.kind === "credit";
       const choice = await modelOf(this.teamId, this.agent);
       if (choice === "retired") return this.end("failed", "model-retired");
       if (choice === "unavailable") return this.end("failed", "instance-model-unavailable");
@@ -375,16 +412,20 @@ export function createRunner(deps: RunnerDependencies) {
     private async step(): Promise<ModelTurn | WorkOutcome> {
       let turn: ModelTurn;
       const calledAt = now();
+      const request: ModelRequest = { system: this.transcript.system, messages: this.visible(), tools: this.modelTools, maxOutputTokens };
+      const reserved = await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, this.choice, request, calledAt);
+      if (reserved !== true) return this.waitForCredit(reserved);
       try {
-        turn = await this.client.complete({ system: this.transcript.system, messages: this.visible(), tools: this.modelTools, maxOutputTokens });
+        turn = await this.client.complete(request);
       } catch (error) {
+        await release(this.teamId, this.run.id);
         if (error instanceof ModelHttpError && (error.status === 429 || error.status >= 500)) return this.later((error.retryAfterSeconds ?? 0) * 1000);
         return this.end("failed", error instanceof ModelHttpError ? `model-${error.status}` : "model-error");
       }
       this.transcript.messages.push({ role: "assistant", parts: turn.parts });
       const step = await metered(this.choice, turn.usage, calledAt);
       await this.addStep("model", null, null, step);
-      await this.runs.addUsage(dayOf(now()), this.agent.id, this.session.startedByUserId, ...usageOf(step));
+      await bill(this.teamId, this.run.id, this.agent.id, this.session.startedByUserId, step);
       await this.save({
         steps: this.run.steps + 1,
         inputTokens: this.run.inputTokens + turn.usage.input,
@@ -491,6 +532,18 @@ export function createRunner(deps: RunnerDependencies) {
       return this.transcript.messages
         .flatMap((message) => (message.role === "assistant" ? message.parts : []))
         .filter((part): part is ToolCallPart => part.type === "tool_call" && part.id !== call.id && `${part.name} ${canonical(part.input)}` === key).length;
+    }
+
+    private get capUser() {
+      return capUserOf(this.agent, this.session);
+    }
+
+    /** Its pool used up: back in the queue, checkpointed, until the pool has the call's reserve again; the host told once. */
+    private async waitForCredit(short: { scope: CreditScope; micros: number }): Promise<WorkOutcome> {
+      await this.save({ state: "queued", queuedAt: now().toISOString(), waitingOn: { kind: "credit", callId: null, scope: short.scope, needMicros: short.micros, userId: this.capUser }, sliceStartedAt: null });
+      if (!this.waitedOnCredit)
+        notifier.notify({ type: "run.waiting", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state: "queued", waitingOn: "credit" });
+      return "waiting";
     }
 
     // ---- waiting: a question, a service's task, a credential
@@ -763,16 +816,20 @@ export function createRunner(deps: RunnerDependencies) {
       const instruction: UserPart = { type: "text", text: SUMMARY_INSTRUCTION };
       if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: [...last.content, instruction] };
       else messages.push({ role: "user", content: [instruction] });
+      const calledAt = now();
+      const request: ModelRequest = { system: this.transcript.system, messages, tools: this.modelTools, toolChoice: "none", maxOutputTokens };
+      // ponytail: no credit, no summary; the next run starts from the last one there is.
+      if ((await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, this.choice, request, calledAt)) !== true) return;
       try {
-        const calledAt = now();
-        const turn = await this.client.complete({ system: this.transcript.system, messages, tools: this.modelTools, toolChoice: "none", maxOutputTokens });
+        const turn = await this.client.complete(request);
         const step = await metered(this.choice, turn.usage, calledAt);
         await this.addStep("summary", null, null, step);
-        await this.runs.addUsage(dayOf(now()), this.agent.id, this.session.startedByUserId, ...usageOf(step));
+        await bill(this.teamId, this.run.id, this.agent.id, this.session.startedByUserId, step);
         this.run.inputTokens += turn.usage.input;
         this.run.outputTokens += turn.usage.output;
         await this.save({ summary: await deps.sealer.seal(this.teamId, "summary", textOf(turn.parts)), inputTokens: this.run.inputTokens, outputTokens: this.run.outputTokens });
       } catch (error) {
+        await release(this.teamId, this.run.id);
         if (error instanceof RunStopped) throw error;
         // ponytail: no summary when the call fails; the next run starts from the last one there is.
       }
@@ -858,11 +915,20 @@ export function createRunner(deps: RunnerDependencies) {
     const messages: Message[] =
       last?.role === "user" ? [...transcript.messages.slice(0, -1), { role: "user", content: [...last.content, waiting, instruction] }] : [...transcript.messages, { role: "user", content: [waiting, instruction] }];
     const calledAt = now();
-    const turn = await client.complete({ system: transcript.system, messages, tools, toolChoice: "none", maxOutputTokens });
+    const session = await runs.findSession(run.sessionId);
+    const request: ModelRequest = { system: transcript.system, messages, tools, toolChoice: "none", maxOutputTokens };
+    if (!session || (await reserveCall(teamId, run.id, agent!, capUserOf(agent!, session), choice, request, calledAt)) !== true) return false;
+    let turn: ModelTurn;
+    try {
+      turn = await client.complete(request);
+    } catch (error) {
+      await release(teamId, run.id);
+      throw error;
+    }
     const steps = await runs.listSteps(run.id);
     const step = await metered(choice, turn.usage, calledAt);
     await runs.insertStep({ ...step, id: randomUUID(), runId: run.id, n: steps.length + 1, kind: "summary", at: now().toISOString(), tool: null, toolCallId: null });
-    await runs.addUsage(dayOf(now()), run.agentId, (await runs.findSession(run.sessionId))?.startedByUserId ?? null, ...usageOf(step));
+    await bill(teamId, run.id, run.agentId, session.startedByUserId, step);
     transcript.summaryAt = transcript.messages.map((m) => m.role).lastIndexOf("assistant");
     const updated = await runs.updateRun(run.id, run.version, {
       summary: await deps.sealer.seal(teamId, "summary", textOf(turn.parts)),
