@@ -26,7 +26,7 @@ built yet*).
 | `src/tools.ts`, `src/connections.ts` | A run's tools: the host's and the team's own connections with each agent's credential, renewed when refused |
 | `src/store.ts`, `src/runs.ts` | Sessions, runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
-| `src/instance-models.ts` | The installation's own models and their prices, the cost of a call |
+| `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
@@ -53,9 +53,6 @@ runtime and Postgres, no particular cloud.
 
 - **Coordinators**, delegation and a project memory
   ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)).
-- **Credit** for instance models and usage limits per team, agent and user
-  (usage and the cost of instance models' calls are recorded;
-  [requirement 0006](docs/requirements/0006-instance-models-and-credit.md)).
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
   outbox for webhook events.

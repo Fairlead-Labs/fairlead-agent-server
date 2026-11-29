@@ -1,7 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { randomBytes, randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresRunStore, type Run, type Session } from "../src/index.js";
+import { dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresCreditStore, PostgresRunStore, type Run, type Session } from "../src/index.js";
 import { database, newAgent, newProfile, T0 } from "./support/db.js";
 
 /**
@@ -234,6 +234,7 @@ describe("the runs store (requirement 0001)", () => {
     expect((await db.query("SELECT id FROM runs")).rows).toEqual([]);
     expect((await db.query("SELECT id FROM sessions")).rows).toEqual([]);
     expect((await db.query("SELECT team_id FROM instance_usage")).rows).toEqual([]);
+    for (const table of ["credit", "credit_grants", "credit_caps", "credit_months"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows).toEqual([]);
   });
 });
 
@@ -334,5 +335,63 @@ describe("the connections store (requirement 0004)", () => {
     await expect(b.team.putCredential(credential(b.teamId, a.agent.id, b.connection.id))).rejects.toBeTruthy();
     await expect(b.team.putCredential(credential(b.teamId, b.agent.id, a.connection.id))).rejects.toBeTruthy();
     expect((await db.query("SELECT team_id FROM agent_credentials")).rows).toEqual([]);
+  });
+});
+
+describe("the credit store (requirement 0006)", () => {
+  const at = new Date(T0);
+  const stores = () => new PostgresCreditStore(db);
+
+  /** A queued run of a new team, for a reserve to be kept on. */
+  async function queuedRun() {
+    const { teamId, session } = await teamWithSession();
+    const run = newRun({ id: randomUUID(), teamId, sessionId: session.id, agentId: session.agentId, cause: "trigger", queuedAt: T0 });
+    await runs.forTeam(teamId).insertRun(run);
+    return { teamId, run };
+  }
+
+  it("CR5: two calls racing for the last credit: exactly one is reserved; the other is refused by the team's pool", async () => {
+    const { teamId, run } = await queuedRun();
+    const other = newRun({ id: randomUUID(), teamId, sessionId: randomUUID(), agentId: run.agentId, cause: "trigger", queuedAt: T0 });
+    const credit = stores().forTeam(teamId);
+    await credit.setOverride(150_000, at);
+    const reserve = { month: "2026-11", micros: 100_000, agentId: run.agentId, userId: null };
+    const results = await Promise.all([credit.reserve(run.id, reserve), credit.reserve(other.id, reserve)]);
+    expect(results.map((r) => r.ok).sort()).toEqual([false, true]);
+    expect(results.find((r) => !r.ok)).toMatchObject({ scope: "team" });
+    expect(await credit.get(at)).toMatchObject({ reservedMicros: 100_000, spentMicros: 0 });
+  });
+
+  it("CR7: a grant sent twice counts once; a correction is a negative grant; the ledger lists them in order", async () => {
+    const { teamId } = await queuedRun();
+    const credit = stores().forTeam(teamId);
+    expect(await credit.get(at)).toMatchObject({ hasCredit: false, limitMicros: null, prepaidMicros: 0 });
+    const first = await credit.grant({ amountMicros: 25_000_000, reference: "charge-1", note: null, grantedBy: "host" }, at);
+    const again = await credit.grant({ amountMicros: 25_000_000, reference: "charge-1", note: null, grantedBy: "host" }, at);
+    expect([first.created, again.created]).toEqual([true, false]);
+    expect(again.grant).toEqual(first.grant);
+    await credit.grant({ amountMicros: -5_000_000, reference: "correction-1", note: "Charged twice", grantedBy: "admin" }, at);
+    expect(await credit.get(at)).toMatchObject({ hasCredit: true, prepaidMicros: 20_000_000 });
+    expect((await credit.listGrants()).map((g) => [g.reference, g.amountMicros, g.grantedBy])).toEqual([
+      ["charge-1", 25_000_000, "host"],
+      ["correction-1", -5_000_000, "admin"],
+    ]);
+  });
+
+  it("negative (CR9): another team's credit, grants, caps and months are never read or changed", async () => {
+    const a = await queuedRun();
+    const b = await queuedRun();
+    const [mine, theirs] = [stores().forTeam(a.teamId), stores().forTeam(b.teamId)];
+    await mine.setOverride(1_000_000, at);
+    await mine.grant({ amountMicros: 1_000, reference: "r", note: null, grantedBy: "host" }, at);
+    await mine.setCap("agent", a.run.agentId, 10);
+    expect((await mine.reserve(a.run.id, { month: "2026-11", micros: 5, agentId: a.run.agentId, userId: null })).ok).toBe(true);
+    expect(await theirs.get(at)).toMatchObject({ hasCredit: false, limitMicros: null, prepaidMicros: 0, reservedMicros: 0, caps: [] });
+    expect(await theirs.listGrants()).toEqual([]);
+    expect(await theirs.removeCap("agent", a.run.agentId)).toBe(false);
+    // A run of another team keeps its reserve: neither released nor charged from here.
+    await theirs.release(a.run.id);
+    await expect(theirs.charge(a.run.id, 5, { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() })).rejects.toThrow();
+    expect(await mine.get(at)).toMatchObject({ reservedMicros: 5, caps: [expect.objectContaining({ reservedMicros: 5 })] });
   });
 });

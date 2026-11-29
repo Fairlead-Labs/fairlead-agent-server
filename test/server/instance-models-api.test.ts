@@ -37,7 +37,7 @@ beforeAll(async () => {
       sealer: w.sealer,
       work: w.work,
       senders: noSenders,
-      instance: { models: w.instanceModels, keyNames: ["anthropic-eu", "openai-eu"], identity },
+      instance: { models: w.instanceModels, credit: w.credit, keyNames: ["anthropic-eu", "openai-eu"], identity },
       publicUrl: "http://127.0.0.1:9",
       now: () => w.at,
     });
@@ -74,6 +74,8 @@ async function team() {
   const [admin, member] = [await person(), await person()];
   const teamId = (await request(admin, "POST", "/teams", { name: "Finance" })).body.id as string;
   await request(admin, "POST", `/teams/${teamId}/members`, { userId: member.id, role: "member" });
+  // Credit, so its profiles may name an instance model (requirement 0006, CR5).
+  await w.credit.forTeam(teamId).setOverride(5_000_000, w.at);
   return { teamId, admin, member };
 }
 

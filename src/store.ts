@@ -80,7 +80,12 @@ export type WaitingOn =
       intervalMs: number;
       nextPollAt: string;
     }
-  | { kind: "credential"; callId: string; connection: string };
+  | { kind: "credential"; callId: string; connection: string }
+  /** Queued until its pool has credit again (requirement 0006): the pool that refused, the call's reserve, the user whose cap counts. */
+  | { kind: "credit"; callId: null; scope: CreditScope; needMicros: number; userId: string | null };
+
+/** A pool of credit: the team's month, or a cap of an agent or a user inside it. */
+export type CreditScope = "team" | "agent" | "user";
 
 /** One object a tool answered about: the call that read it and its version (the service's own, else a hash), never content. */
 export interface ReadVersion {
@@ -247,8 +252,7 @@ export interface TeamRunStore {
   listQuestions(query?: { state?: Question["state"]; sessionId?: string }): Promise<Question[]>;
   updateQuestion(id: string, version: number, changes: QuestionChanges): Promise<Question | undefined>;
 
-  /** Adds to the day's counters of an agent and user. */
-  /** Added to the day's row of the agent and user, and for an instance model's call to that model's row too. */
+    /** Added to the day's row of the agent and user, and for an instance model's call to that model's row too. */
   addUsage(day: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId?: string | null): Promise<void>;
   listUsage(from: string, to: string): Promise<UsageRow[]>;
   listInstanceUsage(from: string, to: string): Promise<InstanceUsageRow[]>;
@@ -458,6 +462,30 @@ function assignments(changes: object, fields: Record<string, [string, (value: un
     sets.push(`${column} = $${3 + values.length}`);
   }
   return { sets: sets.join(", "), values };
+}
+
+/** Adds to the day's usage of an agent and user, and for an instance model's call to that model's row, in the caller's transaction. */
+export async function addUsageIn(tx: SqlDatabase, teamId: string, on: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId: string | null = null) {
+  const tokens = [delta.inputTokens ?? 0, delta.outputTokens ?? 0, delta.cachedReadTokens ?? 0, delta.cacheWriteTokens ?? 0, delta.costMicros ?? 0];
+  await tx.query(
+    `INSERT INTO usage (team_id, day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (team_id, day, agent_id, user_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
+       input_tokens = usage.input_tokens + EXCLUDED.input_tokens, output_tokens = usage.output_tokens + EXCLUDED.output_tokens,
+       cached_read_tokens = usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
+       cost_micros = usage.cost_micros + EXCLUDED.cost_micros`,
+    [teamId, on, agentId, userId ?? "", delta.sessions ?? 0, delta.runs ?? 0, ...tokens],
+  );
+  if (instanceModelId === null) return;
+  await tx.query(
+    `INSERT INTO instance_usage (team_id, day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     ON CONFLICT (team_id, day, agent_id, user_id, instance_model_id) DO UPDATE SET
+       input_tokens = instance_usage.input_tokens + EXCLUDED.input_tokens, output_tokens = instance_usage.output_tokens + EXCLUDED.output_tokens,
+       cached_read_tokens = instance_usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = instance_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
+       cost_micros = instance_usage.cost_micros + EXCLUDED.cost_micros`,
+    [teamId, on, agentId, userId ?? "", instanceModelId, ...tokens],
+  );
 }
 
 class PostgresTeamRunStore implements TeamRunStore {
@@ -758,28 +786,7 @@ class PostgresTeamRunStore implements TeamRunStore {
   }
 
   async addUsage(on: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId: string | null = null) {
-    const tokens = [delta.inputTokens ?? 0, delta.outputTokens ?? 0, delta.cachedReadTokens ?? 0, delta.cacheWriteTokens ?? 0, delta.costMicros ?? 0];
-    await this.tx(async (tx) => {
-      await tx.query(
-        `INSERT INTO usage (team_id, day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         ON CONFLICT (team_id, day, agent_id, user_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
-           input_tokens = usage.input_tokens + EXCLUDED.input_tokens, output_tokens = usage.output_tokens + EXCLUDED.output_tokens,
-           cached_read_tokens = usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
-           cost_micros = usage.cost_micros + EXCLUDED.cost_micros`,
-        [this.teamId, on, agentId, userId ?? "", delta.sessions ?? 0, delta.runs ?? 0, ...tokens],
-      );
-      if (instanceModelId === null) return;
-      await tx.query(
-        `INSERT INTO instance_usage (team_id, day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (team_id, day, agent_id, user_id, instance_model_id) DO UPDATE SET
-           input_tokens = instance_usage.input_tokens + EXCLUDED.input_tokens, output_tokens = instance_usage.output_tokens + EXCLUDED.output_tokens,
-           cached_read_tokens = instance_usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = instance_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
-           cost_micros = instance_usage.cost_micros + EXCLUDED.cost_micros`,
-        [this.teamId, on, agentId, userId ?? "", instanceModelId, ...tokens],
-      );
-    });
+    await this.tx((tx) => addUsageIn(tx, this.teamId, on, agentId, userId, delta, instanceModelId));
   }
 
   async listUsage(from: string, to: string) {

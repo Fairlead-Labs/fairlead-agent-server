@@ -18,7 +18,7 @@ installation already knows.
 ## Decision
 
 1. **An installation may name one host** in its configuration. The host
-   is trusted for every team of the installation, and only for three
+   is trusted for every team of the installation, and only for four
    things:
    - **sending triggers** for any team, admitted by the host's own
      credential: a token of a configured OIDC issuer for a configured
@@ -31,7 +31,11 @@ installation already knows.
      and answered questions and a run that waits or ends, by ids and kinds
      only, signed or carrying an identity token. A question's text and its
      answer never leave through it: the people who may read them do so
-     through the API with their own sign-in.
+     through the API with their own sign-in;
+   - **a team's credit** for instance models: its monthly budget and
+     prepaid grants ([ADR 0007](0007-instance-models-and-credit.md)),
+     never an override or a correction, which are an installation
+     admin's.
 2. **Every trigger still names its team and agent,** and the server checks
    both: the agent is in that team and working there, a session it names
    is that agent's, owners it names are members. The host chooses which

@@ -6,6 +6,7 @@ export * from "./connections.js";
 export * from "./model/index.js";
 export * from "./profiles.js";
 export * from "./instance-models.js";
+export * from "./credit.js";
 export * from "./mcp/client.js";
 export * from "./mcp/oauth.js";
 export * from "./tools.js";

@@ -1,9 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
+import type { CreditEvent } from "./credit.js";
 
 /**
  * What the server announces (requirement 0004, *Work intake*; ADR 0006):
  * a new question for a session's owners, an answered one, a run that
- * waits, a run that ended. Ids and kinds only, never content: a question's
+ * waits, a run that ended, and a team's credit at 80 % and 100 % of a pool
+ * or its prepaid balance low or empty (requirement 0006). Ids and kinds only, never content: a question's
  * text and its answer are read through the API by the people who may. The
  * destination is a port; the host webhook is one adapter, a webhook per
  * team a later one. Announcing never holds up the work: a destination that
@@ -25,8 +27,10 @@ export type WorkEvent =
       ownerUserIds: string[];
     }
   | { type: "question.answered"; teamId: string; agentId: string; sessionId: string; runId: string; questionId: string; kind: "agent" | "runner" }
-  | { type: "run.waiting"; teamId: string; agentId: string; sessionId: string; runId: string; state: "input_required" | "auth_required"; waitingOn: string }
-  | { type: "run.ended"; teamId: string; agentId: string; sessionId: string; runId: string; state: "completed" | "cancelled" | "failed"; stopReason: string | null };
+  /** `queued` waiting on `credit`: its instance model's pool is used up (requirement 0006). */
+  | { type: "run.waiting"; teamId: string; agentId: string; sessionId: string; runId: string; state: "input_required" | "auth_required" | "queued"; waitingOn: string }
+  | { type: "run.ended"; teamId: string; agentId: string; sessionId: string; runId: string; state: "completed" | "cancelled" | "failed"; stopReason: string | null }
+  | CreditEvent;
 
 export interface Notifier {
   /** Never throws. */
