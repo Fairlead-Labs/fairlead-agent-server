@@ -1,7 +1,7 @@
 import type { AgentStore } from "./agents.js";
 import type { Directory } from "./directory/index.js";
 import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
-import { dueRuns, RUN_SLICE_MS, type RunStore } from "./store.js";
+import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
 
 /**
@@ -65,11 +65,13 @@ export function createScheduler({
     await runs.closeFinishedSessions(at);
     const team = agents.forTeam(teamId);
     const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.maxActiveSessions]));
-    for (const run of dueRuns(await runs.listRuns({ states: ["queued", "working"] }), at, (agentId) => caps.get(agentId) ?? 1)) {
+    // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.
+    const candidates: Run[] = [];
+    for (const run of await runs.listRuns({ states: ["queued", "working"] }))
+      if (!(run.state === "queued" && run.waitingOn?.kind === "credit" && credit && (await credit.forTeam(teamId).headroom(run.agentId, run.waitingOn.userId, at)) < run.waitingOn.needMicros)) candidates.push(run);
+    for (const run of dueRuns(candidates, at, (agentId) => caps.get(agentId) ?? 1)) {
       if (working.size >= concurrency) return;
       if (working.has(run.id) || (await agentHold(await team.findAgent(run.agentId), directory)) !== undefined) continue;
-      // A cheap look before the claim; the reserve in the run stays the guard.
-      if (run.waitingOn?.kind === "credit" && credit && (await credit.forTeam(teamId).headroom(run.agentId, run.waitingOn.userId, at)) < run.waitingOn.needMicros) continue;
       working.add(run.id);
       started.push(
         runner

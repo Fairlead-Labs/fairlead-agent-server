@@ -234,7 +234,7 @@ describe("the runs store (requirement 0001)", () => {
     expect((await db.query("SELECT id FROM runs")).rows).toEqual([]);
     expect((await db.query("SELECT id FROM sessions")).rows).toEqual([]);
     expect((await db.query("SELECT team_id FROM instance_usage")).rows).toEqual([]);
-    for (const table of ["credit", "credit_grants", "credit_caps", "credit_months"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows).toEqual([]);
+    for (const table of ["credit", "credit_grants", "credit_caps", "credit_months", "credit_reserves"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows).toEqual([]);
   });
 });
 
@@ -390,8 +390,37 @@ describe("the credit store (requirement 0006)", () => {
     expect(await theirs.listGrants()).toEqual([]);
     expect(await theirs.removeCap("agent", a.run.agentId)).toBe(false);
     // A run of another team keeps its reserve: neither released nor charged from here.
-    await theirs.release(a.run.id);
-    await expect(theirs.charge(a.run.id, 5, { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() })).rejects.toThrow();
-    expect(await mine.get(at)).toMatchObject({ reservedMicros: 5, caps: [expect.objectContaining({ reservedMicros: 5 })] });
+    const reserved = await mine.reserve(a.run.id, { month: "2026-11", micros: 5, agentId: a.run.agentId, userId: null });
+    if (!reserved.ok) throw new Error("not reserved");
+    await theirs.releaseRun(a.run.id);
+    await theirs.release(reserved.id);
+    await theirs.charge(reserved.id, 5, { month: "2026-11", agentId: b.run.agentId, userId: null }, { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() });
+    expect(await mine.get(at)).toMatchObject({ reservedMicros: 10, spentMicros: 0, caps: [expect.objectContaining({ reservedMicros: 10 })] });
+    expect(await theirs.get(at)).toMatchObject({ reservedMicros: 0, spentMicros: 5 });
+  });
+
+  it("CR10: reserves are kept per call: one released or charged leaves the run's others; a charge whose reserve is gone still charges, once; an ended run's reserve no longer counts", async () => {
+    const { teamId, run } = await queuedRun();
+    const credit = stores().forTeam(teamId);
+    await credit.setOverride(1_000, at);
+    const call = { month: "2026-11", agentId: run.agentId, userId: null };
+    const usage = { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() };
+    const [summary, step] = await Promise.all([credit.reserve(run.id, { ...call, micros: 100 }), credit.reserve(run.id, { ...call, micros: 200 })]);
+    if (!summary.ok || !step.ok) throw new Error("not reserved");
+    expect(await credit.get(at)).toMatchObject({ reservedMicros: 300 });
+    // A claim releases what the run held while its summary was still under way; both charges land, nothing released twice.
+    await credit.releaseRun(run.id);
+    const again = await credit.reserve(run.id, { ...call, micros: 400 });
+    if (!again.ok) throw new Error("not reserved");
+    await Promise.all([credit.charge(summary.id, 30, call, usage), credit.release(summary.id), credit.charge(step.id, 50, call, usage)]);
+    expect(await credit.get(at)).toMatchObject({ reservedMicros: 400, spentMicros: 80 });
+    await credit.charge(again.id, 60, call, usage);
+    expect(await credit.get(at)).toMatchObject({ reservedMicros: 0, spentMicros: 140 });
+    // Never released, but its run ended: it holds nothing.
+    expect((await credit.reserve(run.id, { ...call, micros: 500 })).ok).toBe(true);
+    const current = (await runs.forTeam(teamId).findRun(run.id))!;
+    await runs.forTeam(teamId).updateRun(run.id, current.version, { state: "cancelled", endedAt: T0, stopReason: "stopped" });
+    expect(await credit.get(at)).toMatchObject({ reservedMicros: 0 });
+    expect((await credit.reserve(randomUUID(), { ...call, micros: 860 })).ok).toBe(true);
   });
 });

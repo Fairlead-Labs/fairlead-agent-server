@@ -42,8 +42,10 @@ the money is spent, not after.
    only guard; a run that cannot reserve parks in the queue, like any run
    waiting, and nothing is skipped. The host sets a team's credit and adds
    prepaid grants; the server never charges anyone. The month's budget is
-   spent before the prepaid balance; the reserve lives on the run, so a
-   reserve left by a stopped process is released at the run's next claim.
+   spent before the prepaid balance. Each call's reserve is a row of its
+   own, and a pool's reserve is the sum of those of runs not ended: a run
+   that ends, however, holds nothing, and a stopped process's reserves
+   are released at the run's next claim.
 
 ## Rejected
 

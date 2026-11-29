@@ -11,6 +11,8 @@ import { addUsageIn, type CreditScope, type UsageDelta } from "./store.js";
  * instance model the runner reserves the call's worst case against every
  * pool it draws on, in one transaction holding the team's credit row; the
  * call's actual cost is charged and the reserve released with its usage.
+ * A pool's reserved amount is the sum of its live reserves, so a run that
+ * ended never holds credit, released or not.
  * The month's budget is spent first, then the prepaid balance. The
  * server never charges anyone.
  */
@@ -57,12 +59,16 @@ export type CreditEvent =
   | { type: "prepaid.low"; teamId: string }
   | { type: "prepaid.empty"; teamId: string };
 
-/** A call's reserve, kept on its run until charged or released. */
-interface Reserve {
+/** What a call draws on: the month, the agent and the user whose caps count. */
+export interface CreditCall {
   month: string;
-  micros: number;
   agentId: string;
   userId: string | null;
+}
+
+/** A call's reserve, kept by its id until charged or released; a run's that ended no longer counts. */
+export interface Reserve extends CreditCall {
+  micros: number;
 }
 
 export interface TeamCreditStore {
@@ -75,12 +81,14 @@ export interface TeamCreditStore {
   listGrants(): Promise<Grant[]>;
   setCap(subject: CreditCap["subject"], subjectId: string, monthlyMicros: number): Promise<void>;
   removeCap(subject: CreditCap["subject"], subjectId: string): Promise<boolean>;
-  /** Reserves `micros` for the run's next call against the team's month and the agent's and user's caps; the pool that refused otherwise. */
-  reserve(runId: string, reserve: Reserve): Promise<{ ok: true; events: CreditEvent[] } | { ok: false; scope: CreditScope; events: CreditEvent[] }>;
-  /** The run's call cost this much: charged to its reserve's month, the reserve released, its usage added, in one transaction. */
-  charge(runId: string, costMicros: number, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }): Promise<CreditEvent[]>;
-  /** Releases a run's reserve left by a call that never returned. */
-  release(runId: string): Promise<void>;
+  /** Reserves `micros` for one call of the run against the team's month and the agent's and user's caps: the reserve's id, else the pool that refused. */
+  reserve(runId: string, reserve: Reserve): Promise<{ ok: true; id: string; events: CreditEvent[] } | { ok: false; scope: CreditScope; events: CreditEvent[] }>;
+  /** A call cost this much: charged to the pools it drew on, its reserve (if still there) released, its usage added, in one transaction. */
+  charge(reserveId: string | null, costMicros: number, call: CreditCall, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }): Promise<CreditEvent[]>;
+  /** Releases a call's reserve: one that failed. */
+  release(reserveId: string): Promise<void>;
+  /** Releases every reserve of a run: calls cut off (the process stopped). */
+  releaseRun(runId: string): Promise<void>;
   /** What a call of the agent and user may reserve now: the least of the team's and their caps' headroom. */
   headroom(agentId: string, userId: string | null, at: Date): Promise<number>;
 }
@@ -116,6 +124,12 @@ interface Pools {
 const left = (pools: Pools, meter: Meter) =>
   meter.subject === "team" ? Math.max(0, (pools.limit ?? 0) - (meter.spent - meter.prepaidSpent)) + pools.prepaid - meter.reserved : meter.cap! - meter.spent - meter.reserved;
 const n = (value: unknown) => Number(value ?? 0);
+const ENDED = "('completed', 'cancelled', 'failed')";
+/** Reserves that still count this month: a run's that ended does not, whether or not anything released it. */
+const LIVE_RESERVES = `SELECT agent_id, user_id, micros FROM credit_reserves cr WHERE cr.team_id = $1 AND cr.month = $2
+  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED})`;
+const reservedOf = (live: Row[], subject: CreditScope | string, subjectId: string) =>
+  live.filter((r) => subject === "team" || (subject === "agent" ? r["agent_id"] === subjectId : r["user_id"] === subjectId)).reduce((sum, r) => sum + n(r["micros"]), 0);
 const nullable = (value: unknown) => (value === null || value === undefined ? null : Number(value));
 
 class PostgresTeamCreditStore implements TeamCreditStore {
@@ -133,7 +147,8 @@ class PostgresTeamCreditStore implements TeamCreditStore {
     return this.tx(async (tx) => {
       const credit = (await tx.query<Row>("SELECT monthly_micros, override_micros, low_micros, prepaid_micros FROM credit WHERE team_id = $1", [this.teamId])).rows[0];
       const granted = (await tx.query("SELECT 1 FROM credit_grants WHERE team_id = $1 LIMIT 1", [this.teamId])).rows.length > 0;
-      const months = (await tx.query<Row>("SELECT subject, subject_id, spent_micros, prepaid_micros, reserved_micros FROM credit_months WHERE team_id = $1 AND month = $2", [this.teamId, month])).rows;
+      const months = (await tx.query<Row>("SELECT subject, subject_id, spent_micros, prepaid_micros FROM credit_months WHERE team_id = $1 AND month = $2", [this.teamId, month])).rows;
+      const live = (await tx.query<Row>(LIVE_RESERVES, [this.teamId, month])).rows;
       const caps = (await tx.query<Row>("SELECT subject, subject_id, monthly_micros FROM credit_caps WHERE team_id = $1 ORDER BY subject, subject_id", [this.teamId])).rows;
       const meter = (subject: string, id: string) => months.find((m) => m["subject"] === subject && m["subject_id"] === id);
       const team = meter("team", "");
@@ -150,7 +165,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
         resetsAt: nextMonth(month),
         spentMicros: n(team?.["spent_micros"]),
         prepaidSpentMicros: n(team?.["prepaid_micros"]),
-        reservedMicros: n(team?.["reserved_micros"]),
+        reservedMicros: reservedOf(live, "team", ""),
         caps: caps.map((cap) => {
           const used = meter(cap["subject"] as string, cap["subject_id"] as string);
           return {
@@ -158,7 +173,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
             subjectId: cap["subject_id"] as string,
             monthlyMicros: n(cap["monthly_micros"]),
             spentMicros: n(used?.["spent_micros"]),
-            reservedMicros: n(used?.["reserved_micros"]),
+            reservedMicros: reservedOf(live, cap["subject"] as string, cap["subject_id"] as string),
           };
         }),
       };
@@ -202,7 +217,8 @@ class PostgresTeamCreditStore implements TeamCreditStore {
       if (created)
         // Back above the threshold, the next fall below it is told again.
         await tx.query(
-          `UPDATE credit SET prepaid_micros = prepaid_micros + $2, low_notified = low_notified AND (low_micros IS NULL OR prepaid_micros + $2 < low_micros), updated_at = $3 WHERE team_id = $1`,
+          `UPDATE credit SET prepaid_micros = prepaid_micros + $2, low_notified = low_notified AND (low_micros IS NULL OR prepaid_micros + $2 < low_micros),
+             empty_notified = empty_notified AND prepaid_micros + $2 <= 0, updated_at = $3 WHERE team_id = $1`,
           [this.teamId, given.amountMicros, at.toISOString()],
         );
       const row = (await tx.query<Row>("SELECT id, amount_micros, reference, note, granted_by, granted_at FROM credit_grants WHERE team_id = $1 AND reference = $2", [this.teamId, given.reference])).rows[0]!;
@@ -232,7 +248,8 @@ class PostgresTeamCreditStore implements TeamCreditStore {
 
   /** The pools a call of the agent and user draws on this month, each locked: the team's, then its caps; the team's credit row first, so reserves of one team queue. */
   private async pools(tx: SqlDatabase, month: string, agentId: string, userId: string | null): Promise<Pools> {
-    const credit = (await tx.query<Row>("SELECT monthly_micros, override_micros, prepaid_micros, low_micros, low_notified FROM credit WHERE team_id = $1 FOR UPDATE", [this.teamId])).rows[0];
+    const credit = (await tx.query<Row>("SELECT monthly_micros, override_micros, prepaid_micros, low_micros, low_notified, empty_notified FROM credit WHERE team_id = $1 FOR UPDATE", [this.teamId])).rows[0];
+    const live = (await tx.query<Row>(LIVE_RESERVES, [this.teamId, month])).rows;
     const caps = (
       await tx.query<Row>("SELECT subject, subject_id, monthly_micros FROM credit_caps WHERE team_id = $1 AND ((subject = 'agent' AND subject_id = $2) OR (subject = 'user' AND subject_id = $3))", [
         this.teamId,
@@ -245,14 +262,14 @@ class PostgresTeamCreditStore implements TeamCreditStore {
     for (const [subject, subjectId, cap] of subjects) {
       await tx.query("INSERT INTO credit_months (team_id, month, subject, subject_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [this.teamId, month, subject, subjectId]);
       const row = (
-        await tx.query<Row>("SELECT spent_micros, prepaid_micros, reserved_micros, notified FROM credit_months WHERE team_id = $1 AND month = $2 AND subject = $3 AND subject_id = $4 FOR UPDATE", [
+        await tx.query<Row>("SELECT spent_micros, prepaid_micros, notified FROM credit_months WHERE team_id = $1 AND month = $2 AND subject = $3 AND subject_id = $4 FOR UPDATE", [
           this.teamId,
           month,
           subject,
           subjectId,
         ])
       ).rows[0]!;
-      meters.push({ subject, subjectId, cap, spent: n(row["spent_micros"]), prepaidSpent: n(row["prepaid_micros"]), reserved: n(row["reserved_micros"]), notified: n(row["notified"]) });
+      meters.push({ subject, subjectId, cap, spent: n(row["spent_micros"]), prepaidSpent: n(row["prepaid_micros"]), reserved: reservedOf(live, subject, subjectId), notified: n(row["notified"]) });
     }
     const limit = credit ? (nullable(credit["override_micros"]) ?? nullable(credit["monthly_micros"])) : null;
     return { credit, limit, prepaid: n(credit?.["prepaid_micros"]), meters };
@@ -260,29 +277,30 @@ class PostgresTeamCreditStore implements TeamCreditStore {
 
   async reserve(runId: string, reserve: Reserve) {
     return this.tx(async (tx) => {
+      // Ended runs' reserves no longer count; dropped here so they do not pile up.
+      await tx.query(`DELETE FROM credit_reserves cr USING runs r WHERE cr.team_id = $1 AND r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED}`, [this.teamId]);
       const pools = await this.pools(tx, reserve.month, reserve.agentId, reserve.userId);
-      const events: CreditEvent[] = [];
       const short = pools.credit ? pools.meters.find((m) => left(pools, m) < reserve.micros) : pools.meters[0]!;
       if (short) {
-        // At its end: told once a month per pool; an empty prepaid balance each time it refuses.
-        const full = short.subject === "team" ? pools.limit !== null && pools.limit > 0 : true;
-        if (pools.credit && full && short.notified < 100) {
-          await this.notified(tx, reserve.month, short.subject, short.subjectId, 100);
-          events.push({ type: "credit.threshold", teamId: this.teamId, month: reserve.month, scope: short.subject, subjectId: short.subject === "team" ? null : short.subjectId, percent: 100 });
+        // A refusal is no spending: thresholds come from charges alone. An empty prepaid balance is told once until the next grant.
+        const events: CreditEvent[] = [];
+        if (short.subject === "team" && pools.credit && pools.prepaid <= 0 && pools.credit["empty_notified"] !== true && (await tx.query("SELECT 1 FROM credit_grants WHERE team_id = $1 LIMIT 1", [this.teamId])).rows.length > 0) {
+          await tx.query("UPDATE credit SET empty_notified = true WHERE team_id = $1", [this.teamId]);
+          events.push({ type: "prepaid.empty", teamId: this.teamId });
         }
-        if (short.subject === "team" && (await tx.query("SELECT 1 FROM credit_grants WHERE team_id = $1 LIMIT 1", [this.teamId])).rows.length > 0) events.push({ type: "prepaid.empty", teamId: this.teamId });
         return { ok: false as const, scope: short.subject, events };
       }
-      for (const meter of pools.meters)
-        await tx.query("UPDATE credit_months SET reserved_micros = reserved_micros + $5 WHERE team_id = $1 AND month = $2 AND subject = $3 AND subject_id = $4", [
-          this.teamId,
-          reserve.month,
-          meter.subject,
-          meter.subjectId,
-          reserve.micros,
-        ]);
-      await tx.query("UPDATE runs SET reserve = $3 WHERE team_id = $1 AND id = $2", [this.teamId, runId, JSON.stringify(reserve)]);
-      return { ok: true as const, events };
+      const id = randomUUID();
+      await tx.query("INSERT INTO credit_reserves (id, team_id, run_id, month, agent_id, user_id, micros) VALUES ($1, $2, $3, $4, $5, $6, $7)", [
+        id,
+        this.teamId,
+        runId,
+        reserve.month,
+        reserve.agentId,
+        reserve.userId,
+        reserve.micros,
+      ]);
+      return { ok: true as const, id, events: [] };
     });
   }
 
@@ -290,28 +308,19 @@ class PostgresTeamCreditStore implements TeamCreditStore {
     return tx.query("UPDATE credit_months SET notified = GREATEST(notified, $5) WHERE team_id = $1 AND month = $2 AND subject = $3 AND subject_id = $4", [this.teamId, month, subject, subjectId, percent]);
   }
 
-  /** The run's reserve, taken off it and off the pools it was reserved in. */
-  private async takeReserve(tx: SqlDatabase, runId: string): Promise<Reserve | undefined> {
-    const row = (await tx.query<{ reserve: Reserve | null }>("UPDATE runs r SET reserve = NULL FROM runs o WHERE r.team_id = $1 AND r.id = $2 AND o.id = r.id AND o.reserve IS NOT NULL RETURNING o.reserve", [this.teamId, runId])).rows[0];
-    if (!row?.reserve) return undefined;
-    const reserve = row.reserve;
-    await tx.query(
-      `UPDATE credit_months SET reserved_micros = GREATEST(0, reserved_micros - $3)
-        WHERE team_id = $1 AND month = $2 AND ((subject = 'team' AND subject_id = '') OR (subject = 'agent' AND subject_id = $4) OR (subject = 'user' AND subject_id = $5))`,
-      [this.teamId, reserve.month, reserve.micros, reserve.agentId, reserve.userId ?? ""],
-    );
-    return reserve;
+  async release(reserveId: string) {
+    await this.tx((tx) => tx.query("DELETE FROM credit_reserves WHERE team_id = $1 AND id = $2", [this.teamId, reserveId]));
   }
 
-  async release(runId: string) {
-    await this.tx((tx) => this.takeReserve(tx, runId));
+  async releaseRun(runId: string) {
+    await this.tx((tx) => tx.query("DELETE FROM credit_reserves WHERE team_id = $1 AND run_id = $2", [this.teamId, runId]));
   }
 
-  async charge(runId: string, costMicros: number, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }) {
+  async charge(reserveId: string | null, costMicros: number, call: CreditCall, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }) {
     return this.tx(async (tx) => {
-      const reserve = await this.takeReserve(tx, runId);
-      if (!reserve) throw new Error("A call on an instance model without a reserve");
-      const pools = await this.pools(tx, reserve.month, reserve.agentId, reserve.userId);
+      // Charged whether or not its reserve is still there: a claim may have released it while the call ran.
+      if (reserveId !== null) await tx.query("DELETE FROM credit_reserves WHERE team_id = $1 AND id = $2", [this.teamId, reserveId]);
+      const pools = await this.pools(tx, call.month, call.agentId, call.userId);
       const events: CreditEvent[] = [];
       const team = pools.meters[0]!;
       // The month's budget first, then the prepaid balance (which an estimate too low may take below zero, by one call at most).
@@ -320,7 +329,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
       for (const meter of pools.meters) {
         await tx.query("UPDATE credit_months SET spent_micros = spent_micros + $5, prepaid_micros = prepaid_micros + $6 WHERE team_id = $1 AND month = $2 AND subject = $3 AND subject_id = $4", [
           this.teamId,
-          reserve.month,
+          call.month,
           meter.subject,
           meter.subjectId,
           costMicros,
@@ -330,8 +339,8 @@ class PostgresTeamCreditStore implements TeamCreditStore {
         if (limit === null || limit <= 0) continue;
         const percent = used >= limit ? 100 : used * 10 >= limit * 8 ? 80 : 0;
         if (percent > meter.notified) {
-          await this.notified(tx, reserve.month, meter.subject, meter.subjectId, percent);
-          events.push({ type: "credit.threshold", teamId: this.teamId, month: reserve.month, scope: meter.subject, subjectId: meter.subject === "team" ? null : meter.subjectId, percent: percent as 80 | 100 });
+          await this.notified(tx, call.month, meter.subject, meter.subjectId, percent);
+          events.push({ type: "credit.threshold", teamId: this.teamId, month: call.month, scope: meter.subject, subjectId: meter.subject === "team" ? null : meter.subjectId, percent: percent as 80 | 100 });
         }
       }
       if (fromPrepaid > 0) {
@@ -343,7 +352,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
         const after = rows[0];
         if (after && after["low_notified"] === true && after["was"] !== true) events.push({ type: "prepaid.low", teamId: this.teamId });
       }
-      await addUsageIn(tx, this.teamId, usage.day, reserve.agentId, usage.userId, usage.delta, usage.instanceModelId);
+      await addUsageIn(tx, this.teamId, usage.day, call.agentId, usage.userId, usage.delta, usage.instanceModelId);
       return events;
     });
   }
