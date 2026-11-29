@@ -365,8 +365,9 @@ const INSTANCE_MODELS: readonly string[] = [
 /**
  * A team's credit for instance models (requirement 0006, phase 2): its
  * budget and prepaid balance, the prepaid grants (once per reference), the
- * caps inside it and the meter of each pool per month; a call's reserve
- * is kept on its run until charged or released.
+ * caps inside it, the meter of each pool per month, and each call's
+ * reserve until it is charged or released (an ended run's no longer
+ * counts).
  */
 const CREDIT: readonly string[] = [
   `CREATE TABLE credit (
@@ -376,6 +377,7 @@ const CREDIT: readonly string[] = [
         low_micros      bigint CHECK (low_micros >= 0),
         prepaid_micros  bigint NOT NULL DEFAULT 0,
         low_notified    boolean NOT NULL DEFAULT false,
+        empty_notified  boolean NOT NULL DEFAULT false,
         updated_at      timestamptz NOT NULL
       )`,
   ...rls("credit"),
@@ -406,12 +408,21 @@ const CREDIT: readonly string[] = [
         subject_id      text NOT NULL DEFAULT '',
         spent_micros    bigint NOT NULL DEFAULT 0,
         prepaid_micros  bigint NOT NULL DEFAULT 0,
-        reserved_micros bigint NOT NULL DEFAULT 0 CHECK (reserved_micros >= 0),
         notified        smallint NOT NULL DEFAULT 0,
         PRIMARY KEY (team_id, month, subject, subject_id)
       )`,
   ...rls("credit_months"),
-  `ALTER TABLE runs ADD COLUMN reserve jsonb`,
+  `CREATE TABLE credit_reserves (
+        id         uuid PRIMARY KEY,
+        team_id    text NOT NULL,
+        run_id     uuid NOT NULL,
+        month      text NOT NULL,
+        agent_id   text NOT NULL,
+        user_id    text,
+        micros     bigint NOT NULL CHECK (micros >= 0)
+      )`,
+  `CREATE INDEX credit_reserves_month ON credit_reserves (team_id, month)`,
+  ...rls("credit_reserves"),
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

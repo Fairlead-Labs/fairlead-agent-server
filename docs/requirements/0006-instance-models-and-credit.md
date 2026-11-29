@@ -98,26 +98,29 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   their month's spending, and when the month resets.
 - **A reserve before every call.** Before each call on an instance model,
   the summary's included, the runner reserves the call's worst case: the
-  request's estimated input (its characters ÷ 3) at the input price plus
-  its output limit at the output price, at the price in force. The reserve
-  is taken in one transaction against the team's pool (the month's budget
-  left plus the prepaid balance) and the agent's and user's caps; it is
-  kept on the run. After the call its exact cost is charged, to the
-  month's budget first and then the prepaid balance, together with the
-  usage row, and the reserve released; a failed call releases it. A
-  reserve left by a process that stopped is released when the run is
-  claimed again.
+  request's estimated input (its characters ÷ 3) at the larger of the
+  input and cache-write prices plus its output limit at the output price,
+  at the price in force. The reserve is taken in one transaction against
+  the team's pool (the month's budget left plus the prepaid balance) and
+  the agent's and user's caps, and kept by its own id. After the call its
+  exact cost is charged, to the month's budget first and then the prepaid
+  balance, together with the usage row, and that reserve released; a
+  failed call releases it. A charge whose reserve is already gone is still
+  charged. Reserves left by a process that stopped are released when the
+  run is claimed again, and a run that ended holds none: a pool's reserve
+  counts only runs that have not ended.
 - **Waiting on credit.** A run that cannot reserve makes no call: it goes
   back to `queued` from its checkpoint, waiting on `credit` (the pool
-  short and the amount needed), and the scheduler leaves it until that
-  pool has room again: a raised budget, override or cap, a grant, or a new
+  short and the amount needed), and the scheduler leaves it out, holding
+  none of its agent's active sessions, until that pool has room again: a raised budget, override or cap, a grant, or a new
   month. A summary that cannot be reserved is not written.
 - **The host webhook** hears, by ids and kinds only: `run.waiting` with
-  kind `credit` once per wait; `credit.threshold` when the team's pool or
-  a cap reaches 80 % and 100 % of the month's budget, each once a month;
-  `prepaid.low` when the balance falls below the team's threshold, once
-  until a grant; and `prepaid.empty` when a call finds the pool empty
-  after grants were made.
+  kind `credit` once per wait; `credit.threshold` when what the team's
+  pool or a cap has spent reaches 80 % and 100 % of its month's amount,
+  each once a month (a refused reserve is no spending); `prepaid.low` when
+  the balance falls below the team's threshold, once until a grant; and
+  `prepaid.empty` when a call is refused with grants made and the balance
+  at zero or below, once until a grant.
 - **Profiles.** A team without credit cannot make or switch a profile to
   an instance model (409 `No model credit`).
 
@@ -136,11 +139,12 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | IM7 | Negative: a run on a retired instance model fails `model-retired`, one whose key is no longer configured `instance-model-unavailable`, each without a model call | `test/runner.test.ts` |
 | IM8 | Every call's step records its cache-read and cache-write tokens, on a team's own account too, without a cost | `test/runner.test.ts` |
 | CR1 | Each call's worst case is reserved before it, then its exact cost charged and the reserve released; the month's budget is spent before the prepaid balance | `test/runner.test.ts` |
-| CR2 | Negative: a call that cannot be reserved is never made; the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at 80 % and 100 % | `test/runner.test.ts` |
+| CR2 | Negative: a call that cannot be reserved is never made; the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at the threshold it spent to, never of 100 % for a refusal; a threshold reached by spending is told (CR1) | `test/runner.test.ts` |
 | CR3 | A raised budget, a grant or a new month makes a waiting run claimable at the next tick, going on from its checkpoint. Negative: a team without credit makes no call on an instance model | `test/runner.test.ts` |
-| CR4 | Negative: a cap below the pool holds only its agent's or user's runs; another agent of the team goes on | `test/runner.test.ts` |
+| CR4 | Negative: a cap below the pool holds only its agent's or user's runs; another agent of the team goes on, and runs waiting on credit hold none of their agent's active sessions | `test/runner.test.ts` |
 | CR5 | Negative: two calls racing for the last credit: exactly one is reserved | `test/stores.test.ts` |
-| CR6 | A reserve left by a call cut off is released when the run is claimed again | `test/runner.test.ts` |
-| CR7 | A grant sent twice counts once; a correction is a negative grant; the prepaid balance pays past the month's budget, and the host hears when it falls below its threshold and when it runs empty | `test/stores.test.ts`, `test/runner.test.ts` |
+| CR6 | Reserves left by calls cut off are released when the run is claimed again | `test/runner.test.ts` |
+| CR7 | A grant sent twice counts once; a correction is a negative grant; the prepaid balance pays past the month's budget, and the host hears when it falls below its threshold and, once until a grant, when it is empty | `test/stores.test.ts`, `test/runner.test.ts` |
 | CR8 | The host sets the month's budget and threshold and adds grants; an installation admin overrides and corrects; the team's admins set caps; every member reads it. Negative: the host sets no override and no negative grant; a team admin sets no budget and adds no grant; a member sets no cap; a cap on an agent or user outside the team is refused; no one reads another team's credit; a team without credit cannot put a profile on an instance model (409) | `test/server/credit-api.test.ts` |
 | CR9 | Negative: another team's credit, grants, caps and months are never read or changed (row-level security) | `test/stores.test.ts` |
+| CR10 | Reserves are kept per call: one released or charged leaves the run's others; a charge whose reserve is gone still charges, once; an ended run's reserve no longer counts | `test/stores.test.ts` |

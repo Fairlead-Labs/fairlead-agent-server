@@ -668,11 +668,13 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     expect(ended).toMatchObject({ state: "completed", stopReason: "final" });
     const spent = cost(2_000, 40) + cost(2_100, 30);
     expect(await credit(teamId)).toMatchObject({ limitMicros: 10_000, month: "2026-11", resetsAt: "2026-12-01T00:00:00.000Z", spentMicros: spent, reservedMicros: 0, prepaidSpentMicros: spent - 10_000, prepaidMicros: 1_000_000 - (spent - 10_000) });
-    const run = await inTeam(w.db, teamId, (tx) => tx.query<{ reserve: unknown }>("SELECT reserve FROM runs WHERE id = $1", [runId]));
-    expect(run.rows).toEqual([{ reserve: null }]);
+    const reserves = await inTeam(w.db, teamId, (tx) => tx.query("SELECT id FROM credit_reserves WHERE run_id = $1", [runId]));
+    expect(reserves.rows).toEqual([]);
+    // Thresholds come from what was spent: the first call alone took the month's budget.
+    expect(creditEvents().filter((e) => e.type === "credit.threshold")).toEqual([expect.objectContaining({ scope: "team", percent: 100 })]);
   });
 
-  it("CR2: a call that cannot be reserved is never made: the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at 80 % and 100 %", async () => {
+  it("CR2: a call that cannot be reserved is never made: the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at 80 % (spent), never of 100 % it did not spend", async () => {
     w.hostTools.push(lookup);
     const { teamId, agent } = await onInstance(150_000);
     const { sessionId } = await hostTrigger(teamId, agent.id);
@@ -684,7 +686,6 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     expect((await credit(teamId)).spentMicros).toBe(cost(40_000, 20));
     expect(creditEvents()).toEqual([
       expect.objectContaining({ type: "credit.threshold", teamId, month: "2026-11", scope: "team", subjectId: null, percent: 80 }),
-      expect.objectContaining({ type: "credit.threshold", teamId, scope: "team", percent: 100 }),
       expect.objectContaining({ type: "run.waiting", runId: run.id, state: "queued", waitingOn: "credit" }),
     ]);
     // Still short: not claimed at all, so no model call and no service opened.
@@ -761,13 +762,22 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     const theirs = await w.work.receive({ teamId, agentId: other.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: JSON.stringify({ text: "Book it" }) });
     await w.tick();
     expect(await lastRun(teamId, theirs.sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit", scope: "user", userId: member } });
+    expect(creditEvents().filter((e) => e.type === "credit.threshold")).toEqual([]);
+
+    // Their waiting runs take none of the agent's slots: another person's run on the same agent goes on.
+    await w.agents.forTeam(teamId).updateAgent(other.id, (await w.agents.forTeam(teamId).findAgent(other.id))!.version, { maxActiveSessions: 1 });
+    const next = await hostTrigger(teamId, other.id, { task: "Another" });
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, next.sessionId)).toMatchObject({ state: "completed" });
+    expect(await lastRun(teamId, theirs.sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit" } });
   });
 
   it("CR6: a reserve left by a call cut off (the process stopped) is given back when the run is claimed again", async () => {
     const { teamId, agent } = await onInstance(200_000);
     const { sessionId } = await hostTrigger(teamId, agent.id);
     const run = await lastRun(teamId, sessionId);
-    expect((await w.credit.forTeam(teamId).reserve(run.id, { month: "2026-11", micros: 150_000, agentId: agent.id, userId: null })).ok).toBe(true);
+    for (const micros of [100_000, 50_000]) expect((await w.credit.forTeam(teamId).reserve(run.id, { month: "2026-11", micros, agentId: agent.id, userId: null })).ok).toBe(true);
     expect((await credit(teamId)).reservedMicros).toBe(150_000);
     w.anthropic.script(say("Done."), say("Summary."));
     await w.tick();
@@ -785,6 +795,17 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     await w.tick();
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", waitingOn: { kind: "credit", scope: "team" } });
     expect(await credit(teamId)).toMatchObject({ prepaidMicros: 300_000 - cost(60_000, 20), prepaidSpentMicros: cost(60_000, 20) });
-    expect(creditEvents().map((e) => e.type)).toEqual(["prepaid.low", "prepaid.empty", "run.waiting"]);
+    expect(creditEvents().map((e) => e.type)).toEqual(["prepaid.low", "run.waiting"]);
+
+    // Empty: told once at the next refusal, again only after a grant.
+    const store = w.credit.forTeam(teamId);
+    await store.grant({ amountMicros: -(await credit(teamId)).prepaidMicros, reference: "correction-1", note: "Taken back", grantedBy: "admin" }, w.at);
+    const reserve = { month: "2026-11", micros: 1, agentId: agent.id, userId: null };
+    const runId = (await lastRun(teamId, sessionId)).id;
+    expect((await store.reserve(runId, reserve)).events).toEqual([{ type: "prepaid.empty", teamId }]);
+    expect((await store.reserve(runId, reserve)).events).toEqual([]);
+    await store.grant({ amountMicros: 1, reference: "invoice-2", note: null, grantedBy: "host" }, w.at);
+    await store.grant({ amountMicros: -1, reference: "correction-2", note: "Taken back", grantedBy: "admin" }, w.at);
+    expect((await store.reserve(runId, reserve)).events).toEqual([{ type: "prepaid.empty", teamId }]);
   });
 });
