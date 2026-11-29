@@ -219,11 +219,13 @@ describe("the runs store (requirement 0001)", () => {
     await a.team.insertRun(queued);
     await a.team.insertQuestion({ id: randomUUID(), teamId: a.teamId, sessionId: a.session.id, runId: run.id, kind: "agent", cause: null, body: sealed, state: "open", answer: null, answeredBy: null, createdAt: T0, answeredAt: null, version: 1 });
     await a.team.addUsage("2026-11-21", a.agent.id, null, { runs: 1 });
+    await a.team.addUsage("2026-11-21", a.agent.id, null, { inputTokens: 10, costMicros: 5 }, randomUUID());
     expect(await b.team.findSession(a.session.id)).toBeUndefined();
     expect(await b.team.findRun(run.id)).toBeUndefined();
     expect(await b.team.listRuns()).toEqual([]);
     expect(await b.team.listQuestions()).toEqual([]);
     expect(await b.team.listUsage("2026-01-01", "2026-12-31")).toEqual([]);
+    expect(await b.team.listInstanceUsage("2026-01-01", "2026-12-31")).toEqual([]);
     expect(await b.team.claim(queued.id, new Date(T0))).toBeUndefined();
     expect(await b.team.updateRun(queued.id, 1, { state: "cancelled" })).toBeUndefined();
     expect(await b.team.purgeTranscripts(new Date(T0))).toBe(0);
@@ -231,6 +233,7 @@ describe("the runs store (requirement 0001)", () => {
     // Row-level security on its own: with no team bound, the role reads nothing.
     expect((await db.query("SELECT id FROM runs")).rows).toEqual([]);
     expect((await db.query("SELECT id FROM sessions")).rows).toEqual([]);
+    expect((await db.query("SELECT team_id FROM instance_usage")).rows).toEqual([]);
   });
 });
 

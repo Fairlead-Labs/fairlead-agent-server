@@ -47,7 +47,7 @@ describe("instance models and prices (IM2)", () => {
     expect((await models.list({ live: true })).map((m) => m.id)).not.toContain(made.id);
   });
 
-  it("a price applies from its validFrom, the newest row in force; the history stays", async () => {
+  it("a price applies from its validFrom, the newest row in force; the history stays; a second row at the same start is refused", async () => {
     const made = await models.create(SONNET, PRICE, T0);
     const dearer = { ...PRICE, output: PRICE.output * 2 };
     await models.addPrice(made.id, dearer, later(60));
@@ -58,6 +58,8 @@ describe("instance models and prices (IM2)", () => {
       { ...PRICE, validFrom: T0 },
       { ...dearer, validFrom: later(60) },
     ]);
-    expect(await models.priceAt(made.id, later(-1))).toBeUndefined();
+    // A clock behind the one that stamped the first row still prices the call: never free.
+    expect(await models.priceAt(made.id, later(-1))).toEqual({ ...PRICE, validFrom: T0 });
+    expect(await models.addPrice(made.id, PRICE, later(60))).toBe(false);
   });
 });

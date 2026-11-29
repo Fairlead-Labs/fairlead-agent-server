@@ -310,8 +310,9 @@ const TEAM_PROFILES: readonly string[] = [
 /**
  * Instance models and the cost of every call (requirement 0006): the
  * installation's models and prices, outside team scope like the directory;
- * cache tokens on every step and usage row, and for an instance model its
- * id and the call's cost, usage kept per instance model ('' for none).
+ * cache tokens and cost on every step and usage row, and the instance
+ * models' usage per model in a table of its own, so `usage` keeps its key
+ * and a version still running during a deploy keeps writing it.
  */
 const INSTANCE_MODELS: readonly string[] = [
   `CREATE TABLE instance_models (
@@ -344,9 +345,21 @@ const INSTANCE_MODELS: readonly string[] = [
         ADD COLUMN instance_model_id uuid`,
   `ALTER TABLE usage ADD COLUMN cached_read_tokens bigint NOT NULL DEFAULT 0,
         ADD COLUMN cache_write_tokens bigint NOT NULL DEFAULT 0,
-        ADD COLUMN cost_micros bigint NOT NULL DEFAULT 0,
-        ADD COLUMN instance_model_id text NOT NULL DEFAULT ''`,
-  `ALTER TABLE usage DROP CONSTRAINT usage_pkey, ADD PRIMARY KEY (team_id, day, agent_id, user_id, instance_model_id)`,
+        ADD COLUMN cost_micros bigint NOT NULL DEFAULT 0`,
+  `CREATE TABLE instance_usage (
+        team_id            text NOT NULL,
+        day                date NOT NULL,
+        agent_id           uuid NOT NULL,
+        user_id            text NOT NULL DEFAULT '',
+        instance_model_id  uuid NOT NULL,
+        input_tokens       bigint NOT NULL DEFAULT 0,
+        output_tokens      bigint NOT NULL DEFAULT 0,
+        cached_read_tokens bigint NOT NULL DEFAULT 0,
+        cache_write_tokens bigint NOT NULL DEFAULT 0,
+        cost_micros        bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (team_id, day, agent_id, user_id, instance_model_id)
+      )`,
+  ...rls("instance_usage"),
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

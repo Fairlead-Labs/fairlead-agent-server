@@ -14,10 +14,13 @@ mapped to tests) and decisions (`docs/adr/`) are the specification.
 3. **Teams first**: every record carries `team_id`; stores are reached
    through `forTeam(teamId)`, Postgres enforces it by row-level security.
    A new table without both is a bug, and needs a cross-team negative test.
-   The one exception is the directory (`src/directory/`, schema
+   The exceptions are the directory (`src/directory/`, schema
    `directory`), which says who is in which team: its calls name their
    team or user, and it holds nothing product-specific, because another
-   product may share its tables (requirement 0003, ADR 0003).
+   product may share its tables (requirement 0003, ADR 0003); and the
+   installation's instance models and their prices (`instance_models`,
+   `instance_model_prices`), which no team holds and only installation
+   admins change (requirement 0006, ADR 0007).
 4. **No power of its own**: tools only over MCP, apart from the fixed
    list about the work (`delegate`, a session's state, asking a
    coordinator, the default memory; ADR 0001, ADR 0005), each with a
