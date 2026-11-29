@@ -30,9 +30,10 @@ accounts, which any team may pick, paid from the team's credit.
   route) or a project and location (Vertex AI), an effort and, on the
   Anthropic routes, its cache window (`5m` by default), fixed at creation
   so that one cache-write price holds. It is made with its first price, so
-  every live model can be priced. Its name, effort and key name change by
-  compare-and-set; it is retired, never deleted, and a retired model never
-  comes back.
+  every live model can be priced. A Vertex AI model needs the
+  installation's identity configured. Its name, effort and key name change
+  by compare-and-set; it is retired, never deleted, and a retired model
+  never comes back: changing it or its prices is 409.
 - **Prices** are per million tokens in micro-euros (millionths of a euro),
   for uncached input, cache reads, cache writes and output. A price row
   applies from its `validFrom` (now or later, never earlier) until the
@@ -40,7 +41,8 @@ accounts, which any team may pick, paid from the team's credit.
 - **Managed by installation admins** (`OIDC_ADMIN_ROLE`): `GET`, `POST
   /instance-models`, `PATCH /instance-models/:id`, `POST …/:id/retire`,
   `GET` and `POST …/:id/prices`. Every signed-in user lists the live
-  models with their current price, without the key name.
+  models with their current price, without the key name or the
+  installation's project.
 
 ## Profiles on an instance model
 
@@ -50,7 +52,9 @@ accounts, which any team may pick, paid from the team's credit.
   A retired or unknown model is 400. Its `model` is the instance model's,
   for display.
 - A run on a profile whose instance model was retired meanwhile fails
-  without a model call (`model-retired`).
+  without a model call (`model-retired`); one whose key or identity the
+  installation no longer has fails the same way
+  (`instance-model-unavailable`), which only the installation can fix.
 
 ## Cost of every call
 
@@ -58,10 +62,13 @@ accounts, which any team may pick, paid from the team's credit.
   output tokens, and for an instance model the model and the call's cost
   in micro-euros: `ceil((uncached × input + cache reads × cache read +
   cache writes × cache write + output × output) / 1,000,000)` at the price
-  in force at the call. A later price change leaves it as it was.
-- Usage per day, agent and user is kept per instance model too (none for
-  a team's own account), with cache tokens and cost; a team's admins read
-  it, an installation admin each team's totals with its cost.
+  in force when the call was made (before the first price row starts, as
+  read by a clock behind the one that stamped it, that first row: a call
+  is never free). A later price change leaves it as it was.
+- Usage per day, agent and user gains the cache tokens and the cost; the
+  instance models' share is kept per model beside it (`instanceUsage` in
+  the usage answer), so the usage rows keep their key. A team's admins
+  read both, an installation admin each team's totals with its cost.
 
 ## Credit (phase 2, specified)
 
@@ -85,10 +92,10 @@ accounts, which any team may pick, paid from the team's credit.
 | Id | Criterion | Test |
 |----|-----------|------|
 | IM1 | A call's cost from its tokens and the price in force: uncached, cache reads, cache writes and output each at their price, rounded up to a micro-euro; nothing for no tokens | `test/instance-models.test.ts` |
-| IM2 | Instance models are made with their first price, changed by compare-and-set, retired for good; a price applies from its `validFrom`, the newest row in force | `test/instance-models.test.ts` |
+| IM2 | Instance models are made with their first price, changed by compare-and-set, retired for good; a price applies from its `validFrom`, the newest row in force, the first row before it starts. Negative: a second row at the same start is refused | `test/instance-models.test.ts` |
 | IM3 | `INSTANCE_MODEL_KEYS` read at the start. Negative: a malformed list, a bad name, a name twice or a named variable unset stops the start, naming the variable and never a value | `test/server/startup-config.test.ts` |
-| IM4 | Installation admins manage instance models and prices; every signed-in user lists the live ones with their price. Negative: a team admin cannot manage them; the key name is never shown to a non-admin, and no answer holds a key value; a key name not configured, a route's missing project or location, a price below zero or one starting in the past is 400 | `test/server/instance-models-api.test.ts` |
+| IM4 | Installation admins manage instance models and prices; every signed-in user lists the live ones with their price. Negative: a team admin cannot manage them; the key name and project are never shown to a non-admin, and no answer holds a key value; a key name not configured, a route's missing project or location, Vertex AI without the installation's identity, a price below zero or one starting in the past is 400; a price at a start already taken, or any change to a retired model, is 409 | `test/server/instance-models-api.test.ts` |
 | IM5 | A profile on an instance model holds its name and effort only. Negative: with an API key, region, project or cache window, or on a retired or unknown model, it is 400 | `test/server/instance-models-api.test.ts` |
-| IM6 | A run on an instance model calls it with the installation's key; its steps carry the cache tokens, the model and the exact cost at the price in force, and the usage rows sum them per model; a price changed later costs the next call more and the earlier ones the same | `test/runner.test.ts` |
-| IM7 | Negative: a run on a retired instance model fails `model-retired` without a model call | `test/runner.test.ts` |
+| IM6 | A run on an instance model calls it with the installation's key; its steps carry the cache tokens, the model and the exact cost at the price in force, summed in the usage row and the model's own; a price changed later costs the next call more and the earlier ones the same | `test/runner.test.ts` |
+| IM7 | Negative: a run on a retired instance model fails `model-retired`, one whose key is no longer configured `instance-model-unavailable`, each without a model call | `test/runner.test.ts` |
 | IM8 | Every call's step records its cache-read and cache-write tokens, on a team's own account too, without a cost | `test/runner.test.ts` |

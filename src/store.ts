@@ -172,8 +172,10 @@ export interface UsageRow {
   cacheWriteTokens: number;
   /** Instance models' calls only (requirement 0006). */
   costMicros: number;
-  /** The instance model the row counts; null for the team's own accounts (and for sessions and runs). */
-  instanceModelId: string | null;
+}
+/** An instance model's share of a day's usage (requirement 0006). */
+export interface InstanceUsageRow extends Pick<UsageRow, "day" | "agentId" | "userId" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros"> {
+  instanceModelId: string;
 }
 export type UsageDelta = Partial<Pick<UsageRow, "sessions" | "runs" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros">>;
 
@@ -246,9 +248,10 @@ export interface TeamRunStore {
   updateQuestion(id: string, version: number, changes: QuestionChanges): Promise<Question | undefined>;
 
   /** Adds to the day's counters of an agent and user. */
-  /** Added to the day's row of the agent, user and instance model (none: the team's own account). */
+  /** Added to the day's row of the agent and user, and for an instance model's call to that model's row too. */
   addUsage(day: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId?: string | null): Promise<void>;
   listUsage(from: string, to: string): Promise<UsageRow[]>;
+  listInstanceUsage(from: string, to: string): Promise<InstanceUsageRow[]>;
 
   /** Drops transcripts, summaries, results and delivered triggers' bodies of runs ended before `before`; answers how many runs. */
   purgeTranscripts(before: Date): Promise<number>;
@@ -315,6 +318,13 @@ export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentI
 }
 
 type Row = Record<string, unknown>;
+const tokensOf = (row: Row) => ({
+  inputTokens: Number(row["input_tokens"]),
+  outputTokens: Number(row["output_tokens"]),
+  cachedReadTokens: Number(row["cached_read_tokens"]),
+  cacheWriteTokens: Number(row["cache_write_tokens"]),
+  costMicros: Number(row["cost_micros"]),
+});
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
 const day = (value: unknown) => (value === null || value === undefined ? null : value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10));
 const isUniqueViolation = (error: unknown) => typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
@@ -748,52 +758,48 @@ class PostgresTeamRunStore implements TeamRunStore {
   }
 
   async addUsage(on: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId: string | null = null) {
-    await this.tx((tx) =>
-      tx.query(
-        `INSERT INTO usage (team_id, day, agent_id, user_id, instance_model_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT (team_id, day, agent_id, user_id, instance_model_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
+    const tokens = [delta.inputTokens ?? 0, delta.outputTokens ?? 0, delta.cachedReadTokens ?? 0, delta.cacheWriteTokens ?? 0, delta.costMicros ?? 0];
+    await this.tx(async (tx) => {
+      await tx.query(
+        `INSERT INTO usage (team_id, day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (team_id, day, agent_id, user_id) DO UPDATE SET sessions = usage.sessions + EXCLUDED.sessions, runs = usage.runs + EXCLUDED.runs,
            input_tokens = usage.input_tokens + EXCLUDED.input_tokens, output_tokens = usage.output_tokens + EXCLUDED.output_tokens,
            cached_read_tokens = usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
            cost_micros = usage.cost_micros + EXCLUDED.cost_micros`,
-        [
-          this.teamId,
-          on,
-          agentId,
-          userId ?? "",
-          instanceModelId ?? "",
-          delta.sessions ?? 0,
-          delta.runs ?? 0,
-          delta.inputTokens ?? 0,
-          delta.outputTokens ?? 0,
-          delta.cachedReadTokens ?? 0,
-          delta.cacheWriteTokens ?? 0,
-          delta.costMicros ?? 0,
-        ],
-      ),
-    );
+        [this.teamId, on, agentId, userId ?? "", delta.sessions ?? 0, delta.runs ?? 0, ...tokens],
+      );
+      if (instanceModelId === null) return;
+      await tx.query(
+        `INSERT INTO instance_usage (team_id, day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (team_id, day, agent_id, user_id, instance_model_id) DO UPDATE SET
+           input_tokens = instance_usage.input_tokens + EXCLUDED.input_tokens, output_tokens = instance_usage.output_tokens + EXCLUDED.output_tokens,
+           cached_read_tokens = instance_usage.cached_read_tokens + EXCLUDED.cached_read_tokens, cache_write_tokens = instance_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,
+           cost_micros = instance_usage.cost_micros + EXCLUDED.cost_micros`,
+        [this.teamId, on, agentId, userId ?? "", instanceModelId, ...tokens],
+      );
+    });
   }
 
   async listUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        "SELECT day, agent_id, user_id, instance_model_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id",
+        "SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id",
         [this.teamId, from, to],
       ),
     );
-    return rows.map((row) => ({
-      day: day(row["day"])!,
-      agentId: row["agent_id"] as string,
-      userId: row["user_id"] as string,
-      sessions: Number(row["sessions"]),
-      runs: Number(row["runs"]),
-      inputTokens: Number(row["input_tokens"]),
-      outputTokens: Number(row["output_tokens"]),
-      cachedReadTokens: Number(row["cached_read_tokens"]),
-      cacheWriteTokens: Number(row["cache_write_tokens"]),
-      costMicros: Number(row["cost_micros"]),
-      instanceModelId: (row["instance_model_id"] as string) || null,
-    }));
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, sessions: Number(row["sessions"]), runs: Number(row["runs"]) }));
+  }
+
+  async listInstanceUsage(from: string, to: string) {
+    const { rows } = await this.tx((tx) =>
+      tx.query<Row>(
+        "SELECT day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM instance_usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id",
+        [this.teamId, from, to],
+      ),
+    );
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string }));
   }
 
   async purgeTranscripts(before: Date) {

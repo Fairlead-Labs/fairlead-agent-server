@@ -609,8 +609,9 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
       expect.objectContaining({ kind: "model", inputTokens: 2_000, cachedRead: 0, cacheWrite: 1_990, outputTokens: 40, instanceModelId: model.id, costMicros: cost(2_000, 40) }),
       expect.objectContaining({ kind: "summary", inputTokens: 2_100, cacheWrite: 2_090, outputTokens: 30, instanceModelId: model.id, costMicros: cost(2_100, 30) }),
     ]);
-    const usage = await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30");
-    expect(usage.find((row) => row.instanceModelId === model.id)).toMatchObject({ inputTokens: 4_100, cacheWriteTokens: 4_080, outputTokens: 70, costMicros: cost(2_000, 40) + cost(2_100, 30) });
+    const spent = { inputTokens: 4_100, cacheWriteTokens: 4_080, outputTokens: 70, costMicros: cost(2_000, 40) + cost(2_100, 30) };
+    expect(await w.store.forTeam(teamId).listInstanceUsage("2026-11-01", "2026-11-30")).toEqual([expect.objectContaining({ agentId: agent.id, instanceModelId: model.id, ...spent })]);
+    expect(await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30")).toEqual([expect.objectContaining({ agentId: agent.id, sessions: 1, runs: 1, ...spent })]);
 
     // A dearer price from now on: the next call costs more, the earlier steps the same.
     const dearer = { ...PRICE, output: PRICE.output * 3 };
@@ -624,12 +625,17 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     expect((await w.store.forTeam(teamId).listSteps(run.id))[0]).toMatchObject({ costMicros: cost(2_000, 40) });
   });
 
-  it("negative (IM7): a run on a retired instance model fails `model-retired` without a model call", async () => {
+  it("negative (IM7): a run on a retired instance model fails `model-retired`, one whose key the installation no longer has `instance-model-unavailable`, each without a model call", async () => {
     const { teamId, agent, model } = await onInstance();
     await w.instanceModels.retire(model.id, w.at.toISOString());
     const { sessionId } = await hostTrigger(teamId, agent.id);
     await w.tick();
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "model-retired" });
+    const keyless = await onInstance();
+    await w.instanceModels.update(keyless.model.id, 1, { keyName: "no-longer-configured" }, w.at.toISOString());
+    const second = await hostTrigger(keyless.teamId, keyless.agent.id);
+    await w.tick();
+    expect(await lastRun(keyless.teamId, second.sessionId)).toMatchObject({ state: "failed", stopReason: "instance-model-unavailable" });
     expect(w.anthropic.requests).toEqual([]);
   });
 
@@ -640,6 +646,7 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     await w.tick();
     const steps = await w.store.forTeam(teamId).listSteps((await lastRun(teamId, sessionId)).id);
     expect(steps[0]).toMatchObject({ kind: "model", inputTokens: 1_000, cachedRead: 0, cacheWrite: 990, costMicros: null, instanceModelId: null });
-    expect((await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30"))[0]).toMatchObject({ cacheWriteTokens: 1_980, costMicros: 0, instanceModelId: null });
+    expect((await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30"))[0]).toMatchObject({ cacheWriteTokens: 1_980, costMicros: 0 });
+    expect(await w.store.forTeam(teamId).listInstanceUsage("2026-11-01", "2026-11-30")).toEqual([]);
   });
 });

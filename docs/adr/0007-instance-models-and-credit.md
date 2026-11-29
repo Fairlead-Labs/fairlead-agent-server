@@ -63,3 +63,6 @@ the money is spent, not after.
   carries their processing terms for its teams.
 - Every call on an instance model reads the price row in force; the cost
   of a past call is its step's, never recomputed.
+- The instance models' usage per model is a table of its own beside
+  `usage`, whose key stays (day, agent, user): a version still running
+  during a deploy keeps writing it.

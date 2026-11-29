@@ -162,8 +162,8 @@ export function createRunner(deps: RunnerDependencies) {
   const playbooks: Record<PlaybookLanguage, Playbook[]> = { en: loadPlaybooks("en"), de: loadPlaybooks("de") };
   const clientFor = deps.client ?? ((choice: ModelChoice, context: ClientContext) => createModelClient(choice.target, context));
 
-  /** The agent's model: its profile (its team's, by the store's scope), its API key opened; `retired` for an instance model no longer offered. */
-  async function modelOf(teamId: string, agent: Agent): Promise<ModelChoice | "retired" | undefined> {
+  /** The agent's model: its profile (its team's, by the store's scope), its API key opened; for an instance model `retired` when no longer offered, `unavailable` when the installation lacks its key or identity. */
+  async function modelOf(teamId: string, agent: Agent): Promise<ModelChoice | "retired" | "unavailable" | undefined> {
     if (agent.profileId === null) return undefined;
     const profile = await deps.agents.forTeam(teamId).findProfile(agent.profileId);
     if (!profile) return undefined;
@@ -172,7 +172,8 @@ export function createRunner(deps: RunnerDependencies) {
       if (!model || model.retiredAt !== null) return "retired";
       const target = instanceTargetOf(model, deps.instance!.keys, deps.instance!.identity !== undefined);
       const effort = profile.effort ?? model.effort;
-      return target && { target, instanceModelId: model.id, ...(effort ? { effort } : {}), ...(model.cacheWindow ? { cacheTtl: model.cacheWindow } : {}) };
+      if (!target) return "unavailable";
+      return { target, instanceModelId: model.id, ...(effort ? { effort } : {}), ...(model.cacheWindow ? { cacheTtl: model.cacheWindow } : {}) };
     }
     const apiKey = profile.apiKey === null ? undefined : await deps.sealer.open(teamId, "model-key", profile.apiKey);
     const target = modelTargetOf(profile, apiKey);
@@ -194,12 +195,13 @@ export function createRunner(deps: RunnerDependencies) {
     return clientFor(choice, { ...context, identity });
   };
 
-  /** A model call's step fields: its cache tokens and, on an instance model, the model and its cost at the price in force (requirement 0006). */
-  async function metered(choice: ModelChoice, usage: Usage): Promise<Pick<Step, "inputTokens" | "outputTokens" | "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros">> {
+  /** A model call's step fields: its cache tokens and, on an instance model, the model and its cost at the price in force when the call was made (requirement 0006). */
+  async function metered(choice: ModelChoice, usage: Usage, calledAt: Date): Promise<Pick<Step, "inputTokens" | "outputTokens" | "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros">> {
     const tokens = { inputTokens: usage.input, outputTokens: usage.output, cachedRead: usage.cachedRead, cacheWrite: usage.cacheWrite };
     if (choice.instanceModelId === undefined) return { ...tokens, instanceModelId: null, costMicros: null };
-    const price = await deps.instance!.models.priceAt(choice.instanceModelId, now().toISOString());
-    return { ...tokens, instanceModelId: choice.instanceModelId, costMicros: price ? costMicros(usage, price) : 0 };
+    const price = await deps.instance!.models.priceAt(choice.instanceModelId, calledAt.toISOString());
+    if (!price) throw new Error("An instance model without a price");
+    return { ...tokens, instanceModelId: choice.instanceModelId, costMicros: costMicros(usage, price) };
   }
 
   /** The day's usage of a model call, per instance model. */
@@ -249,6 +251,7 @@ export function createRunner(deps: RunnerDependencies) {
     async go(): Promise<WorkOutcome> {
       const choice = await modelOf(this.teamId, this.agent);
       if (choice === "retired") return this.end("failed", "model-retired");
+      if (choice === "unavailable") return this.end("failed", "instance-model-unavailable");
       if (!choice) return this.end("failed", "no-profile");
       this.choice = choice;
       this.client = clientOf(choice, { teamId: this.teamId, cacheKey: this.run.id, ...(choice.cacheTtl ? { cacheTtl: choice.cacheTtl } : {}) });
@@ -371,6 +374,7 @@ export function createRunner(deps: RunnerDependencies) {
     /** One model call, stored before anything it asks for is done; the run's outcome when it cannot go on. */
     private async step(): Promise<ModelTurn | WorkOutcome> {
       let turn: ModelTurn;
+      const calledAt = now();
       try {
         turn = await this.client.complete({ system: this.transcript.system, messages: this.visible(), tools: this.modelTools, maxOutputTokens });
       } catch (error) {
@@ -378,7 +382,7 @@ export function createRunner(deps: RunnerDependencies) {
         return this.end("failed", error instanceof ModelHttpError ? `model-${error.status}` : "model-error");
       }
       this.transcript.messages.push({ role: "assistant", parts: turn.parts });
-      const step = await metered(this.choice, turn.usage);
+      const step = await metered(this.choice, turn.usage, calledAt);
       await this.addStep("model", null, null, step);
       await this.runs.addUsage(dayOf(now()), this.agent.id, this.session.startedByUserId, ...usageOf(step));
       await this.save({
@@ -760,8 +764,9 @@ export function createRunner(deps: RunnerDependencies) {
       if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: [...last.content, instruction] };
       else messages.push({ role: "user", content: [instruction] });
       try {
+        const calledAt = now();
         const turn = await this.client.complete({ system: this.transcript.system, messages, tools: this.modelTools, toolChoice: "none", maxOutputTokens });
-        const step = await metered(this.choice, turn.usage);
+        const step = await metered(this.choice, turn.usage, calledAt);
         await this.addStep("summary", null, null, step);
         await this.runs.addUsage(dayOf(now()), this.agent.id, this.session.startedByUserId, ...usageOf(step));
         this.run.inputTokens += turn.usage.input;
@@ -841,7 +846,7 @@ export function createRunner(deps: RunnerDependencies) {
     if (!lastModel || lastModel.inputTokens <= SUMMARY_MIN_TOKENS) return false;
     const agent = await deps.agents.forTeam(teamId).findAgent(run.agentId);
     const choice = agent ? await modelOf(teamId, agent) : undefined;
-    if (!choice || choice === "retired") return false;
+    if (typeof choice !== "object") return false;
     const client = clientOf(choice, { teamId, cacheKey: run.id, ...(choice.cacheTtl ? { cacheTtl: choice.cacheTtl } : {}) });
     if (run.model && (run.model.format !== client.format || run.model.model !== client.model)) return false;
     const transcript = JSON.parse(await deps.sealer.open(teamId, "transcript", run.transcript)) as Transcript;
@@ -852,9 +857,10 @@ export function createRunner(deps: RunnerDependencies) {
     const instruction: UserPart = { type: "text", text: SUMMARY_INSTRUCTION };
     const messages: Message[] =
       last?.role === "user" ? [...transcript.messages.slice(0, -1), { role: "user", content: [...last.content, waiting, instruction] }] : [...transcript.messages, { role: "user", content: [waiting, instruction] }];
+    const calledAt = now();
     const turn = await client.complete({ system: transcript.system, messages, tools, toolChoice: "none", maxOutputTokens });
     const steps = await runs.listSteps(run.id);
-    const step = await metered(choice, turn.usage);
+    const step = await metered(choice, turn.usage, calledAt);
     await runs.insertStep({ ...step, id: randomUUID(), runId: run.id, n: steps.length + 1, kind: "summary", at: now().toISOString(), tool: null, toolCallId: null });
     await runs.addUsage(dayOf(now()), run.agentId, (await runs.findSession(run.sessionId))?.startedByUserId ?? null, ...usageOf(step));
     transcript.summaryAt = transcript.messages.map((m) => m.role).lastIndexOf("assistant");

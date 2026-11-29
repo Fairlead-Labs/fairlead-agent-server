@@ -36,8 +36,8 @@ export interface ApiDependencies {
   sealer: TeamSealer;
   work: Work;
   senders: TriggerSenders;
-  /** The installation's models (requirement 0006) and the names of its configured keys (never their values). */
-  instance?: { models: PostgresInstanceModelStore; keyNames: readonly string[] };
+  /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
+  instance?: { models: PostgresInstanceModelStore; keyNames: readonly string[]; identity?: boolean };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
   /** This server's public address, for the OAuth callback and its client ID metadata document. */
@@ -133,8 +133,8 @@ function priceOf(given: Json): Price {
   return { input: given["input"] as number, cacheRead: given["cacheRead"] as number, cacheWrite: given["cacheWrite"] as number, output: given["output"] as number };
 }
 
-/** A new instance model's settings: a key route names a configured key, Vertex AI a project and location; the cache window is the Anthropic routes'. */
-function instanceSettingsOf(given: Json, keyNames: readonly string[]): InstanceModelSettings {
+/** A new instance model's settings: a key route names a configured key, Vertex AI (only with the installation's identity) a project and location; the cache window is the Anthropic routes'. */
+function instanceSettingsOf(given: Json, keyNames: readonly string[], identity: boolean): InstanceModelSettings {
   const provider = given["provider"] as InstanceModelSettings["provider"];
   check(NAME(given["name"]) && INSTANCE_PROVIDERS.includes(provider) && WORD(given["model"]));
   const optional = (key: string) => {
@@ -146,7 +146,7 @@ function instanceSettingsOf(given: Json, keyNames: readonly string[]): InstanceM
   const effort = given["effort"] ?? null;
   check(effort === null || ["low", "medium", "high", "xhigh", "max"].includes(effort as string));
   const cacheWindow = given["cacheWindow"] ?? (provider === "openai" ? null : "5m");
-  if (provider === "vertex") check(keyName === null && project !== null && region !== null && (cacheWindow === "5m" || cacheWindow === "1h"));
+  if (provider === "vertex") check(identity && keyName === null && project !== null && region !== null && (cacheWindow === "5m" || cacheWindow === "1h"));
   else check(keyName !== null && keyNames.includes(keyName) && project === null);
   if (provider === "claude-api") check(region === null && (cacheWindow === "5m" || cacheWindow === "1h"));
   if (provider === "openai") check((region === null || region === "eu") && cacheWindow === null);
@@ -173,8 +173,8 @@ const agentView = (a: Agent) => ({
   version: a.version,
 });
 
-/** An instance model as a team sees it: never its key's name. */
-const instanceModelView = ({ keyName: _key, retiredAt: _retired, version: _version, ...rest }: InstanceModel) => rest;
+/** An instance model as a team sees it: never its key's name or the installation's project. */
+const instanceModelView = ({ keyName: _key, project: _project, retiredAt: _retired, version: _version, ...rest }: InstanceModel) => rest;
 const profileView = ({ apiKey, teamId: _team, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
 const connectionView = ({ teamId: _team, oauthClient, ...rest }: Connection) => ({ ...rest, oauthClientId: oauthClient?.clientId ?? null });
 const credentialView = (c: AgentCredential, name: string | undefined) => ({ connectionId: c.connectionId, connection: name ?? null, kind: c.kind, state: c.state, scope: c.scope, updatedAt: c.updatedAt });
@@ -859,7 +859,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const refused = installationAdmin(c);
     if (refused) return { response: refused };
     const model = await instanceModels()?.find(c.req.param("modelId")!, now().toISOString());
-    return model ? { model } : { response: notFound(c, "Instance model not found") };
+    if (!model) return { response: notFound(c, "Instance model not found") };
+    // A retired model never runs again: nothing about it changes but its history read.
+    if (model.retiredAt !== null && c.req.method !== "GET") return { response: c.json({ error: "Instance model retired" }, 409) };
+    return { model };
   };
 
   app.get("/instance-models", async (c) => {
@@ -875,7 +878,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = await body(c);
     if (!deps.instance) return c.json({ error: "No instance model keys configured" }, 409);
     check(typeof given["price"] === "object" && given["price"] !== null);
-    const settings = instanceSettingsOf(given, deps.instance.keyNames);
+    const settings = instanceSettingsOf(given, deps.instance.keyNames, deps.instance.identity === true);
     return c.json(await deps.instance.models.create(settings, priceOf(given["price"] as Json), now().toISOString()), 201);
   });
 
@@ -905,7 +908,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const found = await instanceModelOf(c);
     if (found.response) return found.response;
     const retired = await deps.instance!.models.retire(found.model.id, now().toISOString());
-    return retired ? c.json(retired) : c.json({ error: "Already retired" }, 409);
+    return retired ? c.json(retired) : c.json({ error: "Instance model retired" }, 409);
   });
 
   app.get("/instance-models/:modelId/prices", async (c) => {
@@ -921,9 +924,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const stamp = now().toISOString();
     const validFrom = given["validFrom"] ?? stamp;
     check(typeof validFrom === "string" && !Number.isNaN(Date.parse(validFrom)) && Date.parse(validFrom) >= Date.parse(stamp));
-    const price = priceOf(given);
-    if ((await deps.instance!.models.prices(found.model.id)).some((row) => Date.parse(row.validFrom) === Date.parse(validFrom as string))) return c.json({ error: "A price starts then already" }, 409);
-    await deps.instance!.models.addPrice(found.model.id, price, new Date(validFrom as string).toISOString());
+    if (!(await deps.instance!.models.addPrice(found.model.id, priceOf(given), new Date(validFrom as string).toISOString()))) return c.json({ error: "A price starts then already" }, 409);
     return c.json({ prices: await deps.instance!.models.prices(found.model.id) }, 201);
   });
 
@@ -941,7 +942,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const refused = await adminOnly(c);
     if (refused) return refused;
     const { from, to } = range(c);
-    return c.json({ from, to, usage: await store.forTeam(teamOf(c)).listUsage(from, to) });
+    const team = store.forTeam(teamOf(c));
+    return c.json({ from, to, usage: await team.listUsage(from, to), instanceUsage: await team.listInstanceUsage(from, to) });
   });
 
   app.get("/usage", async (c) => {

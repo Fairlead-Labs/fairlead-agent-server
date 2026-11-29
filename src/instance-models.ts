@@ -44,7 +44,7 @@ export interface InstanceModel extends InstanceModelSettings {
   createdAt: string;
   updatedAt: string;
   version: number;
-  /** The price in force when read; null only before its first row starts. */
+  /** The price in force when read (before its first row starts, that row). */
   price: PriceRow | null;
 }
 
@@ -81,7 +81,9 @@ const iso = (value: unknown) => (value === null || value === undefined ? null : 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const COLUMNS = "id, name, provider, model, key_name, region, project, effort, cache_window, retired_at, created_at, updated_at, version";
 const PRICE_COLUMNS = "input, cache_read, cache_write, output, valid_from";
-const IN_FORCE = `(SELECT row_to_json(p) FROM (SELECT ${PRICE_COLUMNS} FROM instance_model_prices WHERE model_id = m.id AND valid_from <= $1 ORDER BY valid_from DESC LIMIT 1) p) AS price`;
+/** The newest row in force at $1; before the first row starts (another clock behind), that first row: a call is never free. */
+const IN_FORCE_ORDER = "ORDER BY valid_from <= $1 DESC, CASE WHEN valid_from <= $1 THEN valid_from END DESC, valid_from LIMIT 1";
+const IN_FORCE = `(SELECT row_to_json(p) FROM (SELECT ${PRICE_COLUMNS} FROM instance_model_prices WHERE model_id = m.id ${IN_FORCE_ORDER}) p) AS price`;
 
 const priceOf = (row: Row): PriceRow => ({
   input: Number(row["input"]),
@@ -151,13 +153,19 @@ export class PostgresInstanceModelStore {
     return rows[0] ? this.find(id, at) : undefined;
   }
 
-  async addPrice(id: string, price: Price, validFrom: string): Promise<void> {
-    await this.db.query(`INSERT INTO instance_model_prices (model_id, ${PRICE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6)`, [id, price.input, price.cacheRead, price.cacheWrite, price.output, validFrom]);
+  /** False when a row already starts at `validFrom`. */
+  async addPrice(id: string, price: Price, validFrom: string): Promise<boolean> {
+    const { rows } = await this.db.query(
+      `INSERT INTO instance_model_prices (model_id, ${PRICE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (model_id, valid_from) DO NOTHING RETURNING model_id`,
+      [id, price.input, price.cacheRead, price.cacheWrite, price.output, validFrom],
+    );
+    return rows.length === 1;
   }
 
+  /** The price in force at `at` (before the first row starts, the first row); undefined only for a model without prices. */
   async priceAt(id: string, at: string): Promise<PriceRow | undefined> {
     if (!UUID.test(id)) return undefined;
-    const { rows } = await this.db.query<Row>(`SELECT ${PRICE_COLUMNS} FROM instance_model_prices WHERE model_id = $1 AND valid_from <= $2 ORDER BY valid_from DESC LIMIT 1`, [id, at]);
+    const { rows } = await this.db.query<Row>(`SELECT ${PRICE_COLUMNS} FROM instance_model_prices WHERE model_id = $2 ${IN_FORCE_ORDER}`, [at, id]);
     return rows[0] && priceOf(rows[0]);
   }
 

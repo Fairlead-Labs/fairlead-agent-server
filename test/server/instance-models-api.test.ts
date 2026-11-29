@@ -19,15 +19,15 @@ const ADMIN_ROLE = "agent-server-admin";
 let w: World;
 let issuer: FakeOidcIssuer;
 let app: Hono;
+/** The same API on an installation without a cloud identity. */
+let noIdentity: Hono;
 const answers: string[] = [];
 
 beforeAll(async () => {
   w = await startWorld();
   issuer = await startFakeOidcIssuer();
   const verify = createOidcVerifier({ issuer: issuer.url, audience: AUDIENCE, rolesClaim: "groups", adminRole: ADMIN_ROLE });
-  app = new Hono();
-  app.route(
-    "/",
+  const apiWith = (identity: boolean) =>
     createApiApp({
       directory: w.directory,
       verify,
@@ -37,11 +37,14 @@ beforeAll(async () => {
       sealer: w.sealer,
       work: w.work,
       senders: noSenders,
-      instance: { models: w.instanceModels, keyNames: ["anthropic-eu", "openai-eu"] },
+      instance: { models: w.instanceModels, keyNames: ["anthropic-eu", "openai-eu"], identity },
       publicUrl: "http://127.0.0.1:9",
       now: () => w.at,
-    }),
-  );
+    });
+  app = new Hono();
+  app.route("/", apiWith(true));
+  noIdentity = new Hono();
+  noIdentity.route("/", apiWith(false));
   app.route("/", createDirectoryApp({ directory: w.directory, verify, teamCreation: "users" }));
 });
 afterAll(async () => {
@@ -53,8 +56,8 @@ interface Person {
   token: string;
   id: string;
 }
-async function request(who: Person | undefined, method: string, path: string, body?: unknown) {
-  const response = await app.request(path, {
+async function request(who: Person | undefined, method: string, path: string, body?: unknown, on = app) {
+  const response = await on.request(path, {
     method,
     headers: { ...(who ? { Authorization: `Bearer ${who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -103,15 +106,21 @@ describe("instance models (requirement 0006)", () => {
       const mine = listed.body.instanceModels.find((m: { id: string }) => m.id === id);
       expect(mine).toMatchObject({ name: "Sonnet", provider: "claude-api", model: "claude-sonnet-5-5", price: PRICE });
       expect(mine).not.toHaveProperty("keyName");
-      expect(JSON.stringify(listed.body)).not.toMatch(/anthropic-eu|openai-eu/);
+      expect(JSON.stringify(listed.body)).not.toMatch(/anthropic-eu|openai-eu|installation-models/);
     }
     expect((await request(root, "POST", `/instance-models/${id}/retire`)).body).toMatchObject({ retiredAt: w.at.toISOString() });
-    expect((await request(root, "POST", `/instance-models/${id}/retire`)).status).toBe(409);
+    for (const [method, path, body] of [
+      ["POST", `/instance-models/${id}/retire`, undefined],
+      ["PATCH", `/instance-models/${id}`, { version: 3, name: "Again" }],
+      ["POST", `/instance-models/${id}/prices`, PRICE],
+    ] as const)
+      expect(await request(root, method, path, body)).toMatchObject({ status: 409, body: { error: "Instance model retired" } });
+    expect((await request(root, "GET", `/instance-models/${id}/prices`)).status).toBe(200);
     expect((await request(member, "GET", "/instance-models")).body.instanceModels.map((m: { id: string }) => m.id)).not.toContain(id);
     expect((await request(root, "GET", "/instance-models")).body.instanceModels.map((m: { id: string }) => m.id)).toContain(id);
   });
 
-  it("negative (IM4): a team admin manages nothing; a key not configured, a route's missing project or location, a price below zero or one starting in the past is 400", async () => {
+  it("negative (IM4): a team admin manages nothing; a key not configured, a route's missing project or location, Vertex AI without the installation's identity, a price below zero or one starting in the past is 400", async () => {
     const root = await person([ADMIN_ROLE]);
     const { admin } = await team();
     const id = (await request(root, "POST", "/instance-models", sonnet())).body.id as string;
@@ -136,7 +145,13 @@ describe("instance models (requirement 0006)", () => {
       { name: "Sol", provider: "openai", model: "gpt-6.1-sol", keyName: "openai-eu", region: "us", price: PRICE },
     ])
       expect((await request(root, "POST", "/instance-models", given)).status).toBe(400);
+    const vertex = { name: "Vertex", provider: "vertex", model: "claude-opus-5-5", project: "p", region: "eu", price: PRICE };
+    expect((await request(root, "POST", "/instance-models", vertex, noIdentity)).status).toBe(400);
+    expect((await request(root, "POST", "/instance-models", vertex)).status).toBe(201);
     expect((await request(root, "POST", `/instance-models/${id}/prices`, { ...PRICE, validFrom: new Date(w.at.getTime() - 1).toISOString() })).status).toBe(400);
+    const start = new Date(w.at.getTime() + 60_000).toISOString();
+    expect((await request(root, "POST", `/instance-models/${id}/prices`, { ...PRICE, validFrom: start })).status).toBe(201);
+    expect(await request(root, "POST", `/instance-models/${id}/prices`, { ...PRICE, validFrom: start })).toMatchObject({ status: 409, body: { error: "A price starts then already" } });
     expect((await request(root, "PATCH", `/instance-models/${id}`, { version: 1, keyName: "not-configured" })).status).toBe(400);
     expect((await request(root, "PATCH", `/instance-models/${randomUUID()}`, { version: 1, name: "X" })).status).toBe(404);
     expect(answers.join("\n")).not.toContain("sk-");

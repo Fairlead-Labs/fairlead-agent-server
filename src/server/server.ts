@@ -100,7 +100,7 @@ export function createServer(options: ServerOptions): AgentServer {
   app.route(
     "/",
     createApiApp({ directory, verify, store, agents, connections, sealer, work, senders: options.senders ?? noSenders,
-      instance: { models: instanceModels, keyNames: [...instanceKeys.keys()] },
+      instance: { models: instanceModels, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
   );
