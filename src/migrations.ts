@@ -425,6 +425,9 @@ const CREDIT: readonly string[] = [
   ...rls("credit_reserves"),
 ];
 
+/** The host's largest grant per team (requirement 0006, CR10): its own range checked on this side too. */
+const GRANT_MAX: readonly string[] = [`ALTER TABLE credit ADD COLUMN grant_max_micros bigint CHECK (grant_max_micros >= 0)`];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -433,6 +436,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0005-team-profiles", statements: TEAM_PROFILES },
   { name: "0006-instance-models", statements: INSTANCE_MODELS },
   { name: "0007-credit", statements: CREDIT },
+  { name: "0008-credit-grant-max", statements: GRANT_MAX },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

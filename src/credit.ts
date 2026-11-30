@@ -33,6 +33,8 @@ export interface Credit {
   /** The prepaid balance, and below which the host hears `prepaid.low`. */
   prepaidMicros: number;
   lowMicros: number | null;
+  /** The most one grant of the host's may add; null = no limit. An installation admin's grants are not held to it. */
+  grantMaxMicros: number | null;
   /** Any credit at all: a monthly budget or a prepaid grant. */
   hasCredit: boolean;
   month: string;
@@ -73,8 +75,8 @@ export interface Reserve extends CreditCall {
 
 export interface TeamCreditStore {
   get(at: Date): Promise<Credit>;
-  /** The host's monthly budget and prepaid threshold; undefined leaves a value as it is. */
-  setMonthly(monthlyMicros: number | null, lowMicros: number | null | undefined, at: Date): Promise<void>;
+  /** The host's monthly budget, prepaid threshold and largest grant; an absent one stays as it is. */
+  setMonthly(monthlyMicros: number | null, more: { lowMicros?: number | null; grantMaxMicros?: number | null }, at: Date): Promise<void>;
   setOverride(overrideMicros: number | null, at: Date): Promise<void>;
   /** A prepaid grant, once per reference: `created` false answers the grant made before. */
   grant(given: Omit<Grant, "id" | "grantedAt">, at: Date): Promise<{ grant: Grant; created: boolean }>;
@@ -145,7 +147,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
   async get(at: Date): Promise<Credit> {
     const month = monthOf(at);
     return this.tx(async (tx) => {
-      const credit = (await tx.query<Row>("SELECT monthly_micros, override_micros, low_micros, prepaid_micros FROM credit WHERE team_id = $1", [this.teamId])).rows[0];
+      const credit = (await tx.query<Row>("SELECT monthly_micros, override_micros, low_micros, grant_max_micros, prepaid_micros FROM credit WHERE team_id = $1", [this.teamId])).rows[0];
       const granted = (await tx.query("SELECT 1 FROM credit_grants WHERE team_id = $1 LIMIT 1", [this.teamId])).rows.length > 0;
       const months = (await tx.query<Row>("SELECT subject, subject_id, spent_micros, prepaid_micros FROM credit_months WHERE team_id = $1 AND month = $2", [this.teamId, month])).rows;
       const live = (await tx.query<Row>(LIVE_RESERVES, [this.teamId, month])).rows;
@@ -160,6 +162,7 @@ class PostgresTeamCreditStore implements TeamCreditStore {
         limitMicros: limit,
         prepaidMicros: n(credit?.["prepaid_micros"]),
         lowMicros: nullable(credit?.["low_micros"]),
+        grantMaxMicros: nullable(credit?.["grant_max_micros"]),
         hasCredit: limit !== null || granted,
         month,
         resetsAt: nextMonth(month),
@@ -184,16 +187,14 @@ class PostgresTeamCreditStore implements TeamCreditStore {
     return tx.query("INSERT INTO credit (team_id, updated_at) VALUES ($1, $2) ON CONFLICT (team_id) DO NOTHING", [this.teamId, at.toISOString()]);
   }
 
-  async setMonthly(monthlyMicros: number | null, lowMicros: number | null | undefined, at: Date) {
+  async setMonthly(monthlyMicros: number | null, { lowMicros, grantMaxMicros }: { lowMicros?: number | null; grantMaxMicros?: number | null }, at: Date) {
     await this.tx(async (tx) => {
       await this.ensure(tx, at);
-      await tx.query("UPDATE credit SET monthly_micros = $2, low_micros = CASE WHEN $3 THEN $4::bigint ELSE low_micros END, updated_at = $5 WHERE team_id = $1", [
-        this.teamId,
-        monthlyMicros,
-        lowMicros !== undefined,
-        lowMicros ?? null,
-        at.toISOString(),
-      ]);
+      await tx.query(
+        `UPDATE credit SET monthly_micros = $2, low_micros = CASE WHEN $3 THEN $4::bigint ELSE low_micros END,
+           grant_max_micros = CASE WHEN $5 THEN $6::bigint ELSE grant_max_micros END, updated_at = $7 WHERE team_id = $1`,
+        [this.teamId, monthlyMicros, lowMicros !== undefined, lowMicros ?? null, grantMaxMicros !== undefined, grantMaxMicros ?? null, at.toISOString()],
+      );
     });
   }
 

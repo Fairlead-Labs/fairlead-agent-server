@@ -95,6 +95,24 @@ describe("a team's credit (requirement 0006)", () => {
     expect((await request(root.token, "PUT", `/teams/${teamId}/credit`, { overrideMicros: null })).body).toMatchObject({ limitMicros: 20_000_000 });
   });
 
+  it("CR11: the host reads its team's credit and caps each grant it adds; a grant above the cap is refused, an installation admin's is not", async () => {
+    const root = await person([ADMIN_ROLE]);
+    const { teamId } = await team();
+    expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: 100_000_000 })).body).toMatchObject({ grantMaxMicros: 100_000_000 });
+    expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_001, reference: "too-much" })).status).toBe(400);
+    expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-1" })).status).toBe(201);
+    expect((await request(root.token, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 200_000_000, reference: "deal-1", note: "By contract" })).status).toBe(201);
+    expect(await request(HOST, "GET", `/teams/${teamId}/credit`)).toMatchObject({ status: 200, body: { prepaidMicros: 300_000_000, grantMaxMicros: 100_000_000 } });
+    // Left out, the cap stays; null lifts it.
+    expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null })).body).toMatchObject({ grantMaxMicros: 100_000_000 });
+    expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: null })).body).toMatchObject({ grantMaxMicros: null });
+    expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 500_000_000, reference: "charge-2" })).status).toBe(201);
+    // Negative: another credential reads nothing, an unknown team is 404, a cap below zero is 400.
+    expect((await request("not-the-host", "GET", `/teams/${teamId}/credit`)).status).toBe(401);
+    expect((await request(HOST, "GET", `/teams/${randomUUID()}/credit`)).status).toBe(404);
+    expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: -1 })).status).toBe(400);
+  });
+
   it("negative (CR8): the host sets no override and corrects nothing; a team admin sets no credit and adds no grant; a member sets no cap; no one reads another team's credit; without credit no profile turns to an instance model", async () => {
     const root = await person([ADMIN_ROLE]);
     const { teamId, admin, member, agentId } = await team();

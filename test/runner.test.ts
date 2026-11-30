@@ -788,7 +788,7 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
   it("CR7: the prepaid balance pays past the month's budget; the host hears when it falls below its threshold and when it runs empty", async () => {
     w.hostTools.push(lookup);
     const { teamId, agent } = await onInstance(null);
-    await w.credit.forTeam(teamId).setMonthly(null, 100_000, w.at);
+    await w.credit.forTeam(teamId).setMonthly(null, { lowMicros: 100_000 }, w.at);
     await w.credit.forTeam(teamId).grant({ amountMicros: 300_000, reference: "invoice-1", note: null, grantedBy: "host" }, w.at);
     const { sessionId } = await hostTrigger(teamId, agent.id);
     w.anthropic.script(call("read_invoice", { id: "7" }, undefined, big(60_000)), say("Booked."), say("Summary."));

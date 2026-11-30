@@ -76,14 +76,19 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 - **The team's month.** A team's monthly budget (null: no instance
   models) is set by the host (`PUT /teams/:teamId/credit` with
   `monthlyMicros` and, optionally, `lowMicros`, the prepaid balance below
-  which it hears `prepaid.low`). An installation admin may set an
+  which it hears `prepaid.low`, and `grantMaxMicros`, the most one of its
+  grants may add, each left as it is when absent and lifted by `null`).
+  The host reads its team's credit too (`GET /teams/:teamId/credit`), the
+  balance its recharges watch. An installation admin may set an
   `overrideMicros` (null: none) through the same route with their own
   sign-in; the override, when set, is the month's budget. A team has
   credit while its budget is set or a grant was ever made.
 - **Prepaid grants** add to a balance that pays once the month's budget is
   spent. The host adds positive grants (`POST …/credit/grants`, `amountMicros`
   and a `reference` of 1 to 200 characters): a reference already used by
-  the team is answered `200` with the first grant, never counted twice. An
+  the team is answered `200` with the first grant, never counted twice;
+  one above the team's `grantMaxMicros` is 400 `Grant above the team's
+  maximum`, so the host's own range is checked on this side too. An
   installation admin also adds grants, negative ones too (a correction),
   each with a note. The team's admins and installation admins list them in
   the order they were made.
@@ -148,3 +153,4 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | CR8 | The host sets the month's budget and threshold and adds grants; an installation admin overrides and corrects; the team's admins set caps; every member reads it. Negative: the host sets no override and no negative grant; a team admin sets no budget and adds no grant; a member sets no cap; a cap on an agent or user outside the team is refused; no one reads another team's credit; a team without credit cannot put a profile on an instance model (409) | `test/server/credit-api.test.ts` |
 | CR9 | Negative: another team's credit, grants, caps and months are never read or changed (row-level security) | `test/stores.test.ts` |
 | CR10 | Reserves are kept per call: one released or charged leaves the run's others; a charge whose reserve is gone still charges, once; an ended run's reserve no longer counts | `test/stores.test.ts` |
+| CR11 | The host reads its team's credit and sets the largest grant it may add. Negative: a host grant above it is 400 (an installation admin's is not held to it); another credential reads nothing, an unknown team is 404, a maximum below zero is 400 | `test/server/credit-api.test.ts` |
