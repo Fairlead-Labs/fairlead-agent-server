@@ -275,15 +275,26 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return { teamId, credit: deps.instance.credit.forTeam(teamId) };
   };
 
+  // The host reads its team's credit: the balance a recharge watches and a receipt names.
+  app.get("/teams/:teamId/credit", async (c, next) => {
+    const host = await hostFor(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    return c.json(await host.credit.get(now()));
+  });
+
   app.put("/teams/:teamId/credit", async (c, next) => {
     const host = await hostFor(c);
     if (!host) return next();
     if (host.response) return host.response;
     const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
     const micros = (v: unknown) => v === null || (MICROS(v) && (v as number) >= 0);
-    if (!only(given, ["monthlyMicros", "lowMicros"]) || !("monthlyMicros" in given) || !micros(given["monthlyMicros"]) || ("lowMicros" in given && !micros(given["lowMicros"])))
+    const optional = ["lowMicros", "grantMaxMicros"] as const;
+    if (!only(given, ["monthlyMicros", ...optional]) || !("monthlyMicros" in given) || !micros(given["monthlyMicros"]) || optional.some((key) => key in given && !micros(given[key])))
       return c.json({ error: "Invalid request" }, 400);
-    await host.credit.setMonthly(given["monthlyMicros"] as number | null, "lowMicros" in given ? (given["lowMicros"] as number | null) : undefined, now());
+    const more: { lowMicros?: number | null; grantMaxMicros?: number | null } = {};
+    for (const key of optional) if (key in given) more[key] = given[key] as number | null;
+    await host.credit.setMonthly(given["monthlyMicros"] as number | null, more, now());
     return c.json(await host.credit.get(now()));
   });
 
@@ -292,8 +303,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!host) return next();
     if (host.response) return host.response;
     const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
-    // The host adds what was paid; a correction is an installation admin's.
+    // The host adds what was paid, up to its own largest grant for the team; a correction is an installation admin's.
     if (!only(given, ["amountMicros", "reference"]) || !AMOUNT(given["amountMicros"]) || (given["amountMicros"] as number) <= 0 || !REFERENCE(given["reference"])) return c.json({ error: "Invalid request" }, 400);
+    const max = (await host.credit.get(now())).grantMaxMicros;
+    if (max !== null && (given["amountMicros"] as number) > max) return c.json({ error: "Grant above the team's maximum" }, 400);
     const { grant, created } = await host.credit.grant({ amountMicros: given["amountMicros"] as number, reference: given["reference"] as string, note: null, grantedBy: "host" }, now());
     return c.json(grant, created ? 201 : 200);
   });
