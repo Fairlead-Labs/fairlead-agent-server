@@ -1,9 +1,9 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { beforeAll, describe, expect, it } from "vitest";
-import { costMicros, PostgresInstanceModelStore, type InstanceModelSettings, type Price } from "../src/instance-models.js";
+import { costMicros, instanceTargetOf, PostgresInstanceModelStore, type InstanceModelSettings, type Price } from "../src/instance-models.js";
 import { database, T0 } from "./support/db.js";
 
-/** Instance models, their prices and the cost of a call (requirement 0006, IM1, IM2). */
+/** Instance models, their prices, the cost of a call and the installation's region (requirement 0006, IM1, IM2, IM9). */
 
 let db: PGlite;
 let models: PostgresInstanceModelStore;
@@ -61,5 +61,20 @@ describe("instance models and prices (IM2)", () => {
     // A clock behind the one that stamped the first row still prices the call: never free.
     expect(await models.priceAt(made.id, later(-1))).toEqual({ ...PRICE, validFrom: T0 });
     expect(await models.addPrice(made.id, PRICE, later(60))).toBe(false);
+  });
+});
+
+describe("the installation's region (IM9)", () => {
+  const keys = new Map([["anthropic", "k"], ["openai", "k"]]);
+  const openai = (region: string | null): InstanceModelSettings => ({ ...SONNET, provider: "openai", keyName: "openai", region, cacheWindow: null });
+  const vertex = (region: string): InstanceModelSettings => ({ ...SONNET, provider: "vertex", keyName: null, project: "p", region });
+
+  it("in eu, Vertex AI's eu or a europe- location and OpenAI's EU residency run; with no region every route does", () => {
+    for (const model of [vertex("eu"), vertex("europe-west1"), openai("eu")]) expect(instanceTargetOf(model, keys, true, "eu")).toBeDefined();
+    for (const model of [SONNET, openai(null), vertex("us-east5")]) expect(instanceTargetOf(model, keys, true)).toBeDefined();
+  });
+
+  it("negative: in eu, the Claude API, OpenAI without EU residency and Vertex AI elsewhere have no target", () => {
+    for (const model of [SONNET, openai(null), vertex("us-east5"), vertex("global"), vertex("europeish")]) expect(instanceTargetOf(model, keys, true, "eu")).toBeUndefined();
   });
 });

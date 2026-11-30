@@ -12,7 +12,7 @@ import { PostgresRunStore } from "../store.js";
 import { createToolHub } from "../tools.js";
 import { createWork } from "../work.js";
 import type { TeamIdentity } from "../model/index.js";
-import { PostgresInstanceModelStore, type InstanceIdentity } from "../instance-models.js";
+import { PostgresInstanceModelStore, type InstanceIdentity, type InstanceRegion } from "../instance-models.js";
 import { PostgresCreditStore } from "../credit.js";
 import { createApiApp } from "./api.js";
 import { createDirectoryApp } from "./directory-api.js";
@@ -56,6 +56,8 @@ export interface ServerOptions {
   instanceModelKeys?: ReadonlyMap<string, string>;
   /** The installation's own cloud identity, for an instance model on Vertex AI; none by default. */
   instanceIdentity?: InstanceIdentity;
+  /** Only instance models whose route keeps the data in this region (requirement 0006, IM9); any by default. */
+  instanceModelRegion?: InstanceRegion;
   /** The model client for a run; default the adapters over `fetch`. */
   client?: RunnerDependencies["client"];
   now?: () => Date;
@@ -90,7 +92,8 @@ export function createServer(options: ServerOptions): AgentServer {
   const instanceModels = new PostgresInstanceModelStore(db);
   const instanceKeys = options.instanceModelKeys ?? new Map<string, string>();
   const credit = new PostgresCreditStore(db);
-  const instance = { models: instanceModels, credit, keys: instanceKeys, ...(options.instanceIdentity ? { identity: options.instanceIdentity } : {}) };
+  const region = options.instanceModelRegion ? { region: options.instanceModelRegion } : {};
+  const instance = { models: instanceModels, credit, keys: instanceKeys, ...region, ...(options.instanceIdentity ? { identity: options.instanceIdentity } : {}) };
   const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, now, ...(options.client ? { client: options.client } : {}) });
   const work = createWork({ store, agents, directory, sealer, notifier, now });
   const scheduler = createScheduler({ store, agents, directory, runner, credit, now });
@@ -102,7 +105,7 @@ export function createServer(options: ServerOptions): AgentServer {
   app.route(
     "/",
     createApiApp({ directory, verify, store, agents, connections, sealer, work, senders: options.senders ?? noSenders,
-      instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
+      instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined, ...region },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
   );

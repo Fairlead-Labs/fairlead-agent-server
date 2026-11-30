@@ -21,13 +21,14 @@ let issuer: FakeOidcIssuer;
 let app: Hono;
 /** The same API on an installation without a cloud identity. */
 let noIdentity: Hono;
+let inEu: Hono;
 const answers: string[] = [];
 
 beforeAll(async () => {
   w = await startWorld();
   issuer = await startFakeOidcIssuer();
   const verify = createOidcVerifier({ issuer: issuer.url, audience: AUDIENCE, rolesClaim: "groups", adminRole: ADMIN_ROLE });
-  const apiWith = (identity: boolean) =>
+  const apiWith = (identity: boolean, region?: "eu") =>
     createApiApp({
       directory: w.directory,
       verify,
@@ -37,7 +38,7 @@ beforeAll(async () => {
       sealer: w.sealer,
       work: w.work,
       senders: noSenders,
-      instance: { models: w.instanceModels, credit: w.credit, keyNames: ["anthropic-eu", "openai-eu"], identity },
+      instance: { models: w.instanceModels, credit: w.credit, keyNames: ["anthropic-eu", "openai-eu"], identity, ...(region ? { region } : {}) },
       publicUrl: "http://127.0.0.1:9",
       now: () => w.at,
     });
@@ -45,6 +46,8 @@ beforeAll(async () => {
   app.route("/", apiWith(true));
   noIdentity = new Hono();
   noIdentity.route("/", apiWith(false));
+  inEu = new Hono();
+  inEu.route("/", apiWith(true, "eu"));
   app.route("/", createDirectoryApp({ directory: w.directory, verify, teamCreation: "users" }));
 });
 afterAll(async () => {
@@ -157,6 +160,15 @@ describe("instance models (requirement 0006)", () => {
     expect((await request(root, "PATCH", `/instance-models/${id}`, { version: 1, keyName: "not-configured" })).status).toBe(400);
     expect((await request(root, "PATCH", `/instance-models/${randomUUID()}`, { version: 1, name: "X" })).status).toBe(404);
     expect(answers.join("\n")).not.toContain("sk-");
+  });
+
+  it("IM9: an installation in eu makes only the routes that keep the data there; negative: the Claude API, OpenAI without EU residency and Vertex AI outside Europe are 400 and named", async () => {
+    const root = await person([ADMIN_ROLE]);
+    const vertex = (region: string) => ({ name: "Vertex", provider: "vertex", model: "claude-opus-5-5", project: "p", region, price: PRICE });
+    const sol = (extra: Record<string, unknown> = {}) => ({ name: "Sol", provider: "openai", model: "gpt-6.1-sol", keyName: "openai-eu", price: PRICE, ...extra });
+    for (const given of [vertex("eu"), vertex("europe-west4"), sol({ region: "eu" })]) expect((await request(root, "POST", "/instance-models", given, inEu)).status).toBe(201);
+    for (const given of [sonnet(), sol(), vertex("us-east5"), vertex("global")])
+      expect(await request(root, "POST", "/instance-models", given, inEu)).toMatchObject({ status: 400, body: { error: "Route outside the installation's region (eu)" } });
   });
 
   it("IM5: a profile on an instance model holds its name and effort only, showing the model; it changes to another live one and back to the team's own key", async () => {

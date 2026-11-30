@@ -167,12 +167,18 @@ describe("the entry point", () => {
     expect((await start(PORTABLE)).output).toContain("instance model keys: none");
   });
 
+  it("IM9: INSTANCE_MODEL_REGION eu is said at the start; unset, any region", async () => {
+    expect((await start({ ...PORTABLE, INSTANCE_MODEL_REGION: "eu" })).output).toContain("instance models in eu");
+    expect((await start(PORTABLE)).output).toContain("instance models in any region");
+  });
+
   it.each([
     ["not JSON", { INSTANCE_MODEL_KEYS: `{${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
     ["a bad name", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "Has Space", env: "INSTANCE_KEY_A" }]), INSTANCE_KEY_A: `sk-${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
     ["a name twice", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "a", env: "INSTANCE_KEY_A" }, { name: "a", env: "INSTANCE_KEY_A" }]), INSTANCE_KEY_A: `sk-${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
     ["an unset variable", { INSTANCE_MODEL_KEYS: JSON.stringify([{ name: "a", env: "INSTANCE_KEY_MISSING" }]) }, "INSTANCE_KEY_MISSING is required"],
     ["a bad identity", { INSTANCE_IDENTITY: "aws" }, "INSTANCE_IDENTITY must be google"],
+    ["a region not offered", { INSTANCE_MODEL_REGION: "us" }, "INSTANCE_MODEL_REGION must be eu"],
   ])("negative (IM3): %s stops the start, naming the variable and never a value", async (_case, env, message) => {
     const { code, output } = await start({ ...PORTABLE, ...env });
     expect(code).toBe(1);

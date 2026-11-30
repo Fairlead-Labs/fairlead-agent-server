@@ -9,7 +9,7 @@ import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
-import { INSTANCE_PROVIDERS, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
+import { INSTANCE_PROVIDERS, inRegion, type InstanceModel, type InstanceRegion, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { OPEN_RUN_STATES, type Question, type Run, type RunStore, type Session } from "../store.js";
 import { WorkError, type Work } from "../work.js";
@@ -38,7 +38,7 @@ export interface ApiDependencies {
   work: Work;
   senders: TriggerSenders;
   /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
-  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
+  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean; region?: InstanceRegion };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
   /** This server's public address, for the OAuth callback and its client ID metadata document. */
@@ -926,6 +926,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.instance) return c.json({ error: "No instance model keys configured" }, 409);
     check(typeof given["price"] === "object" && given["price"] !== null);
     const settings = instanceSettingsOf(given, deps.instance.keyNames, deps.instance.identity === true);
+    if (!inRegion(settings, deps.instance.region)) return c.json({ error: `Route outside the installation's region (${deps.instance.region})` }, 400);
     return c.json(await deps.instance.models.create(settings, priceOf(given["price"] as Json), now().toISOString()), 201);
   });
 

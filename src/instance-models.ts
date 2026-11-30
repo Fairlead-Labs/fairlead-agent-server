@@ -64,7 +64,14 @@ export function costMicros(usage: Usage, price: Price): number {
 }
 
 /** The target an instance model's run calls, its key opened from configuration; undefined when the key or identity is not there. */
-export function instanceTargetOf(model: InstanceModelSettings, keys: ReadonlyMap<string, string>, hasIdentity: boolean): ModelTarget | undefined {
+/** The installation's region (`INSTANCE_MODEL_REGION`): only routes that keep the data there. */
+export type InstanceRegion = "eu";
+/** Whether a route keeps its data in the region: in `eu` Vertex AI's `eu` or a `europe-` location and OpenAI's EU residency, never the Claude API; with no region, every route. */
+export const inRegion = (model: Pick<InstanceModelSettings, "provider" | "region">, region?: InstanceRegion) =>
+  region === undefined || (model.provider === "vertex" ? model.region === "eu" || /^europe-[a-z0-9-]+$/.test(model.region ?? "") : model.provider === "openai" && model.region === "eu");
+
+export function instanceTargetOf(model: InstanceModelSettings, keys: ReadonlyMap<string, string>, hasIdentity: boolean, region?: InstanceRegion): ModelTarget | undefined {
+  if (!inRegion(model, region)) return undefined;
   const apiKey = model.keyName === null ? undefined : keys.get(model.keyName);
   switch (model.provider) {
     case "claude-api":

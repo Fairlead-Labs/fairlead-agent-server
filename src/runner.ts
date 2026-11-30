@@ -21,7 +21,7 @@ import {
 } from "./model/index.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { monthOf, type CreditStore } from "./credit.js";
-import { costMicros, instanceTargetOf, type InstanceIdentity, type PostgresInstanceModelStore } from "./instance-models.js";
+import { costMicros, instanceTargetOf, type InstanceIdentity, type InstanceRegion, type PostgresInstanceModelStore } from "./instance-models.js";
 import { modelTargetOf } from "./profiles.js";
 import { ASK_PERSON, ASK_PERSON_TOOL, ASKING_PLAYBOOK, envelope, loadPlaybooks, READ_PLAYBOOK, READ_PLAYBOOK_TOOL, systemPrompt, WORK_PLAYBOOK, type Playbook, type PlaybookLanguage } from "./prompt.js";
 import {
@@ -68,7 +68,7 @@ export interface RunnerDependencies {
   calls?: RunCallLog;
   identity: TeamIdentity;
   /** The installation's own models (requirement 0006): their store, the teams' credit for them, the configured keys by name, its cloud identity. */
-  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keys: ReadonlyMap<string, string>; identity?: InstanceIdentity };
+  instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keys: ReadonlyMap<string, string>; identity?: InstanceIdentity; region?: InstanceRegion };
   notifier?: Notifier;
   now?: () => Date;
   /** Characters of one tool answer the model sees (RN5). */
@@ -173,7 +173,7 @@ export function createRunner(deps: RunnerDependencies) {
     if (profile.provider === "instance") {
       const model = profile.instanceModelId && deps.instance ? await deps.instance.models.find(profile.instanceModelId, now().toISOString()) : undefined;
       if (!model || model.retiredAt !== null) return "retired";
-      const target = instanceTargetOf(model, deps.instance!.keys, deps.instance!.identity !== undefined);
+      const target = instanceTargetOf(model, deps.instance!.keys, deps.instance!.identity !== undefined, deps.instance!.region);
       const effort = profile.effort ?? model.effort;
       if (!target) return "unavailable";
       return { target, instanceModelId: model.id, ...(effort ? { effort } : {}), ...(model.cacheWindow ? { cacheTtl: model.cacheWindow } : {}) };

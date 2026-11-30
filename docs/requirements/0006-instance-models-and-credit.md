@@ -33,6 +33,12 @@ accounts, which any team may pick, paid from the team's credit.
   installation's identity configured. Its name, effort and key name change
   by compare-and-set; it is retired, never deleted, and a retired model
   never comes back: changing it or its prices is 409.
+- **The installation's region.** `INSTANCE_MODEL_REGION` (`eu`, or
+  unset for any) limits instance models to routes that keep the data
+  there: in `eu`, Vertex AI at `eu` or a `europe-` location and OpenAI
+  with EU data residency (region `eu`); the Claude API never. Another
+  route is 400 when made and, if made before the setting, its runs fail
+  `instance-model-unavailable` without a model call.
 - **Prices** are per million tokens in micro-euros (millionths of a euro),
   for uncached input, cache reads, cache writes and output. A price row
   applies from its `validFrom` (now or later, never earlier) until the
@@ -138,6 +144,7 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | IM6 | A run on an instance model calls it with the installation's key; its steps carry the cache tokens, the model and the exact cost at the price in force, summed in the usage row and the model's own; a price changed later costs the next call more and the earlier ones the same | `test/runner.test.ts` |
 | IM7 | Negative: a run on a retired instance model fails `model-retired`, one whose key is no longer configured `instance-model-unavailable`, each without a model call | `test/runner.test.ts` |
 | IM8 | Every call's step records its cache-read and cache-write tokens, on a team's own account too, without a cost | `test/runner.test.ts` |
+| IM9 | `INSTANCE_MODEL_REGION` `eu` makes and runs only Vertex AI at `eu` or a `europe-` location and OpenAI at `eu`. Negative: the Claude API, OpenAI without EU residency and Vertex AI elsewhere are 400 when made and have no target when run; another value stops the start | `test/instance-models.test.ts`, `test/server/instance-models-api.test.ts`, `test/server/startup-config.test.ts` |
 | CR1 | Each call's worst case is reserved before it, then its exact cost charged and the reserve released; the month's budget is spent before the prepaid balance | `test/runner.test.ts` |
 | CR2 | Negative: a call that cannot be reserved is never made; the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at the threshold it spent to, never of 100 % for a refusal; a threshold reached by spending is told (CR1) | `test/runner.test.ts` |
 | CR3 | A raised budget, a grant or a new month makes a waiting run claimable at the next tick, going on from its checkpoint. Negative: a team without credit makes no call on an instance model | `test/runner.test.ts` |

@@ -104,6 +104,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 | `AWS_STS_AUDIENCE` | The audience for AWS STS, default `sts.amazonaws.com`. |
 | `INSTANCE_MODEL_KEYS` | The installation's own API keys for instance models ([requirement 0006](requirements/0006-instance-models-and-credit.md)): a JSON list of `{ "name": "anthropic-eu", "env": "INSTANCE_KEY_ANTHROPIC_EU" }`, each name lower case and once, each value read from the variable it names (put those in your secret store). An installation admin's instance model names a key by its name; no value is stored, returned or logged. Unset, none. |
 | `INSTANCE_IDENTITY` | `google`: instance models on Vertex AI are reached as this service's own identity (the metadata server). Unset, none. |
+| `INSTANCE_MODEL_REGION` | `eu`: only instance models whose route keeps the data in the EU are made or run: Vertex AI at `eu` or a `europe-` location and OpenAI with EU data residency (region `eu`), never the Claude API. A model made before it was set and outside it fails `instance-model-unavailable`. Unset, any route. |
 | `KMS_ENDPOINT`, `GCE_METADATA_HOST` | Other addresses for Cloud KMS and the metadata server, for tests. |
 
 ## A host on the same database
