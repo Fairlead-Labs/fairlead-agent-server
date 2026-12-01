@@ -103,6 +103,12 @@ describe("a team's credit (requirement 0006)", () => {
     expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-1" })).status).toBe(201);
     expect((await request(root.token, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 200_000_000, reference: "deal-1", note: "By contract" })).status).toBe(201);
     expect(await request(HOST, "GET", `/teams/${teamId}/credit`)).toMatchObject({ status: 200, body: { prepaidMicros: 300_000_000, grantMaxMicros: 100_000_000 } });
+    // A reference already granted answers its first grant even once the cap went below it (a paid charge granted again after a downgrade).
+    await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: 50_000_000 });
+    expect(await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-1" })).toMatchObject({ status: 200, body: { reference: "charge-1", amountMicros: 100_000_000 } });
+    expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-new" })).status).toBe(400);
+    expect(await request(HOST, "GET", `/teams/${teamId}/credit`)).toMatchObject({ body: { prepaidMicros: 300_000_000 } });
+    await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: 100_000_000 });
     // Left out, the cap stays; null lifts it.
     expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null })).body).toMatchObject({ grantMaxMicros: 100_000_000 });
     expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: null })).body).toMatchObject({ grantMaxMicros: null });

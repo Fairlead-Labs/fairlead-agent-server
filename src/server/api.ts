@@ -306,6 +306,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     // The host adds what was paid, up to its own largest grant for the team; a correction is an installation admin's.
     if (!only(given, ["amountMicros", "reference"]) || !AMOUNT(given["amountMicros"]) || (given["amountMicros"] as number) <= 0 || !REFERENCE(given["reference"])) return c.json({ error: "Invalid request" }, 400);
     const max = (await host.credit.get(now())).grantMaxMicros;
+    // A reference already granted is answered as before, whatever the cap is now: only a new grant is held to it.
+    // ponytail: reads every grant of the team; a lookup by reference if grants grow into thousands.
+    const before = max === null ? undefined : (await host.credit.listGrants()).find((one) => one.reference === given["reference"]);
+    if (before) return c.json(before, 200);
     if (max !== null && (given["amountMicros"] as number) > max) return c.json({ error: "Grant above the team's maximum" }, 400);
     const { grant, created } = await host.credit.grant({ amountMicros: given["amountMicros"] as number, reference: given["reference"] as string, note: null, grantedBy: "host" }, now());
     return c.json(grant, created ? 201 : 200);
