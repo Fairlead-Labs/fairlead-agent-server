@@ -425,7 +425,7 @@ const CREDIT: readonly string[] = [
   ...rls("credit_reserves"),
 ];
 
-/** The host's largest grant per team (requirement 0006, CR10): its own range checked on this side too. */
+/** The host's largest grant per team (requirement 0006, CR11): its own range checked on this side too. */
 const GRANT_MAX: readonly string[] = [`ALTER TABLE credit ADD COLUMN grant_max_micros bigint CHECK (grant_max_micros >= 0)`];
 
 export const MIGRATIONS: readonly Migration[] = [
