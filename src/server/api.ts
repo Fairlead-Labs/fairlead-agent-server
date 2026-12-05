@@ -980,7 +980,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const cursor = c.req.query("cursor");
     const before = cursor === undefined ? undefined : parseHistoryCursor(cursor);
     check(cursor === undefined || before !== undefined);
-    const details = found.settings.toolDetails === "team" || (found.settings.toolDetails === "owners" && found.manages);
+    // `owners`: a personal agent's owner alone; a team agent's owner is the whole team.
+    const owner = found.settings.toolDetails === "owners" ? ((await agents.forTeam(teamOf(c)).findAgent(found.session.agentId))?.ownerUserId ?? null) : null;
+    const details = found.settings.toolDetails === "team" || (found.settings.toolDetails === "owners" && (owner === null || owner === me(c)));
     return c.json(await sessionHistory({ store, sealer }, teamOf(c), found.session, { limit: Number(limit), before, details }));
   });
 

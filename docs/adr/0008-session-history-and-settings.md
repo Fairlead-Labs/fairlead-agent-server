@@ -33,8 +33,10 @@ reads them at all.
 3. **Tool details by setting.** A tool call is shown by name. Its input
    and answer, bounded (2,000 and 4,000 characters), only where the
    session setting `toolDetails` lets the reader see them: nobody
-   (`names`, the default), every reader (`team`), or the session's owners
-   and the team's admins (`owners`). A tool's answer is what a service
+   (`names`, the default), every reader (`team`), or the agent's owner
+   (`owners`): a personal agent's owner alone, the whole team for a team
+   agent. A session's named owners decide who answers its questions, not
+   who reads its tools. A tool's answer is what a service
    showed the agent, which a reader may not see at the service.
 4. **Settings: an installation default, a team override while allowed.**
    Each setting has a default and `teamOverride` the installation holds,

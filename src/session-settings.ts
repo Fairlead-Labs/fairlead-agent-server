@@ -9,7 +9,7 @@ import { inTeam, type TransactionalSqlDatabase } from "./db/sql-database.js";
  * instance models; a team's overrides are under row-level security.
  */
 export const SESSION_SETTINGS = {
-  /** Who reads a tool call's input and answer in a session's history: nobody (names only), every reader, or the session's owners and the team's admins. */
+  /** Who reads a tool call's input and answer in a session's history: nobody (names only), every reader, or the agent's owner: a personal agent's owner alone, the whole team for a team agent. */
   toolDetails: { values: ["names", "team", "owners"], default: "names" },
   /** Who reads a personal agent's sessions: every member, or the agent's owner alone. */
   personalSessions: { values: ["team", "owner"], default: "team" },

@@ -277,8 +277,8 @@ describe("a session's history (requirement 0004)", () => {
     expect(pages.reverse().flat()).toEqual(items);
   });
 
-  it("AS20: tool inputs and answers, bounded, to every reader under `team`; under `owners` to the session's owners and the team's admins, names only to others", async () => {
-    const { teamId, admin, member, other, agentId } = await team();
+  it("AS20: tool inputs and answers, bounded, to every reader under `team`; under `owners` a team agent's to the whole team, a personal agent's to its owner alone, names only to others", async () => {
+    const { teamId, admin, member, other, agentId, profileId } = await team();
     w.hostTools.push({ name: "read_invoice", readOnly: true, answer: () => ({ text: `OUT-${CANARY} ${"x".repeat(5_000)}` }) });
     const sessionId = await start(member, teamId, agentId);
     w.anthropic.script(call("read_invoice", { id: `IN-${CANARY}`, note: "y".repeat(3_000) }), say("Booked."), say("Summary."));
@@ -294,9 +294,20 @@ describe("a session's history (requirement 0004)", () => {
     expect(shown.output.length).toBeLessThanOrEqual(4_000);
 
     await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "owners" });
-    for (const who of [member, admin]) expect((await toolOf(who)).output, "an owner, a team admin").toContain(`OUT-${CANARY}`);
-    expect(await toolOf(other)).toEqual({ kind: "tool", at: expect.any(String), runId: expect.any(String), name: "read_invoice", details: "hidden" });
-    expect(JSON.stringify((await history(other, teamId, sessionId)).body)).not.toContain(CANARY);
+    // A team agent's owner is the whole team, whoever the session's owners are.
+    for (const who of [member, admin, other]) expect((await toolOf(who)).output, "every member").toContain(`OUT-${CANARY}`);
+
+    // A personal agent's owner is its owner alone: not the team's admins, not whoever started the session.
+    const helper = (await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId })).body.id as string;
+    const personal = await start(admin, teamId, helper);
+    w.anthropic.script(call("read_invoice", { id: `IN-${CANARY}` }), say("Booked."), say("Summary."));
+    await w.tick();
+    const personalTool = async (who: Person) => (await history(who, teamId, personal)).body.items.find((i: { kind: string }) => i.kind === "tool");
+    expect((await personalTool(member)).output, "its owner").toContain(`OUT-${CANARY}`);
+    for (const who of [admin, other]) {
+      expect(await personalTool(who)).toEqual({ kind: "tool", at: expect.any(String), runId: expect.any(String), name: "read_invoice", details: "hidden" });
+      expect(JSON.stringify((await history(who, teamId, personal)).body)).not.toContain(CANARY);
+    }
   });
 
   it("AS20: a purged run yields its facts without text, marked `purged`", async () => {
