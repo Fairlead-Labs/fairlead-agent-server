@@ -17,6 +17,7 @@ import {
 import { createDirectory, type Directory } from "../../src/directory/index.js";
 import { PostgresInstanceModelStore } from "../../src/instance-models.js";
 import { PostgresCreditStore } from "../../src/credit.js";
+import { PostgresSessionSettingsStore } from "../../src/session-settings.js";
 import { startFakeAnthropic, startFakeMcp, type FakeAnthropic, type FakeMcp, type FakeTool } from "../../src/testing/index.js";
 import { database, newAgent, newProfile, sealerFor } from "./db.js";
 
@@ -68,6 +69,8 @@ export interface World {
   /** The installation's models; the key `anthropic` is the fake's. */
   instanceModels: PostgresInstanceModelStore;
   credit: PostgresCreditStore;
+  /** The installation's and the teams' session settings. */
+  sessionSettings: PostgresSessionSettingsStore;
   sealer: ReturnType<typeof sealerFor>;
   anthropic: FakeAnthropic;
   host: FakeMcp;
@@ -98,6 +101,7 @@ export async function startWorld(): Promise<World> {
   world.sealer = sealerFor(db);
   world.instanceModels = new PostgresInstanceModelStore(db);
   world.credit = new PostgresCreditStore(db);
+  world.sessionSettings = new PostgresSessionSettingsStore(db);
   world.anthropic = await startFakeAnthropic();
   world.hostTools = [];
   world.host = await startFakeMcp({ tools: world.hostTools, auth: { token: HOST_TOKEN } });

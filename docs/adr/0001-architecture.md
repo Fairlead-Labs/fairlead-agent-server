@@ -48,7 +48,8 @@
 3. **A key per team seals the team's secrets.** Transcripts, summaries,
    questions, triggers, model API keys and agents' service credentials are sealed under the team's own key, which a key service
    or a local key wraps ([ADR 0002](0002-one-container.md)). The key
-   service's own key never leaves it.
+   service's own key never leaves it. People read a transcript only as a
+   session's history ([ADR 0008](0008-session-history-and-settings.md)).
 4. **Own thin adapters over `fetch`, one per wire format.**
    - One interface, `ModelClient`: append-only turns, and reasoning state
      as opaque parts sent back unchanged, only to the model that made them.

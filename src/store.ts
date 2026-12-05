@@ -44,7 +44,70 @@ export interface Session {
   closedAt: string | null;
   /** Closes once its run has ended and no trigger waits (a trigger's `close`). */
   closeAfterRun: boolean;
+  /** The host's labels (requirement 0004, *Work intake*): for listing only, never sent to the model. */
+  title: string | null;
+  projectId: string | null;
+  projectName: string | null;
+  taskId: string | null;
   version: number;
+}
+
+export type SessionLabels = Pick<Session, "title" | "projectId" | "projectName" | "taskId">;
+
+/** Where a session stands, for its page and the list's filter (requirement 0004, *The sessions list*). */
+export const SESSION_STATUSES = ["working", "queued", "answer", "approval", "signin", "idle", "closed"] as const;
+export type SessionStatus = (typeof SESSION_STATUSES)[number];
+
+/** A session's status from its open run: closed; idle without one; else what the run does or waits for (the same order as the list's SQL). */
+export function sessionStatus(session: Pick<Session, "state">, open: Pick<Run, "state" | "waitingOn"> | undefined): SessionStatus {
+  if (session.state === "closed") return "closed";
+  if (!open) return "idle";
+  if (open.state === "working") return "working";
+  const waiting = open.waitingOn?.kind;
+  if (waiting === "question" || waiting === "runner-question") return "answer";
+  if (waiting === "task") return "approval";
+  if (open.state === "auth_required" || waiting === "credential") return "signin";
+  return "queued";
+}
+
+/** What a person did in a session (requirement 0004, *Who acted*): kept as facts, with no content. */
+export const ACTIVITY_KINDS = ["started", "message", "answered", "stopped", "closed", "owners", "approval", "host-action"] as const;
+export type ActivityKind = (typeof ACTIVITY_KINDS)[number];
+export interface Activity {
+  id: string;
+  sessionId: string;
+  userId: string;
+  kind: ActivityKind;
+  /** A host action's event name; else null. */
+  event: string | null;
+  at: string;
+}
+/** A person's latest action in a session. */
+export type LatestActivity = Pick<Activity, "userId" | "kind" | "at">;
+
+/** The list's query (requirement 0004, *The sessions list*): every filter optional; `viewer` is who reads, `hidePersonal` whether others' personal agents' sessions are left out. */
+export interface SessionPageQuery {
+  viewer: string;
+  hidePersonal: boolean;
+  state: "open" | "closed" | "all";
+  agentId?: string;
+  /** A project's id, or null for sessions without one. */
+  projectId?: string | null;
+  status?: SessionStatus;
+  /** A user among the explicit owners, or null for sessions without any. */
+  assignee?: string | null;
+  active?: string;
+  mine?: boolean;
+  q?: string;
+  limit: number;
+  /** After this session in the order (newest activity first). */
+  after?: { lastActivityAt: string; id: string };
+}
+export interface SessionPage {
+  sessions: { session: Session; status: SessionStatus; run: Run | null }[];
+  more: boolean;
+  total: number;
+  counts: { open: number; waiting: number };
 }
 
 export interface Trigger {
@@ -101,6 +164,8 @@ export interface Run {
   agentId: string;
   state: RunState;
   cause: RunCause;
+  /** When it was made; its queue time moves while it waits. */
+  createdAt: string;
   priority: "high" | "medium" | "low" | null;
   dueOn: string | null;
   queuedAt: string;
@@ -215,6 +280,15 @@ export interface TeamRunStore {
   insertSession(session: Session): Promise<void>;
   findSession(id: string): Promise<Session | undefined>;
   listSessions(query?: { state?: Session["state"]; agentId?: string }): Promise<Session[]>;
+  /** A page of the sessions list with its counts. */
+  listSessionPage(query: SessionPageQuery): Promise<SessionPage>;
+  /** Sets the labels given (null clears), whatever the session's version. */
+  labelSession(id: string, labels: Partial<SessionLabels>): Promise<void>;
+  insertActivity(activity: Activity): Promise<void>;
+  /** In the order it happened. */
+  listActivity(sessionId: string): Promise<Activity[]>;
+  /** Each session's latest action per person, newest first. */
+  latestActivity(sessionIds: readonly string[]): Promise<Map<string, LatestActivity[]>>;
   /** Compare-and-set on `version`; the new session, or undefined when it changed meanwhile. */
   updateSession(id: string, version: number, changes: SessionChanges): Promise<Session | undefined>;
   /** Closes open sessions without activity since `before` and without an open run (`idle`); answers how many. */
@@ -246,6 +320,8 @@ export interface TeamRunStore {
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
   listSteps(runId: string): Promise<Step[]>;
+  /** Every run's steps of a session, by run and number. */
+  listSessionSteps(sessionId: string): Promise<Step[]>;
 
   insertQuestion(question: Question): Promise<void>;
   findQuestion(id: string): Promise<Question | undefined>;
@@ -295,9 +371,10 @@ export function dueRuns(runs: readonly Run[], now: Date, capOf: (agentId: string
   return picked;
 }
 
-/** A queued run with nothing done yet. */
-export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentId" | "cause" | "queuedAt"> & Partial<Pick<Run, "priority" | "dueOn" | "state" | "waitingOn">>): Run {
+/** A queued run with nothing done yet, made when it is first queued unless told otherwise. */
+export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentId" | "cause" | "queuedAt"> & Partial<Pick<Run, "priority" | "dueOn" | "state" | "waitingOn" | "createdAt">>): Run {
   return {
+    createdAt: fields.queuedAt,
     state: "queued",
     priority: null,
     dueOn: null,
@@ -335,9 +412,11 @@ const isUniqueViolation = (error: unknown) => typeof error === "object" && error
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const json = (v: unknown) => (v === null || v === undefined ? null : JSON.stringify(v));
 
-const SESSION_COLUMNS = "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version";
+const SESSION_COLUMNS =
+  "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version, title, project_id, project_name, task_id";
 const RUN_COLUMNS = `id, team_id, session_id, agent_id, state, cause, priority, due_on, queued_at, claimed_at, slice_started_at, ended_at, stop_reason, model,
-  steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version`;
+  steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at`;
+const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros";
 const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id";
 const QUESTION_COLUMNS = "id, team_id, session_id, run_id, kind, cause, body, state, answer, answered_by, created_at, answered_at, version";
 
@@ -354,6 +433,10 @@ const sessionOf = (row: Row): Session => ({
   lastActivityAt: iso(row["last_activity_at"])!,
   closedAt: iso(row["closed_at"]),
   closeAfterRun: row["close_after_run"] as boolean,
+  title: (row["title"] as string | null) ?? null,
+  projectId: (row["project_id"] as string | null) ?? null,
+  projectName: (row["project_name"] as string | null) ?? null,
+  taskId: (row["task_id"] as string | null) ?? null,
   version: Number(row["version"]),
 });
 
@@ -364,6 +447,7 @@ const runOf = (row: Row): Run => ({
   agentId: row["agent_id"] as string,
   state: row["state"] as RunState,
   cause: row["cause"] as RunCause,
+  createdAt: iso(row["created_at"])!,
   priority: (row["priority"] as Run["priority"]) ?? null,
   dueOn: day(row["due_on"]),
   queuedAt: iso(row["queued_at"])!,
@@ -384,6 +468,40 @@ const runOf = (row: Row): Run => ({
   result: (row["result"] as Run["result"]) ?? null,
   version: Number(row["version"]),
 });
+
+const stepOf = (row: Row): Step => ({
+  id: row["id"] as string,
+  runId: row["run_id"] as string,
+  n: Number(row["n"]),
+  kind: row["kind"] as Step["kind"],
+  at: iso(row["at"])!,
+  tool: (row["tool"] as string | null) ?? null,
+  toolCallId: (row["tool_call_id"] as string | null) ?? null,
+  inputTokens: Number(row["input_tokens"]),
+  outputTokens: Number(row["output_tokens"]),
+  cachedRead: Number(row["cached_read"]),
+  cacheWrite: Number(row["cache_write"]),
+  instanceModelId: (row["instance_model_id"] as string | null) ?? null,
+  costMicros: row["cost_micros"] === null ? null : Number(row["cost_micros"]),
+});
+
+const activityOf = (row: Row): Activity => ({
+  id: row["id"] as string,
+  sessionId: row["session_id"] as string,
+  userId: row["user_id"] as string,
+  kind: row["kind"] as ActivityKind,
+  event: (row["event"] as string | null) ?? null,
+  at: iso(row["at"])!,
+});
+
+/** A session's status in SQL, `s` the session and `r` its open run (if any): `sessionStatus`'s order. */
+const STATUS_SQL = `CASE WHEN s.state = 'closed' THEN 'closed'
+  WHEN r.id IS NULL THEN 'idle'
+  WHEN r.state = 'working' THEN 'working'
+  WHEN r.waiting_on->>'kind' IN ('question', 'runner-question') THEN 'answer'
+  WHEN r.waiting_on->>'kind' = 'task' THEN 'approval'
+  WHEN r.state = 'auth_required' OR r.waiting_on->>'kind' = 'credential' THEN 'signin'
+  ELSE 'queued' END`;
 
 const triggerOf = (row: Row): Trigger => ({
   id: row["id"] as string,
@@ -512,7 +630,7 @@ class PostgresTeamRunStore implements TeamRunStore {
 
   async insertSession(value: Session) {
     await this.tx((tx) =>
-      tx.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`, [
+      tx.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, [
         value.id,
         this.teamId,
         value.agentId,
@@ -526,6 +644,10 @@ class PostgresTeamRunStore implements TeamRunStore {
         value.closedAt,
         value.closeAfterRun,
         value.version,
+        value.title,
+        value.projectId,
+        value.projectName,
+        value.taskId,
       ]),
     );
   }
@@ -549,6 +671,124 @@ class PostgresTeamRunStore implements TeamRunStore {
 
   updateSession(id: string, version: number, changes: SessionChanges) {
     return this.update("sessions", SESSION_COLUMNS, SESSION_FIELDS, sessionOf, id, version, changes);
+  }
+
+  async listSessionPage(query: SessionPageQuery): Promise<SessionPage> {
+    const readable = "NOT ($2::boolean AND v.agent_owner IS NOT NULL AND v.agent_owner <> $3)";
+    const base = `WITH v AS (
+        SELECT s.*, a.owner_user_id AS agent_owner, ${STATUS_SQL} AS status
+          FROM sessions s
+          JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
+          LEFT JOIN runs r ON r.team_id = s.team_id AND r.session_id = s.id AND r.state IN ('queued', 'working', 'input_required', 'auth_required')
+         WHERE s.team_id = $1)`;
+    const values: unknown[] = [this.teamId, query.hidePersonal, query.viewer];
+    const where = [readable];
+    const add = (sql: (n: string) => string, value: unknown) => {
+      values.push(value);
+      where.push(sql(`$${values.length}`));
+    };
+    if (query.state !== "all") add((p) => `v.state = ${p}`, query.state);
+    if (query.agentId !== undefined) add((p) => `v.agent_id = ${p}::uuid`, query.agentId);
+    if (query.projectId === null) where.push("v.project_id IS NULL");
+    else if (query.projectId !== undefined) add((p) => `v.project_id = ${p}`, query.projectId);
+    if (query.status !== undefined) add((p) => `v.status = ${p}`, query.status);
+    if (query.assignee === null) where.push("cardinality(v.owner_user_ids) = 0");
+    else if (query.assignee !== undefined) add((p) => `${p} = ANY(v.owner_user_ids)`, query.assignee);
+    const acted = (p: string) => `EXISTS (SELECT 1 FROM session_activity x WHERE x.team_id = $1 AND x.session_id = v.id AND x.user_id = ${p})`;
+    if (query.active !== undefined) add(acted, query.active);
+    if (query.mine === true) where.push(`($3 = ANY(v.owner_user_ids) OR v.agent_owner = $3 OR ${acted("$3")})`);
+    if (query.q !== undefined) add((p) => `strpos(lower(coalesce(v.title, '')), lower(${p})) > 0`, query.q);
+    const filters = where.join(" AND ");
+    return this.tx(async (tx) => {
+      const total = Number((await tx.query<{ n: string | number }>(`${base} SELECT count(*) AS n FROM v WHERE ${filters}`, values)).rows[0]!.n);
+      const counted = (
+        await tx.query<{ open: string | number; waiting: string | number }>(
+          `${base} SELECT count(*) AS open, count(*) FILTER (WHERE v.status IN ('answer', 'approval', 'signin')) AS waiting FROM v WHERE ${readable} AND v.state = 'open'`,
+          values.slice(0, 3),
+        )
+      ).rows[0]!;
+      const paged = [...values];
+      let after = "";
+      if (query.after) {
+        paged.push(query.after.lastActivityAt, query.after.id);
+        after = ` AND (v.last_activity_at, v.id) < ($${paged.length - 1}::timestamptz, $${paged.length}::uuid)`;
+      }
+      paged.push(query.limit + 1);
+      const { rows } = await tx.query<Row>(`${base} SELECT v.* FROM v WHERE ${filters}${after} ORDER BY v.last_activity_at DESC, v.id DESC LIMIT $${paged.length}`, paged);
+      const page = rows.slice(0, query.limit);
+      const ids = page.map((row) => row["id"] as string);
+      const current = new Map<string, Run>();
+      if (ids.length > 0) {
+        // Each session's current run: its open one, else its newest.
+        const runs = await tx.query<Row>(
+          `SELECT DISTINCT ON (session_id) ${RUN_COLUMNS} FROM runs WHERE team_id = $1 AND session_id = ANY($2::uuid[])
+            ORDER BY session_id, (state IN ('queued', 'working', 'input_required', 'auth_required')) DESC, seq DESC`,
+          [this.teamId, ids],
+        );
+        for (const row of runs.rows) current.set(row["session_id"] as string, runOf(row));
+      }
+      return {
+        sessions: page.map((row) => ({ session: sessionOf(row), status: row["status"] as SessionStatus, run: current.get(row["id"] as string) ?? null })),
+        more: rows.length > query.limit,
+        total,
+        counts: { open: Number(counted.open), waiting: Number(counted.waiting) },
+      };
+    });
+  }
+
+  async labelSession(id: string, labels: Partial<SessionLabels>) {
+    const columns = { title: "title", projectId: "project_id", projectName: "project_name", taskId: "task_id" } as const;
+    const sets: string[] = [];
+    const values: unknown[] = [this.teamId, id];
+    for (const [key, column] of Object.entries(columns)) {
+      const value = labels[key as keyof SessionLabels];
+      if (value === undefined) continue;
+      values.push(value);
+      sets.push(`${column} = $${values.length}`);
+    }
+    if (sets.length === 0 || !UUID.test(id)) return;
+    await this.tx((tx) => tx.query(`UPDATE sessions SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2`, values));
+  }
+
+  async insertActivity(value: Activity) {
+    await this.tx((tx) =>
+      tx.query("INSERT INTO session_activity (id, team_id, session_id, user_id, kind, event, at) VALUES ($1, $2, $3, $4, $5, $6, $7)", [
+        value.id,
+        this.teamId,
+        value.sessionId,
+        value.userId,
+        value.kind,
+        value.event,
+        value.at,
+      ]),
+    );
+  }
+
+  async listActivity(sessionId: string) {
+    if (!UUID.test(sessionId)) return [];
+    const { rows } = await this.tx((tx) =>
+      tx.query<Row>("SELECT id, session_id, user_id, kind, event, at FROM session_activity WHERE team_id = $1 AND session_id = $2 ORDER BY seq", [this.teamId, sessionId]),
+    );
+    return rows.map(activityOf);
+  }
+
+  async latestActivity(sessionIds: readonly string[]) {
+    const latest = new Map<string, LatestActivity[]>();
+    const ids = sessionIds.filter((id) => UUID.test(id));
+    if (ids.length === 0) return latest;
+    const { rows } = await this.tx((tx) =>
+      tx.query<Row>(
+        `SELECT * FROM (SELECT DISTINCT ON (session_id, user_id) session_id, user_id, kind, at, seq FROM session_activity
+            WHERE team_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY session_id, user_id, seq DESC) x
+          ORDER BY session_id, seq DESC`,
+        [this.teamId, ids],
+      ),
+    );
+    for (const row of rows) {
+      const sessionId = row["session_id"] as string;
+      latest.set(sessionId, [...(latest.get(sessionId) ?? []), { userId: row["user_id"] as string, kind: row["kind"] as ActivityKind, at: iso(row["at"])! }]);
+    }
+    return latest;
   }
 
   async closeIdleSessions(before: Date, at: Date) {
@@ -638,7 +878,7 @@ class PostgresTeamRunStore implements TeamRunStore {
     await this.tx((tx) =>
       tx.query(
         `INSERT INTO runs (${RUN_COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)`,
         [
           value.id,
           this.teamId,
@@ -665,6 +905,7 @@ class PostgresTeamRunStore implements TeamRunStore {
           json(value.summary),
           json(value.result),
           value.version,
+          value.createdAt,
         ],
       ),
     );
@@ -723,24 +964,20 @@ class PostgresTeamRunStore implements TeamRunStore {
 
   async listSteps(runId: string) {
     if (!UUID.test(runId)) return [];
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${STEP_COLUMNS} FROM steps WHERE team_id = $1 AND run_id = $2 ORDER BY n`, [this.teamId, runId]));
+    return rows.map(stepOf);
+  }
+
+  async listSessionSteps(sessionId: string) {
+    if (!UUID.test(sessionId)) return [];
     const { rows } = await this.tx((tx) =>
-      tx.query<Row>("SELECT id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros FROM steps WHERE team_id = $1 AND run_id = $2 ORDER BY n", [this.teamId, runId]),
+      tx.query<Row>(
+        `SELECT ${STEP_COLUMNS.split(", ").map((c) => `s.${c}`).join(", ")} FROM steps s JOIN runs r ON r.team_id = $1 AND r.id = s.run_id
+         WHERE s.team_id = $1 AND r.session_id = $2 ORDER BY r.seq, s.n`,
+        [this.teamId, sessionId],
+      ),
     );
-    return rows.map((row) => ({
-      id: row["id"] as string,
-      runId: row["run_id"] as string,
-      n: Number(row["n"]),
-      kind: row["kind"] as Step["kind"],
-      at: iso(row["at"])!,
-      tool: (row["tool"] as string | null) ?? null,
-      toolCallId: (row["tool_call_id"] as string | null) ?? null,
-      inputTokens: Number(row["input_tokens"]),
-      outputTokens: Number(row["output_tokens"]),
-      cachedRead: Number(row["cached_read"]),
-      cacheWrite: Number(row["cache_write"]),
-      instanceModelId: (row["instance_model_id"] as string | null) ?? null,
-      costMicros: row["cost_micros"] === null ? null : Number(row["cost_micros"]),
-    }));
+    return rows.map(stepOf);
   }
 
   async insertQuestion(value: Question) {
