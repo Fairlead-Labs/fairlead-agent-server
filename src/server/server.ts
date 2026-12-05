@@ -14,6 +14,7 @@ import { createWork } from "../work.js";
 import type { TeamIdentity } from "../model/index.js";
 import { PostgresInstanceModelStore, type InstanceIdentity } from "../instance-models.js";
 import { PostgresCreditStore } from "../credit.js";
+import { PostgresSessionSettingsStore } from "../session-settings.js";
 import { createApiApp } from "./api.js";
 import { createDirectoryApp } from "./directory-api.js";
 import { createOidcVerifier } from "./oidc.js";
@@ -101,7 +102,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, senders: options.senders ?? noSenders,
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),

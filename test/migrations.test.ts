@@ -101,4 +101,34 @@ describe("migrations (requirement 0002)", () => {
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'profiles' AND column_name = 'owner_user_id'", [SERVER_SCHEMA])).rows).toEqual([]);
     await db.close();
   });
+
+  it("AS18, AS20: a run made before keeps the earliest time it has as when it was made; a personal agent's sessions get its owner as their one owner, a team agent's keep theirs", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0009"), SERVER_SCHEMA);
+    const [team, owner, other, personal, shared, mine, theirs, run] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const s = SERVER_SCHEMA;
+    await db.query(
+      `INSERT INTO ${s}.agents (id, team_id, name, owner_user_id, limits, created_at, updated_at, version) VALUES ($1, $3, 'Helper', $4, '{}', now(), now(), 1), ($2, $3, 'Clerk', NULL, '{}', now(), now(), 1)`,
+      [personal, shared, team, owner],
+    );
+    await db.query(
+      `INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, created_at, updated_at, last_activity_at, version) VALUES
+         ($1, $3, $4, 'open', $6, now(), now(), now(), 1), ($2, $3, $5, 'open', $7, now(), now(), now(), 1)`,
+      [mine, theirs, team, personal, shared, [owner, other], [other]],
+    );
+    await db.query(
+      `INSERT INTO ${s}.runs (id, team_id, session_id, agent_id, state, cause, queued_at, claimed_at, ended_at, version)
+         VALUES ($1, $2, $3, $4, 'completed', 'trigger', '2026-11-21T12:30:00Z', '2026-11-21T12:31:00Z', '2026-11-21T12:40:00Z', 1)`,
+      [run, team, mine, personal],
+    );
+    await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
+    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page"]);
+    expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
+    expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([
+      { id: mine, owner_user_ids: [owner], version: 2 },
+      { id: theirs, owner_user_ids: [other], version: 1 },
+    ]);
+    await db.close();
+  });
 });

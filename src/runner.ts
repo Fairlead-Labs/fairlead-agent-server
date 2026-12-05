@@ -81,7 +81,7 @@ export interface RunnerDependencies {
 export type WorkOutcome = "not-claimed" | "completed" | "waiting" | "queued" | "stopped" | "failed" | "cancelled";
 
 /** The transcript as sealed: what the model saw, append-only. */
-interface Transcript {
+export interface Transcript {
   system: string[];
   messages: Message[];
   /** With a summary made while waiting: the model sees the first message, the summary, then the messages from here on. */

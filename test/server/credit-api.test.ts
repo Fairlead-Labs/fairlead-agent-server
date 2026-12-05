@@ -39,6 +39,7 @@ beforeAll(async () => {
       connections: w.connections,
       sealer: w.sealer,
       work: w.work,
+      sessionSettings: w.sessionSettings,
       senders: hostTokenSender(HOST),
       instance: { models: w.instanceModels, credit: w.credit, keyNames: ["anthropic-eu"], identity: false },
       publicUrl: "http://127.0.0.1:9",

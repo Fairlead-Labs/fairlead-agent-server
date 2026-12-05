@@ -4,18 +4,20 @@ import type { Directory } from "./directory/index.js";
 import type { TeamSealer } from "./keys.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { agentHold } from "./runner.js";
-import { dueRuns, newRun, OPEN_RUN_STATES, type Question, type Run, type RunStore, type Session, type TeamRunStore, type Trigger } from "./store.js";
+import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, type Run, type RunStore, type Session, type SessionLabels, type TeamRunStore, type Trigger } from "./store.js";
 
 /**
  * Work intake and the people's side of it (requirement 0004, *Sessions*,
  * *Work intake*): a trigger starts a session or continues one, and queues
  * its run where none is open; an answer resumes the run that waits on it;
  * owners close sessions and stop runs. The API and the host's triggers
- * both come through here; who may call what is the API's to judge.
+ * both come through here; who may call what is the API's to judge. What
+ * people do is recorded as the session's activity (*Who acted*).
  */
 
 export class WorkError extends Error {
-  constructor(readonly code: "not-found" | "invalid" | "closed" | "forbidden" | "conflict") {
+  /** `fixed`: a personal agent's session keeps its agent's owner as its one owner. */
+  constructor(readonly code: "not-found" | "invalid" | "closed" | "forbidden" | "conflict" | "fixed") {
     super(`Work: ${code}`);
     this.name = "WorkError";
   }
@@ -37,11 +39,40 @@ export interface TriggerInput {
   dueOn?: string;
   /** Close the session once this trigger's run has ended. */
   close?: boolean;
+  /** A host's trigger: the member who acted there (recorded as the session's activity). */
+  actorUserId?: string;
+  /** The host's labels: a value sets it on the session, null clears it. */
+  title?: string | null;
+  projectId?: string | null;
+  projectName?: string | null;
+  taskId?: string | null;
 }
 
 const EVENT = /^[\x21-\x7e]{1,200}$/;
 export const MAX_BODY = 64 * 1024;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const LABEL_KEYS = ["title", "projectId", "projectName", "taskId"] as const;
+/** A title or project name: 1–200 characters after trimming, no control characters. */
+const labelText = (value: string) => {
+  const text = value.trim();
+  return [...text].length >= 1 && [...text].length <= 200 && !/\p{Cc}/u.test(text) ? text : undefined;
+};
+
+/** The labels a trigger names, checked; null clears. */
+function labelsOf(input: TriggerInput): Partial<SessionLabels> {
+  const labels: Partial<SessionLabels> = {};
+  for (const key of LABEL_KEYS) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (value === null) labels[key] = null;
+    else {
+      const checked = key === "title" || key === "projectName" ? labelText(value) : EVENT.test(value) ? value : undefined;
+      if (checked === undefined) throw new WorkError("invalid");
+      labels[key] = checked;
+    }
+  }
+  return labels;
+}
 
 export function createWork({
   store,
@@ -84,9 +115,12 @@ export function createWork({
     for (const id of userIds) if ((await directory.roleOf(teamId, id)) === undefined) throw new WorkError("invalid");
   }
 
-  /** The owners of a new session: the agent's owner for a personal agent (with any named), else those named, else its starter, else its default owners. */
+  /** The owners of a new session: the agent's owner alone for a personal agent, else those named, else its starter, else its default owners. */
   const firstOwners = (agent: Agent, named: string[] | undefined, starter: string | null) =>
-    agent.ownerUserId !== null ? [...new Set([agent.ownerUserId, ...(named ?? [])])] : (named ?? (starter ? [starter] : [...agent.defaultOwnerUserIds]));
+    agent.ownerUserId !== null ? [agent.ownerUserId] : (named ?? (starter ? [starter] : [...agent.defaultOwnerUserIds]));
+
+  const record = (runs: TeamRunStore, sessionId: string, userId: string, kind: ActivityKind, when: string, event: string | null = null) =>
+    runs.insertActivity({ id: randomUUID(), sessionId, userId, kind, event, at: when });
 
   /** A run's state changed by compare-and-set, tried again while the runner saves meanwhile. */
   async function changeRun(runs: TeamRunStore, runId: string, change: (run: Run) => Parameters<TeamRunStore["updateRun"]>[2] | undefined): Promise<Run | undefined> {
@@ -115,6 +149,8 @@ export function createWork({
     async receive(input: TriggerInput): Promise<{ sessionId: string; triggerId: string; duplicate: boolean; queued: boolean }> {
       if (!EVENT.test(input.event) || !EVENT.test(input.reference) || Buffer.byteLength(input.body) > MAX_BODY) throw new WorkError("invalid");
       if (input.dueOn !== undefined && (!DAY.test(input.dueOn) || Number.isNaN(Date.parse(input.dueOn)))) throw new WorkError("invalid");
+      const labels = labelsOf(input);
+      if (input.actorUserId !== undefined) await members(input.teamId, [input.actorUserId]);
       const agent = await agents.forTeam(input.teamId).findAgent(input.agentId);
       if ((await agentHold(agent, directory)) === "removed") throw new WorkError("not-found");
       const runs = store.forTeam(input.teamId);
@@ -147,6 +183,10 @@ export function createWork({
           lastActivityAt: stamp,
           closedAt: null,
           closeAfterRun: false,
+          title: labels.title ?? null,
+          projectId: labels.projectId ?? null,
+          projectName: labels.projectName ?? null,
+          taskId: labels.taskId ?? null,
           version: 1,
         };
         // ponytail: two first sends of one reference at once may leave an empty session, closed as idle after 7 days.
@@ -171,10 +211,14 @@ export function createWork({
       if (stored.stored === "exists")
         return { sessionId: stored.trigger.sessionId, triggerId: stored.trigger.id, duplicate: true, queued: await waitsForCap(runs, agent!, stored.trigger.sessionId) };
       await runs.touchSession(session.id, trigger.receivedAt);
+      if (input.sessionId !== undefined) await runs.labelSession(session.id, labels);
       // Its reference is the task the open run waits on: that run's poll is due now, and the trigger,
       // handed to it, only wakes it (the task's outcome is what the run reads).
       const waiting = await openRun(runs, session.id);
-      if (waiting?.waitingOn?.kind === "task" && waiting.waitingOn.taskId === input.reference) {
+      const wakes = waiting?.waitingOn?.kind === "task" && waiting.waitingOn.taskId === input.reference;
+      if (input.sender === "user" && input.userId !== null) await record(runs, session.id, input.userId, input.sessionId === undefined ? "started" : "message", trigger.receivedAt);
+      else if (input.actorUserId !== undefined) await record(runs, session.id, input.actorUserId, wakes ? "approval" : "host-action", trigger.receivedAt, wakes ? null : input.event);
+      if (wakes) {
         await runs.deliverTriggers([trigger.id], waiting.id);
         await changeRun(runs, waiting.id, (r) =>
           (r.state === "input_required" || r.state === "queued") && r.waitingOn?.kind === "task" && r.waitingOn.taskId === input.reference ? { state: "queued", queuedAt: at() } : undefined,
@@ -207,22 +251,24 @@ export function createWork({
           : undefined,
       );
       if (run && stop) notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason: "stopped-by-owner" });
+      await record(runs, session.id, userId, "answered", answered.answeredAt!);
       await runs.touchSession(session.id, at());
       return answered;
     },
 
-    /** Stops an open run (`cancelled`); its open question is withdrawn. The runner's next save fails, and the host refuses the run from its next call. */
-    async stopRun(teamId: string, runId: string): Promise<Run> {
+    /** Stops an open run (`cancelled`); its open question is withdrawn. The runner's next save fails, and the host refuses the run from its next call. `by`: the person who stopped it. */
+    async stopRun(teamId: string, runId: string, by?: string): Promise<Run> {
       const runs = store.forTeam(teamId);
       const run = await changeRun(runs, runId, (r) => (OPEN_RUN_STATES.includes(r.state) ? { state: "cancelled", endedAt: at(), stopReason: "stopped", sliceStartedAt: null, waitingOn: null } : undefined));
       if (!run) throw new WorkError((await runs.findRun(runId)) ? "closed" : "not-found");
       await withdrawQuestions(runs, run.id);
+      if (by !== undefined) await record(runs, run.sessionId, by, "stopped", run.endedAt!);
       notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason: "stopped" });
       return run;
     },
 
-    /** Closes a session: its open run stopped, no more triggers taken. */
-    async closeSession(teamId: string, sessionId: string, reason: "closed" | "agent-removed" = "closed"): Promise<Session> {
+    /** Closes a session: its open run stopped, no more triggers taken. `by`: the person who closed it. */
+    async closeSession(teamId: string, sessionId: string, reason: "closed" | "agent-removed" = "closed", by?: string): Promise<Session> {
       const runs = store.forTeam(teamId);
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const session = await runs.findSession(sessionId);
@@ -231,17 +277,26 @@ export function createWork({
         const open = await openRun(runs, sessionId);
         if (open) await this.stopRun(teamId, open.id).catch(() => undefined);
         const closed = await runs.updateSession(session.id, session.version, { state: "closed", closeReason: reason, closedAt: at(), updatedAt: at() });
-        if (closed) return closed;
+        if (closed) {
+          if (by !== undefined) await record(runs, closed.id, by, "closed", closed.closedAt!);
+          return closed;
+        }
       }
       throw new WorkError("conflict");
     },
 
-    async changeOwners(teamId: string, sessionId: string, version: number, ownerUserIds: string[]): Promise<Session> {
+    /** A team agent's session's owners; a personal agent's keep its owner (`fixed`). `by`: the person who changed them. */
+    async changeOwners(teamId: string, sessionId: string, version: number, ownerUserIds: string[], by?: string): Promise<Session> {
+      const runs = store.forTeam(teamId);
+      const before = await runs.findSession(sessionId);
+      if (!before) throw new WorkError("not-found");
+      const agent = await agents.forTeam(teamId).findAgent(before.agentId);
+      if (agent && agent.ownerUserId !== null) throw new WorkError("fixed");
       if (ownerUserIds.length > 50) throw new WorkError("invalid");
       await members(teamId, ownerUserIds);
-      const runs = store.forTeam(teamId);
       const session = await runs.updateSession(sessionId, version, { ownerUserIds: [...new Set(ownerUserIds)], updatedAt: at() });
-      if (!session) throw new WorkError((await runs.findSession(sessionId)) ? "conflict" : "not-found");
+      if (!session) throw new WorkError("conflict");
+      if (by !== undefined) await record(runs, session.id, by, "owners", session.updatedAt);
       return session;
     },
 
