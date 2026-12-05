@@ -73,6 +73,22 @@ describe("sign-in (D10)", () => {
     }
   });
 
+  it("an issuer signing with ML-DSA-65 (RFC 9964): its token is its user; one signed by another key is 401", async () => {
+    const pq = await startFakeOidcIssuer({ alg: "ML-DSA-65" });
+    const db = new PGlite();
+    await migrateDatabase(db);
+    const lone = createDirectoryApp({ directory: createDirectory(db), verify: createOidcVerifier({ issuer: pq.url, audience: AUDIENCE, rolesClaim: "groups", adminRole: "a" }), teamCreation: "users" });
+    const me = (token: string) => lone.request("/me", { headers: { Authorization: `Bearer ${token}` } });
+    const claims = { sub: randomUUID(), aud: AUDIENCE, email: "pq@example.test", email_verified: true };
+    const admitted = await me(pq.token(claims));
+    expect(admitted.status).toBe(200);
+    expect(((await admitted.json()) as { user: { email: string } }).user.email).toBe("pq@example.test");
+    expect((await me(pq.forged(claims))).status).toBe(401);
+    // Its key does not verify an RS256 issuer's forgery either way round.
+    expect((await me(issuer.token(claims))).status).toBe(401);
+    await pq.close();
+  });
+
   it("negative: the provider unreachable is 503, and nobody is let in", async () => {
     const down = await startFakeOidcIssuer();
     down.down = 500;

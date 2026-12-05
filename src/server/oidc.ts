@@ -28,7 +28,8 @@ export interface OidcConfig {
   adminRole: string;
 }
 
-const ALGORITHMS = ["RS256", "ES256", "PS256", "EdDSA"];
+/** What a standard provider signs with; ML-DSA-65 per RFC 9964. */
+export const ALGORITHMS = ["RS256", "ES256", "PS256", "EdDSA", "ML-DSA-65"];
 
 /**
  * Verifies a bearer token of any standard OIDC provider (requirement 0003,

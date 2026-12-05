@@ -29,7 +29,9 @@ docker run --env-file agent-server.env -p 3000:3000 agent-server
 
 People sign in at an OIDC provider (Keycloak, or any standard one) and call
 the server with its access token. The server has no passwords and no
-sign-in pages.
+sign-in pages. It accepts tokens signed with RS256, PS256, ES256, EdDSA or
+ML-DSA-65 (RFC 9964), the same for identity tokens of the host and the
+sign-in service below.
 
 | Variable | What |
 | --- | --- |
