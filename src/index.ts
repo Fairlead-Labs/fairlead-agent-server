@@ -14,6 +14,8 @@ export * from "./notify.js";
 export * from "./prompt.js";
 export * from "./runner.js";
 export * from "./work.js";
+export * from "./history.js";
+export * from "./session-settings.js";
 export * from "./scheduler.js";
 export * from "./migrations.js";
 export * from "./db/migrate.js";

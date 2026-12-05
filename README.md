@@ -20,11 +20,13 @@ built yet*).
 | Path | What |
 | --- | --- |
 | `src/runner.ts` | The loop: steps, limits, the slice, waiting on questions, services' tasks and credentials, recovery by step id, summaries, the version check, the injection mark, runner questions |
-| `src/work.ts`, `src/scheduler.ts` | Work intake (triggers, answers, owners, stopping) and the server's own scheduler |
+| `src/work.ts`, `src/scheduler.ts` | Work intake (triggers, answers, owners, stopping, who acted, labels) and the server's own scheduler |
+| `src/history.ts` | A session's history, built at read time from its activity, triggers, runs, questions and sealed transcripts |
+| `src/session-settings.ts` | The session settings: the installation's defaults and whether teams may override them, and the teams' overrides |
 | `src/model/` | Model adapters over `fetch`: Anthropic Messages (Claude API, Vertex AI, Bedrock) and OpenAI Responses (OpenAI, Azure); the teams' own cloud identities |
 | `src/mcp/` | The MCP client (revision 2026-07-28 and the older 2025-06-18, tasks, JSON or event streams) and OAuth sign-in at a service (discovery, PKCE, client ID metadata documents, registration) |
 | `src/tools.ts`, `src/connections.ts` | A run's tools: the host's and the team's own connections with each agent's credential, renewed when refused |
-| `src/store.ts`, `src/runs.ts` | Sessions, runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
+| `src/store.ts`, `src/runs.ts` | Sessions (their labels, status and activity, the list's page), runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
 | `src/notify.ts` | What the server announces; the host webhook |
@@ -78,6 +80,7 @@ Decisions:
 - [ADR 0005 Coordinators, summaries and a project memory](docs/adr/0005-coordinators-summaries-memory.md)
 - [ADR 0006 A host trusted for every team](docs/adr/0006-the-host.md)
 - [ADR 0007 Instance models paid from a team's credit](docs/adr/0007-instance-models-and-credit.md)
+- [ADR 0008 A session's history, built at read time, and session settings](docs/adr/0008-session-history-and-settings.md)
 
 Also: [configuration](docs/configuration.md) and the
 [behaviour evaluation](docs/eval.md).

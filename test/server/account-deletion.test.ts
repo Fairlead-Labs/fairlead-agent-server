@@ -37,6 +37,7 @@ beforeAll(async () => {
       connections: w.connections,
       sealer: w.sealer,
       work: w.work,
+      sessionSettings: w.sessionSettings,
       senders: hostTokenSender(HOST_TOKEN),
       accountDeletion: {
         callers: hostIdentitySender({ issuer: issuer.url, audience: DELETION_AUDIENCE, subject: SIGN_IN_SERVICE }),
@@ -86,6 +87,7 @@ async function personWithEverything(admin: Person, teamId: string, teamAgentId: 
   const spaceProfile = await request(who.token, "POST", `/teams/${space}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
   const spaceAgent = await request(who.token, "POST", `/teams/${space}/agents`, { name: "Mine", personal: true, profileId: spaceProfile.body.id });
   expect((await request(who.token, "POST", `/teams/${space}/agents/${spaceAgent.body.id}/sessions`, { message: "Sort my mail." })).status).toBe(201);
+  expect((await request(who.token, "PUT", `/teams/${space}/session-settings`, { toolDetails: "team" })).status).toBe(200);
   const profile = await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
   const agent = await request(who.token, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId: profile.body.id });
   const session = await request(who.token, "POST", `/teams/${teamId}/agents/${agent.body.id}/sessions`, { message: "Draft the minutes." });
@@ -112,7 +114,8 @@ describe("deleted accounts (requirement 0003)", () => {
     expect((await request(ada.who.token, "GET", "/me")).status).toBe(401);
     expect((await request(ada.who.token, "GET", `/teams/${teamId}/agents`)).status).toBe(401);
     // DL2: nothing of the server's in the personal space; the directory's space stays for a sharing product to remove.
-    for (const table of ["agents", "profiles", "sessions", "runs", "triggers", "usage", "team_keys"]) expect(await rowsIn(ada.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
+    for (const table of ["agents", "profiles", "sessions", "session_activity", "team_session_settings", "runs", "triggers", "usage", "team_keys"])
+      expect(await rowsIn(ada.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
     expect((await w.db.query("SELECT 1 FROM directory.teams WHERE id = $1", [ada.space])).rows).toHaveLength(1);
     // DL2: the personal agent in the team removed, its session closed; the team's profile it used stays.
     expect((await w.agents.forTeam(teamId).findAgent(ada.agentId))?.removedAt).not.toBeNull();
@@ -125,7 +128,7 @@ describe("deleted accounts (requirement 0003)", () => {
     // Negative: another user's records are untouched.
     expect(await userRow(bob.who.subject)).toMatchObject({ deleted_at: null });
     expect((await request(bob.who.token, "GET", "/me")).status).toBe(200);
-    expect((await rowsIn(bob.space, "SELECT 1 FROM agents WHERE team_id = $1")).length).toBe(1);
+    for (const table of ["agents", "session_activity", "team_session_settings"]) expect((await rowsIn(bob.space, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
     expect((await w.agents.forTeam(teamId).findAgent(bob.agentId))?.removedAt).toBeNull();
     expect(await w.store.forTeam(teamId).findSession(bob.sessionId)).toMatchObject({ state: "open" });
     expect(await w.agents.forTeam(teamId).findProfile(bob.profileId)).toBeDefined();

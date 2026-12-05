@@ -26,7 +26,7 @@ let services: FakeMcp[] = [];
 const appWith = (senders: TriggerSenders, corsOrigins?: string[]) => {
   const verify = createOidcVerifier({ issuer: issuer.url, audience: AUDIENCE, rolesClaim: "groups", adminRole: "agent-server-admin" });
   const composed = new Hono();
-  composed.route("/", createApiApp({ directory: w.directory, verify, store: w.store, agents: w.agents, connections: w.connections, sealer: w.sealer, work: w.work, senders, publicUrl: PUBLIC_URL, now: () => w.at, ...(corsOrigins ? { corsOrigins } : {}) }));
+  composed.route("/", createApiApp({ directory: w.directory, verify, store: w.store, agents: w.agents, connections: w.connections, sealer: w.sealer, work: w.work, sessionSettings: w.sessionSettings, senders, publicUrl: PUBLIC_URL, now: () => w.at, ...(corsOrigins ? { corsOrigins } : {}) }));
   composed.route("/", createDirectoryApp({ directory: w.directory, verify, teamCreation: "users" }));
   return composed;
 };

@@ -1,13 +1,13 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { randomBytes, randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresCreditStore, PostgresRunStore, type Run, type Session } from "../src/index.js";
+import { DEFAULT_SESSION_SETTINGS, dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresCreditStore, PostgresRunStore, PostgresSessionSettingsStore, type Run, type Session } from "../src/index.js";
 import { database, newAgent, newProfile, T0 } from "./support/db.js";
 
 /**
  * The stores on real Postgres semantics (PGlite), as a role row-level
  * security applies to: requirement 0001 (RN1, RN2, RN20) and requirement
- * 0004 (AS1, AS6, AS10, AS14, AS15). Every test works in teams of its own.
+ * 0004 (AS1, AS6, AS10, AS14, AS15, AS17, AS21–AS23). Every test works in teams of its own.
  */
 
 let db: PGlite;
@@ -43,6 +43,10 @@ async function teamWithSession(sessionOverrides: Partial<Session> = {}) {
     lastActivityAt: T0,
     closedAt: null,
     closeAfterRun: false,
+    title: null,
+    projectId: null,
+    projectName: null,
+    taskId: null,
     version: 1,
     ...sessionOverrides,
   };
@@ -235,6 +239,51 @@ describe("the runs store (requirement 0001)", () => {
     expect((await db.query("SELECT id FROM sessions")).rows).toEqual([]);
     expect((await db.query("SELECT team_id FROM instance_usage")).rows).toEqual([]);
     for (const table of ["credit", "credit_grants", "credit_caps", "credit_months", "credit_reserves"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows).toEqual([]);
+  });
+});
+
+describe("a team's sessions as one page (requirement 0004)", () => {
+  const activity = (sessionId: string, userId: string, kind: "message" | "closed", at: string) => ({ id: randomUUID(), sessionId, userId, kind, event: null, at });
+
+  it("AS21, AS23: activity kept in order, the latest per person newest first; labels set and cleared without a version change; a run made keeps when it was made", async () => {
+    const { team, session } = await teamWithSession();
+    await team.insertActivity(activity(session.id, "u-ada", "message", T0));
+    await team.insertActivity(activity(session.id, "u-bo", "message", later(1)));
+    await team.insertActivity(activity(session.id, "u-ada", "closed", later(2)));
+    expect((await team.listActivity(session.id)).map((a) => [a.userId, a.kind])).toEqual([["u-ada", "message"], ["u-bo", "message"], ["u-ada", "closed"]]);
+    expect((await team.latestActivity([session.id])).get(session.id)).toEqual([
+      { userId: "u-ada", kind: "closed", at: later(2) },
+      { userId: "u-bo", kind: "message", at: later(1) },
+    ]);
+    await team.labelSession(session.id, { title: "Invoice 7", projectId: "p-1" });
+    await team.labelSession(session.id, { projectId: null, taskId: "t-7" });
+    expect(await team.findSession(session.id)).toMatchObject({ title: "Invoice 7", projectId: null, projectName: null, taskId: "t-7", version: 1 });
+    const run = runOf(session, { queuedAt: later(30), createdAt: T0 });
+    await team.insertRun(run);
+    expect((await team.findRun(run.id))!.createdAt).toBe(T0);
+  });
+
+  it("negative (AS17, AS21–AS23): another team's activity, labels, sessions and session settings are never listed, read or changed", async () => {
+    const a = await teamWithSession();
+    const b = await teamWithSession();
+    await a.team.insertActivity(activity(a.session.id, "u-ada", "message", T0));
+    expect(await b.team.listActivity(a.session.id)).toEqual([]);
+    expect(await b.team.latestActivity([a.session.id])).toEqual(new Map());
+    await expect(b.team.insertActivity(activity(a.session.id, "u-bo", "message", T0)), "never names another team's session").rejects.toThrow();
+    await b.team.labelSession(a.session.id, { title: "Theirs" });
+    expect((await a.team.findSession(a.session.id))!.title).toBeNull();
+    const page = await b.team.listSessionPage({ viewer: "u-bo", hidePersonal: false, state: "all", limit: 100 });
+    expect(page).toMatchObject({ total: 1, counts: { open: 1, waiting: 0 }, more: false });
+    expect(page.sessions.map(({ session }) => session.id)).toEqual([b.session.id]);
+    expect((await b.team.listSessionPage({ viewer: "u-ada", hidePersonal: false, state: "all", active: "u-ada", limit: 100 })).sessions).toEqual([]);
+
+    const settings = new PostgresSessionSettingsStore(db);
+    await settings.setInstallation(DEFAULT_SESSION_SETTINGS);
+    await settings.forTeam(a.teamId).set({ toolDetails: "team" }, new Date(T0));
+    expect((await settings.forTeam(a.teamId).read()).toolDetails).toEqual({ value: "team", override: "team", overridable: true });
+    expect((await settings.forTeam(b.teamId).read()).toolDetails).toEqual({ value: "names", override: null, overridable: true });
+    // Row-level security on its own: with no team bound, the role reads nothing.
+    for (const table of ["session_activity", "team_session_settings"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows, table).toEqual([]);
   });
 });
 
