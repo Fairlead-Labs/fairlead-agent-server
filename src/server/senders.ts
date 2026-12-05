@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
+import { ALGORITHMS } from "./oidc.js";
 
 /**
  * Who may send triggers (requirement 0002, *The server's callers*; ADR
@@ -54,7 +55,7 @@ export function hostIdentitySender({ issuer, audience, subject, fetch: fetchImpl
         throw error;
       });
       try {
-        const { payload } = await jwtVerify(token, await keys, { issuer, audience, algorithms: ["RS256", "ES256", "PS256", "EdDSA"], requiredClaims: ["exp"], clockTolerance: 30 });
+        const { payload } = await jwtVerify(token, await keys, { issuer, audience, algorithms: ALGORITHMS, requiredClaims: ["exp"], clockTolerance: 30 });
         const named = payload.sub === subject || (payload["email"] === subject && payload["email_verified"] === true);
         return named ? { teams: "any" } : undefined;
       } catch {

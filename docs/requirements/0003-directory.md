@@ -110,7 +110,7 @@ its writes. Anyone may leave a team, the last admin excepted.
 | D7 | Joining twice changes nothing: one membership per user and team | `test/directory.test.ts` |
 | D8 | Removing a team removes its members, invitations and codes | `test/directory.test.ts` |
 | D9 | The tables are in the Postgres schema `directory` with their own ledger, and the directory puts none anywhere else; no foreign key leaves the schema | `test/directory.test.ts` |
-| D10 | A bearer token of the configured issuer and audience identifies the caller; the admin role is read from the configured claim. Negative: another issuer or audience, an expired token, a bad signature are 401; the provider unreachable is 503 | `test/server/directory-api.test.ts`, `test/server/startup-config.test.ts` |
+| D10 | A bearer token of the configured issuer and audience identifies the caller; the admin role is read from the configured claim. Signed with RS256, PS256, ES256, EdDSA or ML-DSA-65 (RFC 9964). Negative: another issuer or audience, an expired token, a bad signature (an ML-DSA-65 one included) are 401; the provider unreachable is 503 | `test/server/directory-api.test.ts`, `test/server/startup-config.test.ts` |
 | D11 | The API above. Negative per route: a non-member gets 404 for the team, a member without the admin role 403 for its writes; team creation is 403 when the installation does not allow it | `test/server/directory-api.test.ts` |
 | D12 | An installation admin may list and remove any team and is not thereby a member of any | `test/server/directory-api.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |

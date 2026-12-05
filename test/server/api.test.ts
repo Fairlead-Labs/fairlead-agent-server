@@ -379,6 +379,17 @@ describe("the host's triggers (requirement 0002)", () => {
     expect((await request(issuer.forged({ sub: "host@example.test", aud: AUDIENCE }), "POST", "/triggers", trigger(), byIdentity)).status).toBe(401);
     expect((await request(HOST_TOKEN, "POST", "/triggers", trigger(), byIdentity)).status).toBe(401);
   });
+
+  it("HK5: by identity, an issuer signing with ML-DSA-65 (RFC 9964); a token signed by another key is 401", async () => {
+    const pq = await startFakeOidcIssuer({ alg: "ML-DSA-65" });
+    const byIdentity = appWith(hostIdentitySender({ issuer: pq.url, audience: AUDIENCE, subject: "host@example.test" }));
+    const { teamId, admin } = await team();
+    const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const trigger = () => ({ teamId, agentId: agent.id, event: "e", reference: randomUUID() });
+    expect((await request(pq.token({ sub: "host@example.test", aud: AUDIENCE }), "POST", "/triggers", trigger(), byIdentity)).status).toBe(202);
+    expect((await request(pq.forged({ sub: "host@example.test", aud: AUDIENCE }), "POST", "/triggers", trigger(), byIdentity)).status).toBe(401);
+    await pq.close();
+  });
 });
 
 describe("an agent's own connections (requirement 0004)", () => {
