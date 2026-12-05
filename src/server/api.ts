@@ -11,7 +11,9 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { INSTANCE_PROVIDERS, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
-import { OPEN_RUN_STATES, type Question, type Run, type RunStore, type Session } from "../store.js";
+import { parseHistoryCursor, sessionHistory } from "../history.js";
+import { isSessionSettingValue, SESSION_SETTING_NAMES, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
+import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus } from "../store.js";
 import { WorkError, type Work } from "../work.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 import type { DeleteUser } from "../deletion.js";
@@ -23,7 +25,9 @@ import type { TriggerSenders } from "./senders.js";
  * the space it names: a team's admins manage its team agents, profiles and
  * connections (every member reads the team's profiles); a personal agent
  * is its owner's alone; every member reads the team's sessions, starts work and
- * answers the questions of sessions they own. A space the caller is not in
+ * answers the questions of sessions they own; under the session setting
+ * `personalSessions: owner` a personal agent's sessions are its owner's
+ * alone. A space the caller is not in
  * is 404. Secrets are write-only. The host's triggers come in by its own
  * credential, and the OAuth callback by its state.
  */
@@ -36,6 +40,8 @@ export interface ApiDependencies {
   connections: ConnectionStore;
   sealer: TeamSealer;
   work: Work;
+  /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
+  sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
   /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
   instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
@@ -217,7 +223,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (error instanceof Invalid) return c.json({ error: "Invalid request" }, 400);
     if (error instanceof UnknownProfileError) return c.json({ error: "Unknown profile" }, 400);
     if (error instanceof WorkError) {
-      const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"] } as const)[error.code];
+      const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"], fixed: [409, "Owners fixed"] } as const)[error.code];
       return c.json({ error: text }, status);
     }
     throw error;
@@ -239,6 +245,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (given["sessionId"] !== undefined && typeof given["sessionId"] !== "string") return c.json({ error: "Invalid request" }, 400);
     if (given["dueOn"] !== undefined && typeof given["dueOn"] !== "string") return c.json({ error: "Invalid request" }, 400);
     if (given["close"] !== undefined && typeof given["close"] !== "boolean") return c.json({ error: "Invalid request" }, 400);
+    if (given["actorUserId"] !== undefined && typeof given["actorUserId"] !== "string") return c.json({ error: "Invalid request" }, 400);
+    const labels: Record<string, string | null> = {};
+    for (const key of ["title", "projectId", "projectName", "taskId"]) {
+      const value = given[key];
+      if (value === undefined) continue;
+      if (value !== null && typeof value !== "string") return c.json({ error: "Invalid request" }, 400);
+      labels[key] = value;
+    }
     const result = await work.receive({
       teamId: given["teamId"],
       agentId: given["agentId"],
@@ -252,6 +266,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       ...(priority !== undefined ? { priority } : {}),
       ...(typeof given["dueOn"] === "string" ? { dueOn: given["dueOn"] } : {}),
       ...(given["close"] === true ? { close: true } : {}),
+      ...(typeof given["actorUserId"] === "string" ? { actorUserId: given["actorUserId"] } : {}),
+      ...labels,
     });
     return c.json(result, result.duplicate ? 200 : 202);
   });
@@ -779,28 +795,106 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   // ---- sessions
 
+  /**
+   * Whether a session is hidden from this reader: under `personalSessions: owner` a personal agent's
+   * sessions are its owner's alone (requirement 0004, *Session settings*). `owners` caches the agents' owners.
+   */
+  const hidden = async (teamId: string, session: Session, viewer: string, settings: EffectiveSessionSettings, owners = new Map<string, string | null>()) => {
+    if (settings.personalSessions !== "owner") return false;
+    if (!owners.has(session.agentId)) owners.set(session.agentId, (await agents.forTeam(teamId).findAgent(session.agentId))?.ownerUserId ?? null);
+    const owner = owners.get(session.agentId)!;
+    return owner !== null && owner !== viewer;
+  };
+
   const sessionOf = async (c: Context<Env>) => {
     const role = await roleIn(c);
     if (!role) return { response: notFound(c, "Team not found") };
     const session = await store.forTeam(teamOf(c)).findSession(c.req.param("sessionId")!);
-    if (!session) return { response: notFound(c, "Session not found") };
+    const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
+    if (!session || (await hidden(teamOf(c), session, me(c), settings))) return { response: notFound(c, "Session not found") };
     const owns = session.ownerUserIds.length === 0 || session.ownerUserIds.includes(me(c));
-    return { role, session, owns, manages: owns || role === "admin" };
+    return { role, session, settings, owns, manages: owns || role === "admin" };
   };
 
-  const sessionSummary = async (teamId: string, session: Session) => {
-    const runs = await store.forTeam(teamId).listRuns({ sessionId: session.id });
-    const current = runs.filter((r) => OPEN_RUN_STATES.includes(r.state)).at(-1) ?? runs.at(-1);
-    return { ...session, run: current ? runView(current) : null };
+  /** The list's query from the address (requirement 0004, *The sessions list*); any malformed parameter is 400. */
+  const pageQuery = (c: Context<Env>, settings: EffectiveSessionSettings): SessionPageQuery => {
+    const query: SessionPageQuery = { viewer: me(c), hidePersonal: settings.personalSessions === "owner", state: "open", limit: 10 };
+    const given = (name: string) => c.req.query(name);
+    const state = given("state");
+    if (state !== undefined) {
+      check(state === "open" || state === "closed" || state === "all");
+      query.state = state as SessionPageQuery["state"];
+    }
+    const agentId = given("agentId");
+    if (agentId !== undefined) {
+      check(UUID.test(agentId));
+      query.agentId = agentId;
+    }
+    const projectId = given("projectId");
+    if (projectId !== undefined) {
+      check(WORD(projectId));
+      query.projectId = projectId === "none" ? null : projectId;
+    }
+    const status = given("status");
+    if (status !== undefined) {
+      check((SESSION_STATUSES as readonly string[]).includes(status));
+      query.status = status as SessionStatus;
+    }
+    const assignee = given("assignee");
+    if (assignee !== undefined) {
+      check(assignee === "none" || UUID.test(assignee));
+      query.assignee = assignee === "none" ? null : assignee;
+    }
+    const active = given("active");
+    if (active !== undefined) {
+      check(UUID.test(active));
+      query.active = active;
+    }
+    const mine = given("mine");
+    if (mine !== undefined) {
+      check(mine === "true");
+      query.mine = true;
+    }
+    const q = given("q");
+    if (q !== undefined) {
+      check([...q].length >= 1 && [...q].length <= 200);
+      query.q = q;
+    }
+    const limit = given("limit");
+    if (limit !== undefined) {
+      check(/^\d{1,3}$/.test(limit) && Number(limit) >= 1 && Number(limit) <= 100);
+      query.limit = Number(limit);
+    }
+    const cursor = given("cursor");
+    if (cursor !== undefined) {
+      let after: unknown;
+      try {
+        after = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+      } catch {
+        throw new Invalid();
+      }
+      check(Array.isArray(after) && after.length === 2 && typeof after[0] === "string" && !Number.isNaN(Date.parse(after[0])) && typeof after[1] === "string" && UUID.test(after[1]));
+      query.after = { lastActivityAt: (after as string[])[0]!, id: (after as string[])[1]! };
+    }
+    return query;
   };
 
   app.get("/teams/:teamId/sessions", async (c) => {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
-    const state = c.req.query("state");
-    const agentId = c.req.query("agentId");
-    if ((state !== undefined && state !== "open" && state !== "closed") || (agentId !== undefined && !UUID.test(agentId))) throw new Invalid();
-    const sessions = await store.forTeam(teamOf(c)).listSessions({ ...(state ? { state } : {}), ...(agentId ? { agentId } : {}) });
-    return c.json({ sessions: await Promise.all(sessions.slice(0, 200).map((s) => sessionSummary(teamOf(c), s))) });
+    const query = pageQuery(c, await deps.sessionSettings.forTeam(teamOf(c)).effective());
+    const runs = store.forTeam(teamOf(c));
+    const page = await runs.listSessionPage(query);
+    const latest = await runs.latestActivity(page.sessions.map(({ session }) => session.id));
+    const last = page.sessions.at(-1)?.session;
+    return c.json({
+      sessions: page.sessions.map(({ session, status, run }) => {
+        const active = latest.get(session.id) ?? [];
+        return { ...session, status, run: run ? runView(run) : null, active: active.slice(0, 4), activeCount: active.length };
+      }),
+      nextCursor: page.more && last ? Buffer.from(JSON.stringify([last.lastActivityAt, last.id])).toString("base64url") : null,
+      total: page.total,
+      counts: page.counts,
+    });
   });
 
   app.post("/teams/:teamId/agents/:agentId/sessions", async (c) => {
@@ -830,8 +924,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const summarized = runs.filter((r) => r.summary !== null).at(-1);
     const resulted = runs.filter((r) => r.result !== null).at(-1);
     const open = (await store.forTeam(teamOf(c)).listQuestions({ state: "open", sessionId: found.session.id }))[0];
+    const active = (await store.forTeam(teamOf(c)).latestActivity([found.session.id])).get(found.session.id) ?? [];
     return c.json({
       ...found.session,
+      status: sessionStatus(found.session, runs.find((r) => OPEN_RUN_STATES.includes(r.state))),
+      active: active.slice(0, 10),
       runs: runs.map(runView),
       summary: summarized ? await sealer.open(teamOf(c), "summary", summarized.summary!) : null,
       result: resulted ? await sealer.open(teamOf(c), "result", resulted.result!) : null,
@@ -854,14 +951,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!found.manages) return forbidden(c, "Not an owner");
     const given = await body(c);
     check(Number.isInteger(given["version"]) && Array.isArray(given["ownerUserIds"]) && (given["ownerUserIds"] as unknown[]).every((o) => typeof o === "string"));
-    return c.json(await work.changeOwners(teamOf(c), found.session.id, given["version"] as number, given["ownerUserIds"] as string[]));
+    return c.json(await work.changeOwners(teamOf(c), found.session.id, given["version"] as number, given["ownerUserIds"] as string[], me(c)));
   });
 
   app.post("/teams/:teamId/sessions/:sessionId/close", async (c) => {
     const found = await sessionOf(c);
     if (found.response) return found.response;
     if (!found.manages) return forbidden(c, "Not an owner");
-    return c.json(await work.closeSession(teamOf(c), found.session.id));
+    return c.json(await work.closeSession(teamOf(c), found.session.id, "closed", me(c)));
   });
 
   app.post("/teams/:teamId/runs/:runId/stop", async (c) => {
@@ -869,9 +966,22 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!role) return notFound(c, "Team not found");
     const run = await store.forTeam(teamOf(c)).findRun(c.req.param("runId")!);
     const session = run && (await store.forTeam(teamOf(c)).findSession(run.sessionId));
-    if (!run || !session) return notFound(c, "Run not found");
+    if (!run || !session || (await hidden(teamOf(c), session, me(c), await deps.sessionSettings.forTeam(teamOf(c)).effective()))) return notFound(c, "Run not found");
     if (role !== "admin" && session.ownerUserIds.length > 0 && !session.ownerUserIds.includes(me(c))) return forbidden(c, "Not an owner");
-    return c.json(runView(await work.stopRun(teamOf(c), run.id)));
+    return c.json(runView(await work.stopRun(teamOf(c), run.id, me(c))));
+  });
+
+  // A session's story as items (ADR 0008): a tool call's input and answer where `toolDetails` lets this reader see them.
+  app.get("/teams/:teamId/sessions/:sessionId/history", async (c) => {
+    const found = await sessionOf(c);
+    if (found.response) return found.response;
+    const limit = c.req.query("limit") ?? "100";
+    check(/^\d{1,3}$/.test(limit) && Number(limit) >= 1 && Number(limit) <= 200);
+    const cursor = c.req.query("cursor");
+    const before = cursor === undefined ? undefined : parseHistoryCursor(cursor);
+    check(cursor === undefined || before !== undefined);
+    const details = found.settings.toolDetails === "team" || (found.settings.toolDetails === "owners" && found.manages);
+    return c.json(await sessionHistory({ store, sealer }, teamOf(c), found.session, { limit: Number(limit), before, details }));
   });
 
   // ---- questions: listed to the sessions' owners
@@ -899,10 +1009,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.get("/teams/:teamId/questions", async (c) => {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
     const runs = store.forTeam(teamOf(c));
+    const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
+    const owners = new Map<string, string | null>();
     const mine: Question[] = [];
     for (const q of await runs.listQuestions({ state: "open" })) {
       const session = await runs.findSession(q.sessionId);
-      if (session && (session.ownerUserIds.length === 0 || session.ownerUserIds.includes(me(c)))) mine.push(q);
+      if (session && (session.ownerUserIds.length === 0 || session.ownerUserIds.includes(me(c))) && !(await hidden(teamOf(c), session, me(c), settings, owners))) mine.push(q);
     }
     return c.json({ questions: await Promise.all(mine.map((q) => questionView(teamOf(c), q))) });
   });
@@ -911,6 +1023,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
     const given = await body(c);
     check(typeof given["answer"] === "string");
+    const runs = store.forTeam(teamOf(c));
+    const question = await runs.findQuestion(c.req.param("questionId")!);
+    const session = question && (await runs.findSession(question.sessionId));
+    if (session && (await hidden(teamOf(c), session, me(c), await deps.sessionSettings.forTeam(teamOf(c)).effective()))) return notFound(c);
     const answered = await work.answer(teamOf(c), c.req.param("questionId")!, me(c), given["answer"] as string);
     return c.json(await questionView(teamOf(c), answered));
   });
@@ -990,6 +1106,47 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(typeof validFrom === "string" && !Number.isNaN(Date.parse(validFrom)) && Date.parse(validFrom) >= Date.parse(stamp));
     if (!(await deps.instance!.models.addPrice(found.model.id, priceOf(given), new Date(validFrom as string).toISOString()))) return c.json({ error: "A price starts then already" }, 409);
     return c.json({ prices: await deps.instance!.models.prices(found.model.id) }, 201);
+  });
+
+  // ---- session settings (requirement 0004, ADR 0008): the installation's admins set each default and whether teams may override it; a team's admins override it while they may
+
+  const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
+
+  app.get("/session-settings", async (c) => installationAdmin(c) ?? c.json(await deps.sessionSettings.installation()));
+
+  app.put("/session-settings", async (c) => {
+    const refused = installationAdmin(c);
+    if (refused) return refused;
+    const given = (await c.req.json().catch(() => undefined)) as unknown;
+    check(
+      isObject(given) &&
+        only(given, SESSION_SETTING_NAMES) &&
+        SESSION_SETTING_NAMES.every((name) => {
+          const one = given[name];
+          return isObject(one) && only(one, ["default", "teamOverride"]) && isSessionSettingValue(name, one["default"]) && typeof one["teamOverride"] === "boolean";
+        }),
+    );
+    await deps.sessionSettings.setInstallation(given as InstallationSessionSettings);
+    return c.json(await deps.sessionSettings.installation());
+  });
+
+  app.get("/teams/:teamId/session-settings", async (c) => {
+    if (!(await roleIn(c))) return notFound(c, "Team not found");
+    return c.json(await deps.sessionSettings.forTeam(teamOf(c)).read());
+  });
+
+  app.put("/teams/:teamId/session-settings", async (c) => {
+    const role = await roleIn(c);
+    if (!role) return notFound(c, "Team not found");
+    if (role !== "admin") return forbidden(c, "Team admin required");
+    const given = (await c.req.json().catch(() => undefined)) as unknown;
+    check(isObject(given) && only(given, SESSION_SETTING_NAMES) && Object.entries(given).every(([name, value]) => value === null || isSessionSettingValue(name, value)));
+    const team = deps.sessionSettings.forTeam(teamOf(c));
+    const view = await team.read();
+    // Clearing is always allowed; a value only where the installation lets teams override.
+    if (Object.entries(given as Json).some(([name, value]) => value !== null && !view[name as keyof typeof view].overridable)) return c.json({ error: "Not overridable" }, 409);
+    await team.set(given as TeamSessionSettingChanges, now());
+    return c.json(await team.read());
   });
 
   // ---- credit (requirement 0006): every member reads the team's; an installation admin overrides the budget and adds or corrects grants; the team's admins set caps

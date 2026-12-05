@@ -5,7 +5,8 @@
   [requirement 0003](0003-directory.md) (users and teams).
 - Architecture: [ADR 0004](../adr/0004-open-protocols.md) for held actions,
   run states and the MCP revision; [ADR 0005](../adr/0005-coordinators-summaries-memory.md)
-  for summaries and progress.
+  for summaries and progress; [ADR 0008](../adr/0008-session-history-and-settings.md)
+  for a session's history and the session settings.
 
 ## Principles
 
@@ -48,8 +49,10 @@
   by another product sharing the directory takes effect the same way.
   Its team's admins may remove it.
 - **Others' work for a personal agent.** Another member may start work for
-  someone's personal agent, as a request: the session's owner stays the
+  someone's personal agent, as a request: the session's one owner is the
   agent's owner, so its questions go to the person who knows the agent.
+  Under the session setting `personalSessions: owner` the member who asked
+  then no longer reads that session.
 - **Active sessions at most.** Each agent holds a cap of sessions active
   at once (`maxActiveSessions`, 1 to 100, default 3), read with its
   settings and changed by whoever edits the agent: a team agent's team
@@ -89,6 +92,11 @@
 
 - **A session lives in its agent's space.** A team session is readable by
   everyone in the team; a session in a personal space only by its user.
+  Under the session setting `personalSessions: owner` a personal agent's
+  sessions in a team are its owner's alone: everyone else, the team's
+  admins included, gets `404` for the session, its runs, history,
+  questions and messages, and the list and its counts leave it out. The
+  host's triggers are not affected.
 - **Private sources in team sessions** (not built yet). A tool answer a service marks as
   from a private source is shown only to the session's owners; others see
   that something is hidden. This is a guard, not a guarantee: what the
@@ -107,23 +115,120 @@
   session takes no more triggers.
 - **Owners** are users of the session's team. The first owners are the ones
   the trigger names, else the person who started it through the API, else
-  the agent's default owners (a personal agent's owner always among
-  them). Answering changes no owner. A session's owners and the team's
-  admins change its owners, by its own call. A member who leaves the team
+  the agent's default owners. A personal agent's session has exactly its
+  agent's owner as owner, whoever started it and whoever the trigger names,
+  and its owners are not changed: `PATCH` answers `409 Owners fixed`.
+  Answering changes no owner. A session's owners and the team's
+  admins change a team agent's session's owners, by its own call. A member who leaves the team
   leaves every session's owners; a session whose last owner left goes back
   to the whole team.
 - **Long work is many short runs,** each starting from the last summary
   and shown as one session ([requirement 0005](0005-coordinators-and-memory.md),
   [ADR 0005](../adr/0005-coordinators-summaries-memory.md)). Memory crosses
   sessions only through the project memory.
-- **Progress is readable.** A session's state, its runs' states, the last
-  run's result and its latest summary are in the API for whoever may read
-  the session.
+- **Progress is readable.** A session's state, its status, its runs'
+  states, the last run's result, its latest summary, who acted last and its
+  history are in the API for whoever may read the session.
+- **Status.** Each session has one status, from its open run, in this
+  order: `closed` (the session is closed), `idle` (no open run), `working`,
+  `answer` (waiting on a question to its owners), `approval` (waiting on a
+  service's task), `signin` (waiting for a credential), else `queued`.
 - **Run states** take the A2A and MCP Tasks names
   ([ADR 0004](../adr/0004-open-protocols.md)): `queued`, `working`,
   `input_required`, `auth_required`, `completed`, `cancelled`, `failed`.
   What a run waits for (a question, a service's task, a credential) is a
   field beside the state.
+
+## Session settings
+
+- **Two settings**, each a default the installation holds and whether
+  teams may override it (`teamOverride`):
+  - `toolDetails` (`names`, `team` or `owners`; default `names`): who reads
+    a tool call's input and answer in a session's history: nobody, every
+    reader of the session, or the session's owners and the team's admins.
+    Everyone else sees the tool's name only.
+  - `personalSessions` (`team` or `owner`; default `team`): who reads a
+    personal agent's sessions (see *Sessions*).
+- **Overrides.** A team's admins override a setting while the installation
+  allows it. While it does not, a stored override is kept but not applied;
+  clearing one is always allowed. A personal space has the same settings,
+  its user being its admin. A further setting is one more entry in the
+  table of known settings (`src/session-settings.ts`).
+- **`GET` and `PUT /session-settings`**, installation admins only (else
+  `403 Installation admin required`): `{ toolDetails: { default,
+  teamOverride }, personalSessions: { default, teamOverride } }`. `PUT`
+  takes the whole document; an unknown setting, value or field is `400`.
+- **`GET /teams/:teamId/session-settings`**, any member: per setting `{
+  value, override, overridable }`, `value` the one in force. A non-member
+  gets `404 Team not found`.
+- **`PUT /teams/:teamId/session-settings`**, the team's admins (else `403
+  Team admin required`): `{ toolDetails?: value | null, personalSessions?:
+  value | null }`, null clearing the override; answers the same view. An
+  unknown setting or value is `400`; a value for a setting teams may not
+  override is `409 Not overridable`, and nothing of that request is
+  written.
+
+## Who acted
+
+- **What people did** in a session is kept as facts, with no content: who,
+  what and when. The kinds: `started` (a person started it through the
+  API), `message` (a person's message), `answered` (a question), `stopped`
+  (a run), `closed`, `owners` (changed), `approval` and `host-action`.
+- **At the host.** A host trigger may name `actorUserId`, the member who
+  acted there (another value is `400`). A trigger whose reference is the
+  task the session's run waits on records `approval`; any other records
+  `host-action` with its event name. A reference sent again records
+  nothing.
+- **Kept as facts.** Activity is not purged with transcripts; it goes with
+  its session's personal space ([requirement 0003](0003-directory.md)).
+- **Shown.** A session's answer has `active`: each person's latest action
+  `{ userId, kind, at }`, newest first, at most 10. A list item has at most
+  4 and `activeCount`, the number of people who acted.
+
+## A session's history
+
+- **`GET /teams/:teamId/sessions/:sessionId/history?cursor&limit`** gives
+  the session's story as items, for whoever reads the session (ADR 0008).
+  `limit` 1 to 200, default 100. The newest page comes first; the items of
+  a page are oldest first; `nextCursor` (null on the last page) gives the
+  page before. Every item has `kind` and `at`:
+  - `activity`: `userId`, `action` (a kind of *Who acted*), and `event` for
+    a host action;
+  - `message`: a person's message, `userId`, `text`;
+  - `event`: a host trigger by its event name only, never its body;
+  - `run`: `id`, `n`, `cause`, `state`, `stopReason`, `queuedAt`,
+    `endedAt`, at the time it was made;
+  - `text`: the agent's own text between its calls, `runId`;
+  - `tool`: `runId`, `name`, and where `toolDetails` lets this reader see
+    them `input` (its JSON, at most 2,000 characters), `output` (at most
+    4,000), `isError`, else `details: "hidden"`;
+  - `question`: `id`, `runId`, `text`, `state`, `answer`, `answeredBy`,
+    `answeredAt`;
+  - `result`: the run's result, `runId`, `text`.
+  Texts are cut at 10,000 characters; `truncated` says so on `message`,
+  `text`, `tool` and `result`. A question to the owners is its `question`
+  item, not a `tool`.
+- **Purged.** Once a run's transcript is purged
+  ([requirement 0001](0001-runs.md), *Transcripts*), its facts remain
+  without text, marked `purged: true`: each tool call by name, its
+  messages, questions and result with `text: null`.
+- A malformed `limit` or `cursor` is `400`.
+
+## The sessions list
+
+- **`GET /teams/:teamId/sessions`** takes `state=open|closed|all` (default
+  `open`), `agentId`, `projectId` (or `none`), `status`, `assignee` (a user
+  among the explicit owners, or `none` for none), `active` (a user who
+  acted), `mine=true` (the caller is an explicit owner, the agent's owner,
+  or acted in it), `q` (in the title, any case, 1 to 200 characters),
+  `limit` (1 to 100, default 10) and `cursor`. Any malformed parameter is
+  `400`.
+- **Answer:** `{ sessions, nextCursor, total, counts: { open, waiting } }`,
+  by last activity, newest first. Each item is the session with its
+  labels, `status`, its current `run` (the open one, else the newest),
+  `active` and `activeCount`. `total` counts every match; `counts` every
+  open session the caller reads, and those waiting on a person (`answer`,
+  `approval`, `signin`).
 
 ## Work intake
 
@@ -134,12 +239,18 @@
   session after this trigger's run). Its body is data for the agent,
   sealed at rest. The server pulls work from nowhere.
 - **The host's `POST /triggers`** takes `{ teamId, agentId, event,
-  reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close? }`
+  reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
+  actorUserId?, title?, projectId?, projectName?, taskId? }`
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
   `queued` is true while the session's run waits for a free session (the
   agent's cap of active sessions); the run's state is then `queued`, in
   the API and in the host's view `host_runs`.
+- **Labels.** `title` and `projectName` (1 to 200 characters, no control
+  characters), `projectId` and `taskId` (opaque, 1 to 200 printable
+  characters) are labels for listing: the latest trigger naming one sets
+  it on the session, null clears it, a malformed one is `400`. They are
+  shown in the session and the list, and never sent to the model.
 - **Who may send.** The installation's host, for any team
   ([ADR 0006](../adr/0006-the-host.md)). A credential per team for other
   senders is a later adapter of the same port. People start and continue
@@ -268,6 +379,13 @@ the services with the fake MCP server over real HTTP.
 | AS14 | A trigger naming its session with `close` closes the session once its run has ended and no trigger waits, not before; the answer and the session say so. Negative: `close` that is not a boolean is 400; another agent's session is 404, a closed one 409, and neither is changed | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS15 | A trigger beyond the agent's cap of active sessions is `202` with `queued: true`, its run `queued` until one of the agent's runs stops working, then the oldest starts first; claims at once never pass the cap; a waiting run starts at a fresh scheduler's first pass; two runs of one agent share a renewed OAuth token. Negative: never refused for the cap; the same reference again starts it once; a run waiting on a person does not hold the cap; another agent's run stopping starts nothing for this agent | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS16 | A trigger whose reference is the task the session's open run waits on makes that run due now, whether it waits `input_required` or sits `queued` for a later poll; the next scheduler pass polls the task; the trigger is stored and deduplicated, starts no run and never reaches the model. Negative: a trigger with another reference polls nothing early; a trigger naming another session's task touches neither run | `test/runner.test.ts` |
+| AS17 | The installation holds each session setting's default and whether teams may override it; a team's admins override it while allowed; a stored override is kept but not applied while not; clearing is always allowed; a personal space has the same settings. Negative: only installation admins read and set the installation's (403); only a team's admins its overrides (403); a non-member 404; an unknown setting or value 400; a value while not overridable 409, nothing written; one team's override is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
+| AS18 | A personal agent's session has exactly its agent's owner as owner, whoever started it and whoever the trigger names; the migration gives existing ones that owner. Negative: its owners are not changed (409 `Owners fixed`), by its owner or a team admin | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
+| AS19 | Under `personalSessions: owner` a personal agent's sessions are its owner's alone. Negative: everyone else, team admins included, gets 404 for the session, its history, messages, owners, closing, its run's stop and its question; the list and its counts leave it out; host triggers are unaffected | `test/server/sessions-api.test.ts` |
+| AS20 | A session's history: activity, messages, events, runs, text, tool calls, questions and results, newest page first and oldest first within a page; tool inputs and answers bounded, under `team` to every reader, under `owners` to the owners and the team's admins; a purged run's facts marked `purged`; runs made before keep their earliest time. Negative: under `names` no tool input or answer, and never a host trigger's body; a malformed `limit` or `cursor` 400; a non-member, another team and an unknown session 404 | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
+| AS21 | Starting, a message, an answer, owners changed, an approval and another action at the host, a stopped run and closing are recorded; a session shows the latest per person, newest first, at most 10, a list item at most 4 and `activeCount`. Negative: an `actorUserId` who is not a member, or not a string, is 400 and starts nothing; a reference sent again records nothing; another team's activity is never read | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
+| AS22 | The list filters by state, agent, project, status, assignee, activity, `mine` and title, newest activity first, paged by cursor, with `total` and `counts`. Negative: a malformed parameter 400; a non-member 404; another team's sessions never listed or counted | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
+| AS23 | The latest trigger naming a title, project or task sets it on the session, null clears it; the project drives its filter; labels never reach the model. Negative: a title or project name empty or over 200 characters, an id that is not one, or a label of another type is 400 and changes nothing; another team's session is never labelled | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | CN1 | The MCP client speaks the current revision first: no `initialize`, the revision, client and capabilities in `_meta`, the routing headers, JSON or an event stream | `test/mcp.test.ts` |
 | CN2 | A service that speaks only the older revision is initialized and its session kept, `initialize` and its notification carrying the caller's own headers (a host's run headers), never the routing ones; a forgotten session is begun again; the revision is recorded | `test/mcp.test.ts` |
 | CN3 | A held call answers a task, polled with `tasks/get` to its result or its failure; a service's JSON-RPC error is its refusal; no token is 401 with the challenge | `test/mcp.test.ts` |

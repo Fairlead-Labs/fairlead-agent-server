@@ -428,6 +428,56 @@ const CREDIT: readonly string[] = [
 /** The host's largest grant per team (requirement 0006, CR11): its own range checked on this side too. */
 const GRANT_MAX: readonly string[] = [`ALTER TABLE credit ADD COLUMN grant_max_micros bigint CHECK (grant_max_micros >= 0)`];
 
+/**
+ * A team's sessions as one page (requirement 0004, ADR 0008): a session's
+ * title, project and task, the host's labels; when each run was made, which
+ * its queue time is not once it waits; who acted in a session, kept as
+ * facts; the installation's session settings and a team's overrides; and a
+ * personal agent's sessions owned by its owner alone.
+ */
+const SESSIONS_PAGE: readonly string[] = [
+  `ALTER TABLE sessions ADD COLUMN title text CHECK (char_length(title) BETWEEN 1 AND 200),
+        ADD COLUMN project_id text CHECK (char_length(project_id) BETWEEN 1 AND 200),
+        ADD COLUMN project_name text CHECK (char_length(project_name) BETWEEN 1 AND 200),
+        ADD COLUMN task_id text CHECK (char_length(task_id) BETWEEN 1 AND 200)`,
+  `CREATE INDEX sessions_activity ON sessions (team_id, last_activity_at DESC, id DESC)`,
+  `CREATE INDEX sessions_project ON sessions (team_id, project_id)`,
+  // A version still running during a deploy inserts runs without it: the default.
+  `ALTER TABLE runs ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()`,
+  `UPDATE runs SET created_at = LEAST(queued_at, COALESCE(claimed_at, queued_at), COALESCE((SELECT min(s.at) FROM steps s WHERE s.run_id = runs.id), queued_at), COALESCE(ended_at, queued_at))`,
+  `CREATE TABLE session_activity (
+        id         uuid PRIMARY KEY,
+        seq        bigint GENERATED ALWAYS AS IDENTITY,
+        team_id    text NOT NULL,
+        session_id uuid NOT NULL,
+        user_id    text NOT NULL,
+        kind       text NOT NULL CHECK (kind IN ('started', 'message', 'answered', 'stopped', 'closed', 'owners', 'approval', 'host-action')),
+        event      text CHECK (char_length(event) BETWEEN 1 AND 200),
+        at         timestamptz NOT NULL,
+        FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id)
+      )`,
+  `CREATE INDEX session_activity_session ON session_activity (team_id, session_id, at)`,
+  `CREATE INDEX session_activity_user ON session_activity (team_id, user_id)`,
+  ...rls("session_activity"),
+  // The installation's, outside team scope like its instance models: only installation admins change them.
+  `CREATE TABLE session_settings (
+        setting       text PRIMARY KEY,
+        default_value text NOT NULL,
+        team_override boolean NOT NULL
+      )`,
+  `CREATE TABLE team_session_settings (
+        team_id    text NOT NULL,
+        setting    text NOT NULL,
+        value      text NOT NULL,
+        updated_at timestamptz NOT NULL,
+        PRIMARY KEY (team_id, setting)
+      )`,
+  ...rls("team_session_settings"),
+  `UPDATE sessions s SET owner_user_ids = ARRAY[a.owner_user_id], version = s.version + 1
+     FROM agents a
+    WHERE a.team_id = s.team_id AND a.id = s.agent_id AND a.owner_user_id IS NOT NULL AND s.owner_user_ids <> ARRAY[a.owner_user_id]`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -437,6 +487,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0006-instance-models", statements: INSTANCE_MODELS },
   { name: "0007-credit", statements: CREDIT },
   { name: "0008-credit-grant-max", statements: GRANT_MAX },
+  { name: "0009-sessions-page", statements: SESSIONS_PAGE },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */
