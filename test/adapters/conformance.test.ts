@@ -471,7 +471,7 @@ describe("a provider's redirect", () => {
     });
     await new Promise<void>((resolve) => redirecting.listen(0, "127.0.0.1", resolve));
     try {
-      const client = createAnthropicClient({ model: "MiniMax-M4", route: { kind: "claude-api", apiKey: "sk-other", baseUrl: `http://127.0.0.1:${(redirecting.address() as { port: number }).port}` } });
+      const client = createAnthropicClient({ model: "example-model-4", route: { kind: "claude-api", apiKey: "sk-other", baseUrl: `http://127.0.0.1:${(redirecting.address() as { port: number }).port}` } });
       await expect(client.complete({ system: [], messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], maxOutputTokens: 100 })).rejects.toThrow();
       expect(reached).toBe(0);
     } finally {
