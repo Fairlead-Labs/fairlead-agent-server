@@ -9,8 +9,11 @@ import type { Effort, ModelTarget } from "./model/index.js";
  * team's own identity reaches it, `TeamIdentity`).
  */
 
-/** `instance`: one of the installation's own models (requirement 0006), paid from the team's credit. */
-export const PROFILE_PROVIDERS = ["claude-api", "vertex", "bedrock", "openai", "azure-openai", "instance"] as const;
+/**
+ * `instance`: one of the installation's own models (requirement 0006), paid from the team's credit.
+ * `anthropic-compatible`: another provider speaking Anthropic's Messages format at its own https address (`endpoint`), with its API key.
+ */
+export const PROFILE_PROVIDERS = ["claude-api", "vertex", "bedrock", "openai", "azure-openai", "anthropic-compatible", "instance"] as const;
 export type ProfileProvider = (typeof PROFILE_PROVIDERS)[number];
 
 /** What a profile holds besides its key. Fields a provider does not use are null. */
@@ -27,7 +30,7 @@ export interface ProfileSettings {
   project: string | null;
   /** Bedrock: the team's role that trusts its cloud identity. */
   roleArn: string | null;
-  /** Azure OpenAI: the team's resource. */
+  /** Azure OpenAI: the team's resource; `anthropic-compatible`: the provider's API address, before `/v1/messages`. */
   endpoint: string | null;
   /** Azure OpenAI by federation: the team's Entra tenant and app; null with an API key. */
   tenantId: string | null;
@@ -53,6 +56,8 @@ export function modelTargetOf(profile: ProfileSettings, apiKey: string | undefin
       return apiKey === undefined ? undefined : { provider: "claude-api", model: profile.model, apiKey };
     case "openai":
       return apiKey === undefined ? undefined : { provider: "openai", model: profile.model, apiKey, ...(profile.region === "eu" ? { baseUrl: "https://eu.api.openai.com" } : {}) };
+    case "anthropic-compatible":
+      return apiKey === undefined || !profile.endpoint ? undefined : { provider: "claude-api", model: profile.model, apiKey, baseUrl: profile.endpoint };
     case "vertex":
       return profile.project && profile.region ? { provider: "vertex", model: profile.model, project: profile.project, region: profile.region } : undefined;
     case "bedrock":

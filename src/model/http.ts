@@ -12,10 +12,12 @@ export function retryAfterSeconds(value: string | null, now: number = Date.now()
  * One POST of a JSON body; a 2xx answers its JSON object. Anything else is a
  * `ModelHttpError` with the provider's error type (Anthropic's
  * `error.type`, OpenAI's `error.code` / `error.type`). No retry here: a 429
- * is surfaced with its `Retry-After`, and the runner decides.
+ * is surfaced with its `Retry-After`, and the runner decides. A redirect is
+ * never followed: a profile's own address (`anthropic-compatible`) must not
+ * hand the request and its key on to another.
  */
 export async function postJson(url: string, headers: Record<string, string>, body: string, signal: AbortSignal | undefined): Promise<JsonObject> {
-  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body, ...(signal ? { signal } : {}) });
+  const response = await fetch(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json", ...headers }, body, ...(signal ? { signal } : {}) });
   const text = await response.text();
   let parsed: unknown;
   try {
