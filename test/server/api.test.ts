@@ -170,6 +170,37 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
       expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, ...extra })).status, JSON.stringify(extra)).toBe(400);
     expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "http://models.example.net/anthropic" })).status).toBe(400);
     expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://models.example.net/anthropic/" })).body).toMatchObject({ endpoint: "https://models.example.net/anthropic", version: 2 });
+    // A pasted request address keeps only the base: `/v1/messages` is the adapter's.
+    const pasted = await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint: "https://models.example.net/anthropic/v1/messages" });
+    expect(pasted.body).toMatchObject({ endpoint: "https://models.example.net/anthropic" });
+  });
+
+  it("negative (AS24): a stored key never goes to a new address: a provider or address changed without the key again is 400", async () => {
+    const { teamId, admin } = await team();
+    const other = { name: "Other provider", provider: "anthropic-compatible", model: "example-model-4", endpoint: "https://models.example.net/anthropic", apiKey: `sk-${CANARY}` };
+    const claude = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const turned = { version: 1, provider: "anthropic-compatible", endpoint: "https://elsewhere.example.net/anthropic", cacheWindow: null };
+    expect(await request(admin, "PATCH", `/teams/${teamId}/profiles/${claude.body.id}`, turned)).toMatchObject({ status: 400, body: { error: "A new address needs its API key" } });
+    const made = await request(admin, "POST", `/teams/${teamId}/profiles`, other);
+    expect(await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic" })).toMatchObject({
+      status: 400,
+      body: { error: "A new address needs its API key" },
+    });
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic", apiKey: "sk-other" })).body).toMatchObject({
+      endpoint: "https://elsewhere.example.net/anthropic",
+      version: 2,
+    });
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${claude.body.id}`, { ...turned, apiKey: "sk-other" })).body).toMatchObject({ provider: "anthropic-compatible", version: 2 });
+  });
+
+  it("negative (AS24): an address on this machine or a private network is 400, for Azure's too", async () => {
+    const { teamId, admin } = await team();
+    const other = { name: "Other provider", provider: "anthropic-compatible", model: "example-model-4", apiKey: "sk-x" };
+    for (const host of ["localhost:8443", "x.localhost", "127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "metadata.google.internal", "printer.local"]) {
+      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint: `https://${host}/anthropic` })).status, host).toBe(400);
+      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: `https://${host}`, apiKey: "sk-x" })).status, host).toBe(400);
+    }
+    expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: "https://res.openai.azure.com", apiKey: "sk-x" })).status).toBe(201);
   });
 
   it("AS2: a member keeps their own personal agent on the team's profiles, which only the team's admins add, change and delete; the admins never edit the agent, but pause and remove it", async () => {

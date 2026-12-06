@@ -90,12 +90,19 @@
 - **Another provider.** A profile of provider `anthropic-compatible`
   names another provider that speaks Anthropic's Messages format: its
   API address (`endpoint`, https with a host and a path only, no user,
-  query or fragment, a trailing `/` dropped), its model and its API key,
-  sent as the Claude API's `x-api-key`. It has no cache window, region,
-  project, role or tenant. The server neither checks nor vouches for
-  such a provider: whether it may process the space's data is the
-  space's admins' to decide. A model provider's redirect is never
-  followed.
+  query or fragment, a trailing `/` and `/v1/messages` dropped), its
+  model and its API key, sent as the Claude API's `x-api-key`. It has no
+  cache window, region, project, role or tenant; the request is the
+  Claude API's, its cache markers and effort included. The server
+  neither checks nor vouches for such a provider: whether it may process
+  the space's data is the space's admins' to decide. A model provider's
+  redirect is never followed.
+- **A key stays with its address.** A profile's address, its own or an
+  Azure OpenAI resource's, names a public host as written: never
+  `localhost`, a local or internal name, a name without a dot, or an
+  address on this machine, a private, shared or link-local network. A
+  change of a profile's provider or address with a stored key names the
+  key again, else it is 400 `A new address needs its API key`.
 
 ## Sessions
 
@@ -397,7 +404,7 @@ the services with the fake MCP server over real HTTP.
 | AS21 | Starting, a message, an answer, owners changed, an approval and another action at the host, a stopped run and closing are recorded; a session shows the latest per person, newest first, at most 10, a list item at most 4 and `activeCount`. Negative: an `actorUserId` who is not a member, or not a string, is 400 and starts nothing; a reference sent again records nothing; another team's activity is never read | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS22 | The list filters by state, agent, project, status, assignee, activity, `mine` and title, newest activity first, paged by cursor, with `total` and `counts`. Negative: a malformed parameter 400; a non-member 404; another team's sessions never listed or counted | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS23 | The latest trigger naming a title, project or task sets it on the session, null clears it; the project drives its filter; labels never reach the model. Negative: a title or project name empty or over 200 characters, an id that is not one, or a label of another type is 400 and changes nothing; another team's session is never labelled | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
-| AS24 | A profile of another provider in Anthropic's Messages format is kept with its https address and key (write-only) and runs there as the Claude API's format; its trailing `/` is dropped. Negative: no address, `http://`, a user, a query or a fragment, a cache window, region, project, role or tenant is 400, on a change too; a provider's redirect is never followed | `test/server/api.test.ts`, `test/profiles.test.ts`, `test/adapters/conformance.test.ts` |
+| AS24 | A profile of another provider in Anthropic's Messages format is kept with its https address and key (write-only) and runs there as the Claude API's format; its trailing `/` and `/v1/messages` are dropped. Negative: no address, `http://`, a user, a query or a fragment, a private, loopback or link-local host or a local name (an Azure resource's too), a cache window, region, project, role or tenant is 400, on a change too; a provider or address changed with a stored key but without the key again is 400 and keeps the profile; a provider's redirect is never followed | `test/server/api.test.ts`, `test/profiles.test.ts`, `test/adapters/conformance.test.ts` |
 | CN1 | The MCP client speaks the current revision first: no `initialize`, the revision, client and capabilities in `_meta`, the routing headers, JSON or an event stream | `test/mcp.test.ts` |
 | CN2 | A service that speaks only the older revision is initialized and its session kept, `initialize` and its notification carrying the caller's own headers (a host's run headers), never the routing ones; a forgotten session is begun again; the revision is recorded | `test/mcp.test.ts` |
 | CN3 | A held call answers a task, polled with `tasks/get` to its result or its failure; a service's JSON-RPC error is its refusal; no token is 401 with the challenge | `test/mcp.test.ts` |
