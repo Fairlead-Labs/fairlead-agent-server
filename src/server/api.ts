@@ -93,6 +93,16 @@ function limitsOf(value: unknown): RunLimits {
   return limits;
 }
 
+/** An https address with a host and a path only: no user, query or fragment. */
+function isAnthropicCompatibleAddress(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "" && url.search === "" && url.hash === "" && !value.includes("#") && !value.includes("?");
+  } catch {
+    return false;
+  }
+}
+
 function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   const text = (key: keyof ProfileSettings) => {
     const v = key in given ? given[key] : (base?.[key] ?? null);
@@ -118,6 +128,15 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   check(cacheWindow === null || cacheWindow === "5m" || cacheWindow === "1h");
   const model = text("model");
   check(model !== null);
+  if (provider === "anthropic-compatible") {
+    // Another provider's API address, https and nothing but a path (requirement 0004, *Model profiles*); it holds nothing a cloud route uses.
+    const endpoint = text("endpoint");
+    check(endpoint !== null && isAnthropicCompatibleAddress(endpoint));
+    for (const key of ["region", "project", "roleArn", "tenantId", "clientId"] as const) check(text(key) === null);
+    check(cacheWindow === null);
+    const none = { region: null, project: null, roleArn: null, tenantId: null, clientId: null };
+    return { name: (name as string).trim(), provider, model: model!, effort: effort as ProfileSettings["effort"], cacheWindow: null, ...none, endpoint: endpoint!.replace(/\/+$/, ""), instanceModelId: null };
+  }
   return {
     name: (name as string).trim(),
     provider,

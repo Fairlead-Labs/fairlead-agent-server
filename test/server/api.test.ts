@@ -150,6 +150,28 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     expect((await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ provider: "gemini" }))).status).toBe(400);
   });
 
+  it("AS24: another provider in Anthropic's Messages format is kept with its https address and key; its cache window is none", async () => {
+    const { teamId, admin } = await team();
+    const other = { name: "MiniMax", provider: "anthropic-compatible", model: "MiniMax-M4", endpoint: "https://api.minimax.io/anthropic", apiKey: `sk-${CANARY}` };
+    const made = await request(admin, "POST", `/teams/${teamId}/profiles`, other);
+    expect(made).toMatchObject({ status: 201, body: { provider: "anthropic-compatible", model: "MiniMax-M4", endpoint: "https://api.minimax.io/anthropic", cacheWindow: null, hasApiKey: true } });
+    expect(JSON.stringify(made.body)).not.toContain(CANARY);
+    for (const endpoint of [
+      undefined,
+      null,
+      "http://api.minimax.io/anthropic",
+      "https://user:pass@api.minimax.io/anthropic",
+      "https://api.minimax.io/anthropic?x=1",
+      "https://api.minimax.io/anthropic#frag",
+      "api.minimax.io/anthropic",
+    ])
+      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint })).status, String(endpoint)).toBe(400);
+    for (const extra of [{ region: "eu" }, { project: "p" }, { roleArn: "arn:aws:iam::1:role/r" }, { tenantId: "t", clientId: "c" }, { cacheWindow: "1h" }])
+      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, ...extra })).status, JSON.stringify(extra)).toBe(400);
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "http://api.minimax.io/anthropic" })).status).toBe(400);
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://api.minimax.io/anthropic/" })).body).toMatchObject({ endpoint: "https://api.minimax.io/anthropic", version: 2 });
+  });
+
   it("AS2: a member keeps their own personal agent on the team's profiles, which only the team's admins add, change and delete; the admins never edit the agent, but pause and remove it", async () => {
     const { teamId, admin, member } = await team();
     const teamProfile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());

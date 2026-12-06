@@ -454,3 +454,29 @@ describe("Retry-After", () => {
     expect(retryAfterSeconds("soon")).toBeUndefined();
   });
 });
+
+describe("a provider's redirect", () => {
+  it("negative: is never followed, so neither the request nor its key reaches another address", async () => {
+    const { createServer } = await import("node:http");
+    let reached = 0;
+    const target = createServer((_request, response) => {
+      reached += 1;
+      response.end("{}");
+    });
+    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", resolve));
+    const targetUrl = `http://127.0.0.1:${(target.address() as { port: number }).port}`;
+    const redirecting = createServer((_request, response) => {
+      response.writeHead(307, { location: `${targetUrl}/v1/messages` });
+      response.end();
+    });
+    await new Promise<void>((resolve) => redirecting.listen(0, "127.0.0.1", resolve));
+    try {
+      const client = createAnthropicClient({ model: "MiniMax-M4", route: { kind: "claude-api", apiKey: "sk-other", baseUrl: `http://127.0.0.1:${(redirecting.address() as { port: number }).port}` } });
+      await expect(client.complete({ system: [], messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], maxOutputTokens: 100 })).rejects.toThrow();
+      expect(reached).toBe(0);
+    } finally {
+      target.close();
+      redirecting.close();
+    }
+  });
+});
