@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { BlockList, isIP } from "node:net";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_LIMITS, DEFAULT_MAX_ACTIVE_SESSIONS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type RunLimits } from "../agents.js";
@@ -93,11 +94,26 @@ function limitsOf(value: unknown): RunLimits {
   return limits;
 }
 
-/** An https address with a host and a path only: no user, query or fragment. */
-function isAnthropicCompatibleAddress(value: string): boolean {
+/** Hosts a profile's address never names: this machine, private and shared networks, link-local (cloud metadata) and local names. */
+const PRIVATE_NETWORKS = new BlockList();
+for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.168.0.0", 16]] as const) PRIVATE_NETWORKS.addSubnet(net, bits, "ipv4");
+for (const [net, bits] of [["::", 127], ["fc00::", 7], ["fe80::", 10]] as const) PRIVATE_NETWORKS.addSubnet(net, bits, "ipv6");
+function isPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const kind = isIP(host);
+  // An IPv4-mapped IPv6 address is checked against the IPv4 networks too (Node's BlockList).
+  if (kind !== 0) return PRIVATE_NETWORKS.check(host, kind === 4 ? "ipv4" : "ipv6");
+  return host === "localhost" || /\.(localhost|local|internal|home\.arpa)\.?$/.test(host) || !host.includes(".");
+}
+
+/**
+ * An https address with a public host and a path only: no user, query or fragment.
+ * ponytail: the host as written, not as it resolves; a public name pointing into a private network passes. Resolve and pin at each call if that matters.
+ */
+function isPublicHttpsAddress(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "" && url.search === "" && url.hash === "" && !value.includes("#") && !value.includes("?");
+    return url.protocol === "https:" && url.hostname !== "" && !isPrivateHost(url.hostname) && url.username === "" && url.password === "" && url.search === "" && url.hash === "" && !value.includes("#") && !value.includes("?");
   } catch {
     return false;
   }
@@ -131,12 +147,14 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   if (provider === "anthropic-compatible") {
     // Another provider's API address, https and nothing but a path (requirement 0004, *Model profiles*); it holds nothing a cloud route uses.
     const endpoint = text("endpoint");
-    check(endpoint !== null && isAnthropicCompatibleAddress(endpoint));
+    check(endpoint !== null && isPublicHttpsAddress(endpoint));
     for (const key of ["region", "project", "roleArn", "tenantId", "clientId"] as const) check(text(key) === null);
     check(cacheWindow === null);
     const none = { region: null, project: null, roleArn: null, tenantId: null, clientId: null };
-    return { name: (name as string).trim(), provider, model: model!, effort: effort as ProfileSettings["effort"], cacheWindow: null, ...none, endpoint: endpoint!.replace(/\/+$/, ""), instanceModelId: null };
+    return { name: (name as string).trim(), provider, model: model!, effort: effort as ProfileSettings["effort"], cacheWindow: null, ...none, endpoint: endpoint!.replace(/(\/v1\/messages)?\/*$/, ""), instanceModelId: null };
   }
+  const endpoint = text("endpoint");
+  if (provider === "azure-openai") check(endpoint !== null && isPublicHttpsAddress(endpoint));
   return {
     name: (name as string).trim(),
     provider,
@@ -146,7 +164,7 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
     region: text("region"),
     project: text("project"),
     roleArn: text("roleArn"),
-    endpoint: text("endpoint"),
+    endpoint,
     tenantId: text("tenantId"),
     clientId: text("clientId"),
     instanceModelId: null,
@@ -636,6 +654,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const settings = await withInstanceModel(profileFields(given, found.profile), found.profile);
     if (settings.provider === "instance" && found.profile.provider !== "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
     const apiKey = settings.provider === "instance" ? null : await apiKeyOf(c, given);
+    // The key is write-only: it goes to no other address than the one it was given for.
+    const moved = settings.provider !== found.profile.provider || settings.endpoint !== found.profile.endpoint;
+    if (moved && settings.provider !== "instance" && found.profile.apiKey !== null && !apiKey) return c.json({ error: "A new address needs its API key" }, 400);
     const next = await agents.forTeam(teamOf(c)).updateProfile(found.profile.id, given["version"] as number, {
       ...settings,
       ...(apiKey !== undefined ? { apiKey } : {}),
