@@ -12,7 +12,7 @@ about the work itself: the server has no power of its own.
 Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
-work. Coordinators, the project memory and usage limits are next (see *Not
+work. Coordinators, the memory and usage limits are next (see *Not
 built yet*).
 
 ## What is here
@@ -53,7 +53,7 @@ runtime and Postgres, no particular cloud.
 
 ## Not built yet
 
-- **Coordinators**, delegation and a project memory
+- **Coordinators** per space, hand-overs and a space's memory
   ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)).
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
@@ -68,7 +68,7 @@ Requirements (what it does, with criteria mapped to tests):
 - [0002 Hosting and keys](docs/requirements/0002-hosting-and-keys.md)
 - [0003 The directory](docs/requirements/0003-directory.md)
 - [0004 Agents, sessions and connections](docs/requirements/0004-agents-sessions-connections.md)
-- [0005 Coordinators and the project memory](docs/requirements/0005-coordinators-and-memory.md)
+- [0005 Coordinators and a space's memory](docs/requirements/0005-coordinators-and-memory.md)
 - [0006 Instance models and credit](docs/requirements/0006-instance-models-and-credit.md)
 
 Decisions:
@@ -77,7 +77,7 @@ Decisions:
 - [ADR 0002 One container, no cloud provider required](docs/adr/0002-one-container.md)
 - [ADR 0003 Users and teams of our own](docs/adr/0003-directory.md)
 - [ADR 0004 Open protocols for held actions, run states and MCP](docs/adr/0004-open-protocols.md)
-- [ADR 0005 Coordinators, summaries and a project memory](docs/adr/0005-coordinators-summaries-memory.md)
+- [ADR 0005 Coordinators per space, summaries and a space's memory](docs/adr/0005-coordinators-summaries-memory.md)
 - [ADR 0006 A host trusted for every team](docs/adr/0006-the-host.md)
 - [ADR 0007 Instance models paid from a team's credit](docs/adr/0007-instance-models-and-credit.md)
 - [ADR 0008 A session's history, built at read time, and session settings](docs/adr/0008-session-history-and-settings.md)

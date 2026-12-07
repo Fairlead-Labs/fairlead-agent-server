@@ -26,8 +26,8 @@
    - The runner calls an MCP endpoint as the run's agent, exactly as any
      outside agent does. Every check of the service applies unchanged.
    - Its own tools are a fixed list about the work: `read_playbook` today;
-     delegating, a session's state, asking a coordinator and the default
-     memory once coordinators are built ([ADR 0005](0005-coordinators-summaries-memory.md)).
+     `hand_over`, the coordinator's own tools and `recall` once
+     coordinators are built ([ADR 0005](0005-coordinators-summaries-memory.md)).
      None reaches the server's code, configuration, database or keys.
    - No shell, files, code, browser, open web, skill registry or
      provider-hosted tool.
@@ -160,8 +160,8 @@
   bound.
 - **A private memory per agent in the harness:** it would skip the
   sources' permission checks and leave outside agents without it. The
-  project memory of [ADR 0005](0005-coordinators-summaries-memory.md),
-  written only by a coordinator, is the one memory.
+  space's memory of [ADR 0005](0005-coordinators-summaries-memory.md),
+  written only once people confirm it, is the one memory.
 
 ## Consequences
 

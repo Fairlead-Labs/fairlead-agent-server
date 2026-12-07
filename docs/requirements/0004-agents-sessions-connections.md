@@ -141,7 +141,7 @@
 - **Long work is many short runs,** each starting from the last summary
   and shown as one session ([requirement 0005](0005-coordinators-and-memory.md),
   [ADR 0005](../adr/0005-coordinators-summaries-memory.md)). Memory crosses
-  sessions only through the project memory.
+  sessions only through the space's memory.
 - **Progress is readable.** A session's state, its status, its runs'
   states, the last run's result, its latest summary, who acted last and its
   history are in the API for whoever may read the session.
@@ -258,7 +258,9 @@
   sealed at rest. The server pulls work from nowhere.
 - **The host's `POST /triggers`** takes `{ teamId, agentId, event,
   reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
-  actorUserId?, title?, projectId?, projectName?, taskId? }`
+  actorUserId?, title?, projectId?, projectName?, taskId?, origin? }`
+  (`origin`: what the work is about, for the coordinator's records,
+  [requirement 0005](0005-coordinators-and-memory.md))
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
   `queued` is true while the session's run waits for a free session (the
@@ -302,9 +304,9 @@
   Holding tool calls in the server itself is for later, for services that
   cannot hold.
 - **A task service is optional** (not built yet). A team may mark one connection as its
-  task service; coordinators then create or find tasks there for the work
-  they delegate. Without one everything works the same, the coordinator's
-  state record being the place of record.
+  task service, whose tasks a trigger may name as its `origin`. Without one
+  everything works the same, the coordinator's records being the place of
+  record.
 
 ## Connections
 

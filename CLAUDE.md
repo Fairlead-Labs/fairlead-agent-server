@@ -24,8 +24,8 @@ mapped to tests) and decisions (`docs/adr/`) are the specification.
    session settings (`session_settings`), likewise (requirement 0004,
    ADR 0008).
 4. **No power of its own**: tools only over MCP, apart from the fixed
-   list about the work (`delegate`, a session's state, asking a
-   coordinator, the default memory; ADR 0001, ADR 0005), each with a
+   list about the work (`hand_over`, the coordinator's own tools,
+   `recall`; ADR 0001, ADR 0005), each with a
    negative test. No provider SDK, agent framework or MCP SDK
    (`test/dependencies.test.ts`); adapters speak `fetch`.
 5. **Everything from outside is data**: trigger bodies, tool answers and
