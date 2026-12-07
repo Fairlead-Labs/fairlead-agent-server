@@ -2,6 +2,7 @@ import { inTeam, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sq
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { Effort, ModelTarget } from "./model/index.js";
 import type { Profile, ProfileSettings } from "./profiles.js";
+import { SESSION_SETTINGS } from "./session-settings.js";
 
 /**
  * A space's agents and model profiles (requirements 0001 and 0004): each
@@ -93,7 +94,7 @@ const json = (value: unknown) => (value === null || value === undefined ? null :
 const AGENT_COLUMNS =
   "id, team_id, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
 /** An agent's cap in force (requirement 0004, *Active sessions*): the installation's number while teams may not change it, else the agent's own, the team's, the installation's. */
-export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, 3) ELSE s.default_value::int END
+export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, ${SESSION_SETTINGS.maxActiveSessions.default}) ELSE s.default_value::int END
     FROM (SELECT 1) one
     LEFT JOIN session_settings s ON s.setting = 'maxActiveSessions'
     LEFT JOIN team_session_settings t ON t.team_id = agents.team_id AND t.setting = 'maxActiveSessions')`;

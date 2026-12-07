@@ -4,6 +4,7 @@ import { DEFAULT_LIMITS, type Agent } from "../../src/agents.js";
 import { createTeamSealer, localKeyWrapper, PostgresTeamKeyStore } from "../../src/keys.js";
 import { migrateDatabase, SERVER_SCHEMA } from "../../src/migrations.js";
 import type { Profile } from "../../src/profiles.js";
+import { SESSION_SETTINGS } from "../../src/session-settings.js";
 
 /**
  * A migrated database (PGlite: real Postgres semantics, in process), used as
@@ -48,7 +49,7 @@ export function newAgent(teamId: string, overrides: Partial<Agent> = {}): Agent 
     ...overrides,
   };
   // As the store reads it with no profile limits or session settings of its own.
-  return { effective: { limits: { ...DEFAULT_LIMITS, ...agent.limits }, maxActiveSessions: agent.maxActiveSessions ?? 3 }, ...agent };
+  return { effective: { limits: { ...DEFAULT_LIMITS, ...agent.limits }, maxActiveSessions: agent.maxActiveSessions ?? SESSION_SETTINGS.maxActiveSessions.default }, ...agent };
 }
 
 export function newProfile(teamId: string, overrides: Partial<Profile> = {}): Profile {
