@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
-import { DEFAULT_LIMITS, DEFAULT_MAX_ACTIVE_SESSIONS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type RunLimits } from "../agents.js";
+import { DEFAULT_LIMITS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type RunLimits } from "../agents.js";
 import { CONNECTION_NAME, type AgentCredential, type Connection, type ConnectionStore, type OAuthGrant } from "../connections.js";
 import type { Directory, DirectoryUser } from "../directory/index.js";
 import { isSecureUrl } from "../google.js";
@@ -80,10 +80,11 @@ const zoneOk = (zone: string) => {
   }
 };
 
-function limitsOf(value: unknown): RunLimits {
+/** An agent's own limits: only those named, each a number or null for *None*. */
+function ownLimitsOf(value: unknown): Partial<RunLimits> {
   check(typeof value === "object" && value !== null);
   const given = value as Record<string, unknown>;
-  const limits = { ...DEFAULT_LIMITS };
+  const limits: Partial<RunLimits> = {};
   for (const key of Object.keys(LIMIT_RANGES) as (keyof RunLimits)[]) {
     if (!(key in given)) continue;
     const v = given[key];
@@ -92,6 +93,11 @@ function limitsOf(value: unknown): RunLimits {
     limits[key] = v as number | null;
   }
   return limits;
+}
+
+/** A model profile's limits: those named, the defaults for the rest. */
+function limitsOf(value: unknown): RunLimits {
+  return { ...DEFAULT_LIMITS, ...ownLimitsOf(value) };
 }
 
 /** Hosts a profile's address never names: this machine, private and shared networks, link-local (cloud metadata) and local names. */
@@ -122,10 +128,10 @@ function isPublicHttpsAddress(value: string): boolean {
 function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   const recommended = "recommended" in given ? given["recommended"] : (base?.recommended ?? false);
   check(typeof recommended === "boolean");
-  return { ...routeFields(given, base), recommended: recommended as boolean };
+  return { ...routeFields(given, base), recommended: recommended as boolean, limits: "limits" in given ? limitsOf(given["limits"]) : (base?.limits ?? { ...DEFAULT_LIMITS }) };
 }
 
-function routeFields(given: Json, base?: ProfileSettings): Omit<ProfileSettings, "recommended"> {
+function routeFields(given: Json, base?: ProfileSettings): Omit<ProfileSettings, "recommended" | "limits"> {
   const text = (key: keyof ProfileSettings) => {
     const v = key in given ? given[key] : (base?.[key] ?? null);
     check(v === null || (typeof v === "string" && /^[\x21-\x7e]{1,300}$/.test(v)));
@@ -227,6 +233,7 @@ const agentView = (a: Agent) => ({
   language: a.language,
   paused: a.paused,
   maxActiveSessions: a.maxActiveSessions,
+  effective: a.effective,
   createdAt: a.createdAt,
   updatedAt: a.updatedAt,
   version: a.version,
@@ -480,20 +487,20 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!personal && role !== "admin") return forbidden(c, "Team admin required");
     check(NAME(given["name"]));
     const stamp = now().toISOString();
-    const agent: Agent = {
+    const agent: Omit<Agent, "effective"> = {
       id: randomUUID(),
       teamId: teamOf(c),
       name: (given["name"] as string).trim(),
       description: "",
       ownerUserId: personal ? me(c) : null,
       profileId: null,
-      limits: { ...DEFAULT_LIMITS },
+      limits: {},
       playbook: null,
       defaultOwnerUserIds: [],
       timeZone: "UTC",
       language: "en",
       paused: false,
-      maxActiveSessions: DEFAULT_MAX_ACTIVE_SESSIONS,
+      maxActiveSessions: null,
       createdAt: stamp,
       updatedAt: stamp,
       removedAt: null,
@@ -501,11 +508,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     };
     const changes = await agentChanges(c, agent, given);
     await agents.forTeam(teamOf(c)).insertAgent({ ...agent, ...changes });
-    return c.json(agentView({ ...agent, ...changes }), 201);
+    return c.json(agentView((await agents.forTeam(teamOf(c)).findAgent(agent.id))!), 201);
   });
 
   /** The settings a body changes, checked: a profile the agent may use, owners who are members. */
-  async function agentChanges(c: Context<Env>, agent: Agent, given: Json): Promise<AgentChanges> {
+  async function agentChanges(c: Context<Env>, agent: Omit<Agent, "effective">, given: Json): Promise<AgentChanges> {
     const changes: AgentChanges = {};
     if ("name" in given) check(NAME(given["name"]));
     if ("name" in given) changes.name = (given["name"] as string).trim();
@@ -522,7 +529,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       }
       changes.profileId = id as string | null;
     }
-    if ("limits" in given) changes.limits = limitsOf(given["limits"]);
+    if ("limits" in given) changes.limits = ownLimitsOf(given["limits"]);
     if ("playbook" in given) {
       check(given["playbook"] === null || (typeof given["playbook"] === "string" && given["playbook"].length <= 10_000));
       changes.playbook = (given["playbook"] as string | null) || null;
@@ -544,8 +551,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if ("maxActiveSessions" in given) {
       const [min, max] = MAX_ACTIVE_SESSIONS_RANGE;
       const cap = given["maxActiveSessions"];
-      check(Number.isInteger(cap) && (cap as number) >= min && (cap as number) <= max);
-      changes.maxActiveSessions = cap as number;
+      check(cap === null || (Number.isInteger(cap) && (cap as number) >= min && (cap as number) <= max));
+      changes.maxActiveSessions = cap as number | null;
     }
     return changes;
   }
@@ -651,7 +658,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
     const none = { effort: null, cacheWindow: null, region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null };
     // ponytail: two members choosing the same model at once make two profiles; both work, an admin deletes one.
-    const profile: Profile = { name: model.name, provider: "instance", model: model.model, ...none, instanceModelId: model.id, recommended: false, id: randomUUID(), teamId: teamOf(c), apiKey: null, createdAt: stamp, updatedAt: stamp, version: 1 };
+    const profile: Profile = { name: model.name, provider: "instance", model: model.model, ...none, instanceModelId: model.id, recommended: false, limits: { ...DEFAULT_LIMITS }, id: randomUUID(), teamId: teamOf(c), apiKey: null, createdAt: stamp, updatedAt: stamp, version: 1 };
     await space.insertProfile(profile);
     return c.json(profileView(profile), 201);
   });
@@ -1202,12 +1209,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(
       isObject(given) &&
         only(given, SESSION_SETTING_NAMES) &&
-        SESSION_SETTING_NAMES.every((name) => {
-          const one = given[name];
+        Object.entries(given).every(([name, one]) => {
           return isObject(one) && only(one, ["default", "teamOverride"]) && isSessionSettingValue(name, one["default"]) && typeof one["teamOverride"] === "boolean";
         }),
     );
-    await deps.sessionSettings.setInstallation(given as InstallationSessionSettings);
+    await deps.sessionSettings.setInstallation(given as Partial<InstallationSessionSettings>);
     return c.json(await deps.sessionSettings.installation());
   });
 

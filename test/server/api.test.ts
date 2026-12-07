@@ -94,7 +94,7 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ apiKey: `sk-${CANARY}` }));
     expect(profile).toMatchObject({ status: 201, body: { name: "Claude", hasApiKey: true } });
     const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id, limits: { steps: 50, inputTokens: null }, timeZone: "Europe/Berlin", language: "de" });
-    expect(agent).toMatchObject({ status: 201, body: { name: "Clerk", personal: false, limits: { steps: 50, inputTokens: null, runsPerTrigger: 10 }, timeZone: "Europe/Berlin", language: "de" } });
+    expect(agent).toMatchObject({ status: 201, body: { name: "Clerk", personal: false, limits: { steps: 50, inputTokens: null }, effective: { limits: { steps: 50, inputTokens: null, runsPerTrigger: 10 } }, timeZone: "Europe/Berlin", language: "de" } });
     const connection = await request(admin, "POST", `/teams/${teamId}/connections`, { name: "crm", url: "https://crm.example.test/mcp", auth: "oauth", oauthClient: { clientId: "agents", clientSecret: `cs-${CANARY}` } });
     expect(connection).toMatchObject({ status: 201, body: { name: "crm", oauthClientId: "agents" } });
     expect((await request(member, "GET", `/teams/${teamId}/agents`)).body.agents.map((a: { id: string }) => a.id)).toEqual([agent.body.id]);
@@ -239,12 +239,13 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
 });
 
 describe("an agent's cap of active sessions (requirement 0004)", () => {
-  it("AS13: a new agent may hold 3 active sessions; a team agent's cap is changed by a team admin, a personal agent's by its owner", async () => {
+  it("AS13: a new agent names no cap of its own and may hold the session settings' 3 active sessions; a team agent's own cap is set and cleared by a team admin, a personal agent's by its owner", async () => {
     const { teamId, admin, member } = await team();
     const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" });
-    expect(agent.body).toMatchObject({ maxActiveSessions: 3 });
-    expect(await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, maxActiveSessions: 5 })).toMatchObject({ status: 200, body: { maxActiveSessions: 5, version: 2 } });
+    expect(agent.body).toMatchObject({ maxActiveSessions: null, effective: { maxActiveSessions: 3 } });
+    expect(await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, maxActiveSessions: 5 })).toMatchObject({ status: 200, body: { maxActiveSessions: 5, effective: { maxActiveSessions: 5 }, version: 2 } });
     expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body).toMatchObject({ maxActiveSessions: 5 });
+    expect(await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 2, maxActiveSessions: null })).toMatchObject({ status: 200, body: { maxActiveSessions: null, effective: { maxActiveSessions: 3 } } });
     expect((await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Second", maxActiveSessions: 1 })).body).toMatchObject({ maxActiveSessions: 1 });
     const own = await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true });
     expect(await request(member, "PATCH", `/teams/${teamId}/agents/${own.body.id}`, { version: 1, maxActiveSessions: 2 })).toMatchObject({ status: 200, body: { maxActiveSessions: 2 } });
@@ -258,11 +259,50 @@ describe("an agent's cap of active sessions (requirement 0004)", () => {
     const own = await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true });
     expect((await request(member, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, maxActiveSessions: 5 })).status).toBe(403);
     expect((await request(other, "PATCH", `/teams/${teamId}/agents/${own.body.id}`, { version: 1, maxActiveSessions: 5 })).status).toBe(403);
-    for (const value of [0, -1, 101, 2.5, "3", null, true])
+    for (const value of [0, -1, 101, 2.5, "3", true])
       expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, maxActiveSessions: value })).status, JSON.stringify(value)).toBe(400);
     expect((await request(admin, "POST", `/teams/${teamId}/agents`, { name: "A", maxActiveSessions: 0 })).status).toBe(400);
-    expect((await request(admin, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body).toMatchObject({ maxActiveSessions: 3, version: 1 });
-    expect((await request(member, "GET", `/teams/${teamId}/agents/${own.body.id}`)).body).toMatchObject({ maxActiveSessions: 3, version: 1 });
+    expect((await request(admin, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body).toMatchObject({ maxActiveSessions: null, version: 1 });
+    expect((await request(member, "GET", `/teams/${teamId}/agents/${own.body.id}`)).body).toMatchObject({ maxActiveSessions: null, version: 1 });
+  });
+});
+
+describe("limits on the model profile (requirement 0001, *Limits*)", () => {
+  it("AS26: a profile holds the limits of a run, the defaults unless named; an agent's are its profile's except those it names itself, and naming none hands them back", async () => {
+    const { teamId, admin, member } = await team();
+    const plain = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    expect(plain.body.limits).toEqual({ steps: 30, inputTokens: 300_000, runsPerTrigger: 10 });
+    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ name: "Careful", limits: { steps: 12, inputTokens: null } }));
+    expect(profile.body.limits).toEqual({ steps: 12, inputTokens: null, runsPerTrigger: 10 });
+    const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id });
+    expect(agent.body).toMatchObject({ limits: {}, effective: { limits: { steps: 12, inputTokens: null, runsPerTrigger: 10 } } });
+    // The profile's limits changed reach the agent at its next read.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 40, runsPerTrigger: null } })).body.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
+    expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body.effective.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
+    // A change of something else keeps them.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 2, name: "Careful 2" })).body.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
+    const own = await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, limits: { inputTokens: 5_000, runsPerTrigger: 2 } });
+    expect(own.body).toMatchObject({ limits: { inputTokens: 5_000, runsPerTrigger: 2 }, effective: { limits: { steps: 40, inputTokens: 5_000, runsPerTrigger: 2 } } });
+    expect(own.body.limits).not.toHaveProperty("steps");
+    // On another profile its own stay, the rest follow.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 2, profileId: plain.body.id })).body.effective.limits).toEqual({ steps: 30, inputTokens: 5_000, runsPerTrigger: 2 });
+    expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 3, limits: {} })).body).toMatchObject({ limits: {}, effective: { limits: { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 } } });
+    // Without a profile the defaults.
+    expect((await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Bare" })).body.effective.limits).toEqual({ steps: 30, inputTokens: 300_000, runsPerTrigger: 10 });
+  });
+
+  it("negative (AS26): a member changes no profile's limits (403); a limit out of range or not a number is 400 and changes nothing; another team's profile lends no limits", async () => {
+    const { teamId, admin, member } = await team();
+    const other = await team();
+    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    expect((await request(member, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 5 } })).status).toBe(403);
+    for (const limits of [{ steps: 0 }, { steps: 501 }, { inputTokens: 999 }, { runsPerTrigger: 1.5 }, { steps: "30" }, "none", null]) {
+      expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits })).status, JSON.stringify(limits)).toBe(400);
+      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ limits }))).status, JSON.stringify(limits)).toBe(400);
+    }
+    expect((await request(admin, "GET", `/teams/${teamId}/profiles`)).body.profiles).toMatchObject([{ limits: { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 }, version: 1 }]);
+    const foreign = await request(other.admin, "POST", `/teams/${other.teamId}/profiles`, claudeProfile({ limits: { steps: 7 } }));
+    expect((await request(admin, "POST", `/teams/${teamId}/agents`, { name: "A", profileId: foreign.body.id })).status).toBe(400);
   });
 });
 

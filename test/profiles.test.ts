@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { modelTargetOf, type ProfileSettings } from "../src/profiles.js";
 
-const NONE = { effort: null, cacheWindow: null, region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null, instanceModelId: null, recommended: false };
+const NONE = { effort: null, cacheWindow: null, region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null, instanceModelId: null, recommended: false, limits: { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 } };
 
 describe("a profile's model target (requirement 0001, *Model profiles*)", () => {
   it("MP-AC1: another provider in Anthropic's Messages format runs at its own address with its key", () => {

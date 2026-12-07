@@ -27,26 +27,28 @@ export const sealerFor = (db: PGlite) => createTeamSealer({ store: new PostgresT
 export const T0 = "2026-11-21T12:00:00.000Z";
 
 export function newAgent(teamId: string, overrides: Partial<Agent> = {}): Agent {
-  return {
+  const agent: Omit<Agent, "effective"> = {
     id: randomUUID(),
     teamId,
     name: "Clerk",
     description: "",
     ownerUserId: null,
     profileId: null,
-    limits: { ...DEFAULT_LIMITS },
+    limits: {},
     playbook: null,
     defaultOwnerUserIds: [],
     timeZone: "UTC",
     language: "en",
     paused: false,
-    maxActiveSessions: 3,
+    maxActiveSessions: null,
     createdAt: T0,
     updatedAt: T0,
     removedAt: null,
     version: 1,
     ...overrides,
   };
+  // As the store reads it with no profile limits or session settings of its own.
+  return { effective: { limits: { ...DEFAULT_LIMITS, ...agent.limits }, maxActiveSessions: agent.maxActiveSessions ?? 3 }, ...agent };
 }
 
 export function newProfile(teamId: string, overrides: Partial<Profile> = {}): Profile {
@@ -66,6 +68,7 @@ export function newProfile(teamId: string, overrides: Partial<Profile> = {}): Pr
     clientId: null,
     instanceModelId: null,
     recommended: false,
+    limits: { ...DEFAULT_LIMITS },
     apiKey: null,
     createdAt: T0,
     updatedAt: T0,

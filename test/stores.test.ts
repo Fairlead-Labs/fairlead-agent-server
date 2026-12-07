@@ -82,6 +82,39 @@ describe("the runs store (requirement 0001)", () => {
     expect(await runs.findRun(queued.id)).toEqual({ id: queued.id, teamId, agentId: agent.id, sessionId: session.id, state: "working", sliceStartedAt: T0 });
   });
 
+  it("AS27: a claim holds the cap in force: the session settings' number for an agent naming none, the team's over the installation's, the agent's own over both, and the installation's alone while it fixes it", async () => {
+    const { team, session, teamId, agent } = await teamWithSession();
+    const other = await teamWithSession();
+    const settings = new PostgresSessionSettingsStore(db);
+    const working = async (space: typeof team, s: Session, agentId: string) => {
+      const run = runOf({ ...s, id: randomUUID(), agentId });
+      await space.insertSession({ ...s, id: run.sessionId, agentId });
+      await space.insertRun(run);
+      return (await space.claim(run.id, new Date(T0))) !== undefined;
+    };
+    try {
+      await settings.setInstallation({ maxActiveSessions: { default: 1, teamOverride: true } });
+      expect((await agents.forTeam(teamId).findAgent(agent.id))!.effective.maxActiveSessions).toBe(1);
+      expect(await working(team, session, agent.id)).toBe(true);
+      expect(await working(team, session, agent.id), "the installation's 1").toBe(false);
+      await settings.forTeam(teamId).set({ maxActiveSessions: 2 }, new Date(T0));
+      expect(await working(team, session, agent.id), "the team's 2").toBe(true);
+      expect(await working(team, session, agent.id)).toBe(false);
+      expect(await working(other.team, other.session, other.agent.id)).toBe(true);
+      expect(await working(other.team, other.session, other.agent.id), "the other team keeps the installation's 1").toBe(false);
+      const own = await agents.forTeam(teamId).updateAgent(agent.id, agent.version, { maxActiveSessions: 3 });
+      expect(own).toMatchObject({ maxActiveSessions: 3, effective: { maxActiveSessions: 3 } });
+      expect(await working(team, session, agent.id), "its own 3").toBe(true);
+      expect(await working(team, session, agent.id)).toBe(false);
+      await settings.setInstallation({ maxActiveSessions: { default: 4, teamOverride: false } });
+      expect((await agents.forTeam(teamId).findAgent(agent.id))!).toMatchObject({ maxActiveSessions: 3, effective: { maxActiveSessions: 4 } });
+      expect(await working(team, session, agent.id), "fixed at 4").toBe(true);
+      expect(await working(team, session, agent.id)).toBe(false);
+    } finally {
+      await settings.setInstallation(DEFAULT_SESSION_SETTINGS);
+    }
+  });
+
   it("AS15: claims of an agent's queued runs, at once, make at most its cap working; a run waiting on a person or ended frees a place; another agent's runs neither hold nor free one", async () => {
     const { team, session, teamId, agent } = await teamWithSession();
     await agents.forTeam(teamId).updateAgent(agent.id, agent.version, { maxActiveSessions: 2 });

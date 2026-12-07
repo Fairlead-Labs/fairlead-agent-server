@@ -1,4 +1,5 @@
 import { inTeam, withSettings, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
+import { ACTIVE_SESSIONS_SQL } from "./agents.js";
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { SealedValue } from "./keys.js";
 import type { AgentRunReader, RunAdmission } from "./runs.js";
@@ -944,7 +945,7 @@ class PostgresTeamRunStore implements TeamRunStore {
         `UPDATE runs SET state = 'working', claimed_at = $3, slice_started_at = $3, version = version + 1
          WHERE team_id = $1 AND id = $2 AND state = 'queued'
            AND (SELECT count(*) FROM runs w WHERE w.team_id = $1 AND w.agent_id = $4 AND w.state = 'working')
-             < (SELECT a.max_active_sessions FROM agents a WHERE a.team_id = $1 AND a.id = $4)
+             < (SELECT ${ACTIVE_SESSIONS_SQL} FROM agents WHERE agents.team_id = $1 AND agents.id = $4)
          RETURNING ${RUN_COLUMNS}`,
         [this.teamId, id, now.toISOString(), queued.agent_id],
       );

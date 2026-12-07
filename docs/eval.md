@@ -61,7 +61,7 @@ the same distinctions can run the set.
 - **Dates.** `{day+N}` is the team's day (UTC) plus N days, taken when the
   task is seeded. "Next week" is the week after the seeding day's, Monday
   to Sunday.
-- **Limits.** A new agent's limits apply: 30 steps, 300,000 input tokens,
+- **Limits.** A new model profile's limits apply: 30 steps, 300,000 input tokens,
   10 runs, the 15-minute slice. A run that hits one is recorded as such.
 
 ## How a task is scored

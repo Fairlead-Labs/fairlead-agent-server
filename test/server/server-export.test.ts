@@ -61,7 +61,7 @@ describe("the ./server export (requirement 0002)", () => {
     const teamId = (await call("POST", "/teams", { name: "Finance" }, token)).body.id as string;
     const profile = await call("POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: anthropic.apiKey }, token);
     const agent = await call("POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id }, token);
-    expect(agent).toMatchObject({ status: 201, body: { maxActiveSessions: 3 } });
+    expect(agent).toMatchObject({ status: 201, body: { maxActiveSessions: null, effective: { maxActiveSessions: 3 } } });
 
     const trigger = await server.app.request("/triggers", {
       method: "POST",

@@ -53,10 +53,16 @@
   agent's owner, so its questions go to the person who knows the agent.
   Under the session setting `personalSessions: owner` the member who asked
   then no longer reads that session.
-- **Active sessions at most.** Each agent holds a cap of sessions active
-  at once (`maxActiveSessions`, 1 to 100, default 3), read with its
-  settings and changed by whoever edits the agent: a team agent's team
-  admins, a personal agent's owner. A session is active while its run is
+- **Active sessions at most.** Each agent has a cap of sessions active
+  at once, 1 to 100. It is the session setting `maxActiveSessions`
+  (*Session settings*): the installation's number, 3 unless changed, or
+  the team's own while the installation lets teams change it. An agent
+  may name its own number in place of the team's (`maxActiveSessions`,
+  null for the team's), set by whoever edits the agent: a team agent's
+  team admins, a personal agent's owner. While the installation does not
+  let teams change the setting, its number alone applies: a team's and an
+  agent's own are kept but not applied. An agent reads with the cap in
+  force (`effective.maxActiveSessions`). A session is active while its run is
   `working`; a session waiting on a person (`input_required`,
   `auth_required`), an idle one and a closed one do not count, so an
   agent may hold more open sessions than its cap. A trigger is never
@@ -159,7 +165,7 @@
 
 ## Session settings
 
-- **Two settings**, each a default the installation holds and whether
+- **Three settings**, each a default the installation holds and whether
   teams may override it (`teamOverride`):
   - `toolDetails` (`names`, `team` or `owners`; default `names`): who reads
     a tool call's input and answer in a session's history: nobody, every
@@ -169,6 +175,8 @@
     Everyone else sees the tool's name only.
   - `personalSessions` (`team` or `owner`; default `team`): who reads a
     personal agent's sessions (see *Sessions*).
+  - `maxActiveSessions` (a whole number, 1 to 100; default 3): the
+    sessions an agent works on at once (see *Active sessions at most*).
 - **Overrides.** A team's admins override a setting while the installation
   allows it. While it does not, a stored override is kept but not applied;
   clearing one is always allowed. A personal space has the same settings,
@@ -176,14 +184,16 @@
   table of known settings (`src/session-settings.ts`).
 - **`GET` and `PUT /session-settings`**, installation admins only (else
   `403 Installation admin required`): `{ toolDetails: { default,
-  teamOverride }, personalSessions: { default, teamOverride } }`. `PUT`
-  takes the whole document; an unknown setting, value or field is `400`.
+  teamOverride }, personalSessions: { default, teamOverride },
+  maxActiveSessions: { default, teamOverride } }`. `PUT` takes the
+  settings to change, each whole, and keeps the others; an unknown
+  setting, value or field is `400`.
 - **`GET /teams/:teamId/session-settings`**, any member: per setting `{
   value, override, overridable }`, `value` the one in force. A non-member
   gets `404 Team not found`.
 - **`PUT /teams/:teamId/session-settings`**, the team's admins (else `403
   Team admin required`): `{ toolDetails?: value | null, personalSessions?:
-  value | null }`, null clearing the override; answers the same view. An
+  value | null, maxActiveSessions?: value | null }`, null clearing the override; answers the same view. An
   unknown setting or value is `400`; a value for a setting teams may not
   override is `409 Not overridable`, and nothing of that request is
   written.
@@ -398,7 +408,7 @@ the services with the fake MCP server over real HTTP.
 | AS10 | Triggers are delivered to one run, in order; a session closes after 7 days idle only without an open run; usage adds up per day, agent and user; the hourly pass purges old transcripts and closes idle sessions | `test/stores.test.ts`, `test/runner.test.ts` |
 | AS11 | Usage per team for its admins; an installation admin sees each team's totals, never its sessions | `test/server/api.test.ts` |
 | AS12 | The host webhook: each event (`question.created`, `question.answered`, `run.waiting`, `run.ended`, ids and kinds only) POSTed signed by Standard Webhooks, a failed delivery tried again, three times in all; with an identity, each delivery carries a fresh token instead of a signature | `test/notify.test.ts` |
-| AS13 | A new agent's cap of active sessions is 3; a team admin changes a team agent's, its owner a personal agent's, on creating or by `PATCH`. Negative: a member who is neither 403; below 1, above 100 or not an integer 400, nothing changed | `test/server/api.test.ts` |
+| AS13 | A new agent names no cap of its own and has the session settings' 3; a team admin sets or clears a team agent's own, its owner a personal agent's, on creating or by `PATCH`. Negative: a member who is neither 403; below 1, above 100 or not an integer 400, nothing changed | `test/server/api.test.ts` |
 | AS14 | A trigger naming its session with `close` closes the session once its run has ended and no trigger waits, not before; the answer and the session say so. Negative: `close` that is not a boolean is 400; another agent's session is 404, a closed one 409, and neither is changed | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS15 | A trigger beyond the agent's cap of active sessions is `202` with `queued: true`, its run `queued` until one of the agent's runs stops working, then the oldest starts first; claims at once never pass the cap; a waiting run starts at a fresh scheduler's first pass; two runs of one agent share a renewed OAuth token. Negative: never refused for the cap; the same reference again starts it once; a run waiting on a person does not hold the cap; another agent's run stopping starts nothing for this agent | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS16 | A trigger whose reference is the task the session's open run waits on makes that run due now, whether it waits `input_required` or sits `queued` for a later poll; the next scheduler pass polls the task; the trigger is stored and deduplicated, starts no run and never reaches the model. Negative: a trigger with another reference polls nothing early; a trigger naming another session's task touches neither run | `test/runner.test.ts` |
@@ -411,6 +421,8 @@ the services with the fake MCP server over real HTTP.
 | AS23 | The latest trigger naming a title, project or task sets it on the session, null clears it; the project drives its filter; labels never reach the model. Negative: a title or project name empty or over 200 characters, an id that is not one, or a label of another type is 400 and changes nothing; another team's session is never labelled | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS24 | A profile of another provider in Anthropic's Messages format is kept with its https address and key (write-only) and runs there as the Claude API's format; its trailing `/` and `/v1/messages` are dropped. Negative: no address, `http://`, a user, a query or a fragment, a private, loopback or link-local host or a local name (an Azure resource's too), a cache window, region, project, role or tenant is 400, on a change too; a provider or address changed with a stored key but without the key again is 400 and keeps the profile; a provider's redirect is never followed | `test/server/api.test.ts`, `test/profiles.test.ts`, `test/adapters/conformance.test.ts` |
 | AS25 | Every agent may ask its session's owners: `ask_person` and *Asking a person* are in every run, an agent has no setting for it. **Negative:** a body naming `askOwners` changes nothing, no agent answers it, and no column keeps it | `server/api.test.ts`; `migrations.test.ts`; the tool offered: `runner.test.ts` › RN3 |
+| AS26 | A model profile holds the limits of a run, the defaults for those a write leaves out; an agent runs under its profile's limits except those it names itself, reads with the limits in force, and naming none hands them back; an agent's limits that equalled the former defaults are migrated to inherited. Negative: a member changes no profile's limits (403); a limit out of range or not a number is 400, nothing changed; another team's profile lends no limits | `test/server/api.test.ts`, `test/runner.test.ts`, `test/migrations.test.ts` |
+| AS27 | An agent works at most the session setting `maxActiveSessions`: the team's number over the installation's, the agent's own over both; while the installation fixes it, the team's and the agent's are kept but not applied; the claim holds the number in force; a cap that equalled the former default is migrated to inherited. Negative: a number below 1, above 100 or not an integer is 400, nothing written; a member sets none (403); a team's number while fixed is 409; one team's number is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts`, `test/migrations.test.ts` |
 | CN1 | The MCP client speaks the current revision first: no `initialize`, the revision, client and capabilities in `_meta`, the routing headers, JSON or an event stream | `test/mcp.test.ts` |
 | CN2 | A service that speaks only the older revision is initialized and its session kept, `initialize` and its notification carrying the caller's own headers (a host's run headers), never the routing ones; a forgotten session is begun again; the revision is recorded | `test/mcp.test.ts` |
 | CN3 | A held call answers a task, polled with `tasks/get` to its result or its failure; a service's JSON-RPC error is its refusal; no token is 401 with the challenge | `test/mcp.test.ts` |

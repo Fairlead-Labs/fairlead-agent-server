@@ -64,7 +64,7 @@ export function createScheduler({
     }
     await runs.closeFinishedSessions(at);
     const team = agents.forTeam(teamId);
-    const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.maxActiveSessions]));
+    const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.effective.maxActiveSessions]));
     // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.
     const candidates: Run[] = [];
     for (const run of await runs.listRuns({ states: ["queued", "working"] }))

@@ -484,6 +484,20 @@ const NO_ASK_OWNERS: readonly string[] = [`ALTER TABLE agents DROP COLUMN ask_ow
 /** Recommended models (requirement 0006, RM1): the installation marks up to three of its live models; a team's marks are in its profiles' documents. */
 const RECOMMENDED: readonly string[] = [`ALTER TABLE instance_models ADD COLUMN recommended boolean NOT NULL DEFAULT false`];
 
+/**
+ * Limits and the cap of active sessions inherited (requirements 0001 and
+ * 0004): an agent holds only what it sets itself. What equalled the
+ * former defaults becomes the model profile's and the session
+ * settings' value, which start at the same numbers.
+ */
+const INHERITED_LIMITS = [
+  `ALTER TABLE agents ALTER COLUMN max_active_sessions DROP NOT NULL, ALTER COLUMN max_active_sessions DROP DEFAULT`,
+  `UPDATE agents SET max_active_sessions = NULL WHERE max_active_sessions = 3`,
+  `UPDATE agents SET limits = limits - 'steps' WHERE limits->'steps' = '30'::jsonb`,
+  `UPDATE agents SET limits = limits - 'inputTokens' WHERE limits->'inputTokens' = '300000'::jsonb`,
+  `UPDATE agents SET limits = limits - 'runsPerTrigger' WHERE limits->'runsPerTrigger' = '10'::jsonb`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -496,6 +510,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0009-sessions-page", statements: SESSIONS_PAGE },
   { name: "0010-no-ask-owners", statements: NO_ASK_OWNERS },
   { name: "0011-recommended-models", statements: RECOMMENDED },
+  { name: "0012-inherited-limits", statements: INHERITED_LIMITS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

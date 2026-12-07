@@ -1,4 +1,5 @@
 import type { SealedValue } from "./keys.js";
+import type { RunLimits } from "./agents.js";
 import type { Effort, ModelTarget } from "./model/index.js";
 
 /**
@@ -39,6 +40,8 @@ export interface ProfileSettings {
   instanceModelId: string | null;
   /** One of at most three profiles the team's admins recommend to its members. */
   recommended: boolean;
+  /** The limits of a run on this model (requirement 0001, *Limits*), unless the agent names its own. */
+  limits: RunLimits;
 }
 
 export interface Profile extends ProfileSettings {

@@ -102,6 +102,26 @@ describe("migrations (requirement 0002)", () => {
     await db.close();
   });
 
+  it("AS26, AS27: an agent's limits and cap that equalled the former defaults become inherited; those it had changed stay its own", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0012"), SERVER_SCHEMA);
+    const [team, plain, changed] = [randomUUID(), randomUUID(), randomUUID()];
+    const s = SERVER_SCHEMA;
+    await db.query(
+      `INSERT INTO ${s}.agents (id, team_id, name, limits, max_active_sessions, created_at, updated_at, version) VALUES
+         ($1, $3, 'Plain', '{"steps":30,"inputTokens":300000,"runsPerTrigger":10}', 3, now(), now(), 1),
+         ($2, $3, 'Changed', '{"steps":50,"inputTokens":null,"runsPerTrigger":10}', 5, now(), now(), 1)`,
+      [plain, changed, team],
+    );
+    expect(await migrateDatabase(db)).toEqual(["0012-inherited-limits"]);
+    expect((await db.query(`SELECT name, limits, max_active_sessions FROM ${s}.agents ORDER BY name DESC`)).rows).toEqual([
+      { name: "Plain", limits: {}, max_active_sessions: null },
+      { name: "Changed", limits: { steps: 50, inputTokens: null }, max_active_sessions: 5 },
+    ]);
+    await db.close();
+  });
+
   it("AS18, AS20: a run made before keeps the earliest time it has as when it was made; a personal agent's sessions get its owner as their one owner, a team agent's keep theirs", async () => {
     const db = new PGlite();
     await migrateDirectory(db);
@@ -123,7 +143,7 @@ describe("migrations (requirement 0002)", () => {
       [run, team, mine, personal],
     );
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models"]);
+    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models", "0012-inherited-limits"]);
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents' AND column_name = 'ask_owners'", [s])).rows).toEqual([]);
     expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
     expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([
