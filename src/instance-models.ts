@@ -145,8 +145,7 @@ export class PostgresInstanceModelStore {
     if (!UUID.test(id)) return undefined;
     const { rows } = await this.db.query<{ id: string }>(
       `UPDATE instance_models SET name = COALESCE($3, name), effort = CASE WHEN $4 THEN $5 ELSE effort END, key_name = CASE WHEN $6 THEN $7 ELSE key_name END, recommended = COALESCE($9, recommended), updated_at = $8, version = version + 1
-        WHERE id = $1 AND version = $2 AND retired_at IS NULL
-          AND ($9::boolean IS NOT TRUE OR recommended OR (SELECT count(*) FROM instance_models WHERE recommended AND retired_at IS NULL) < ${MAX_RECOMMENDED}) RETURNING id`,
+        WHERE id = $1 AND version = $2 AND retired_at IS NULL RETURNING id`,
       [id, version, changes.name ?? null, "effort" in changes, changes.effort ?? null, "keyName" in changes, changes.keyName ?? null, at, changes.recommended ?? null],
     );
     return rows[0] ? this.find(id, at) : undefined;

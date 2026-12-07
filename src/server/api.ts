@@ -1165,6 +1165,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if ("recommended" in given) {
       check(typeof given["recommended"] === "boolean");
       changes.recommended = given["recommended"] as boolean;
+      // ponytail: read then written, two admins at once may pass a fourth; a count under a lock if that ever matters.
       if (changes.recommended && !found.model.recommended && (await deps.instance!.models.list({ live: true })).filter((m) => m.recommended).length >= MAX_RECOMMENDED)
         return c.json({ error: RECOMMENDED_FULL }, 409);
     }
