@@ -4,7 +4,8 @@ import { inTeam, type TransactionalSqlDatabase } from "./db/sql-database.js";
  * Session settings (requirement 0004, *Session settings*, ADR 0008): the
  * installation holds each setting's default and whether teams may override
  * it; a team's admins override it while that is allowed, and an override
- * stored while it is not is kept but not applied. A further setting is one
+ * stored while it is not is kept but not applied, except a number below the
+ * installation's. A further setting is one
  * more entry below. The installation's rows are outside team scope like its
  * instance models; a team's overrides are under row-level security.
  */
@@ -22,8 +23,13 @@ export type SessionSettingValue<K extends SessionSettingName> = (typeof SESSION_
 export const SESSION_SETTING_NAMES = Object.keys(SESSION_SETTINGS) as SessionSettingName[];
 
 export type InstallationSessionSettings = { [K in SessionSettingName]: { default: SessionSettingValue<K>; teamOverride: boolean } };
-/** A team's view: the value in force, its own override (kept even while not applied), and whether it may override. */
-export type TeamSessionSettings = { [K in SessionSettingName]: { value: SessionSettingValue<K>; override: SessionSettingValue<K> | null; overridable: boolean } };
+/**
+ * A team's view: the value in force, the installation's default, its own
+ * override (kept even while not applied), and whether it may override. While
+ * it may not, a setting with a range still takes the team's number up to the
+ * installation's (`teamValue`).
+ */
+export type TeamSessionSettings = { [K in SessionSettingName]: { value: SessionSettingValue<K>; default: SessionSettingValue<K>; override: SessionSettingValue<K> | null; overridable: boolean } };
 export type EffectiveSessionSettings = { [K in SessionSettingName]: SessionSettingValue<K> };
 /** A team's changes: a value overrides, null clears. */
 export type TeamSessionSettingChanges = { [K in SessionSettingName]?: SessionSettingValue<K> | null };
@@ -33,6 +39,13 @@ export const isSessionSettingValue = (name: string, value: unknown): boolean => 
   const setting: { values?: readonly unknown[]; range?: readonly [number, number] } = SESSION_SETTINGS[name as SessionSettingName];
   return setting.values ? setting.values.includes(value) : Number.isInteger(value) && (value as number) >= setting.range![0] && (value as number) <= setting.range![1];
 };
+
+/** What a team's override gives: itself where teams may override; where not, the installation's value, or a lower number of the team's. */
+const teamValue = (fixed: string | number, override: string | number | null, overridable: boolean): string | number =>
+  override === null ? fixed : overridable ? override : typeof fixed === "number" && typeof override === "number" ? Math.min(fixed, override) : fixed;
+/** Whether a team may store the value now: any while it may override, else only a number up to the installation's. */
+export const teamMayStore = (setting: { default: string | number; overridable: boolean }, value: string | number): boolean =>
+  setting.overridable || (typeof value === "number" && typeof setting.default === "number" && value <= setting.default);
 
 /** A stored text as its setting's value: a number for a setting with a range. */
 const stored = (name: string, text: string): string | number => (Object.hasOwn(SESSION_SETTINGS, name) && "range" in SESSION_SETTINGS[name as SessionSettingName] ? Number(text) : text);
@@ -70,11 +83,11 @@ export class PostgresSessionSettingsStore {
     };
     const read = async (): Promise<TeamSessionSettings> => {
       const [installation, own] = await Promise.all([this.installation(), overrides()]);
-      const view: Record<string, { value: string | number; override: string | number | null; overridable: boolean }> = {};
+      const view: Record<string, { value: string | number; default: string | number; override: string | number | null; overridable: boolean }> = {};
       for (const name of SESSION_SETTING_NAMES) {
         const { default: value, teamOverride } = installation[name];
         const override = own.get(name) ?? null;
-        view[name] = { value: teamOverride && override !== null ? override : value, override, overridable: teamOverride };
+        view[name] = { value: teamValue(value, override, teamOverride), default: value, override, overridable: teamOverride };
       }
       return view as TeamSessionSettings;
     };

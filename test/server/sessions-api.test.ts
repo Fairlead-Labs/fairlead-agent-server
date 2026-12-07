@@ -107,9 +107,9 @@ describe("session settings (requirement 0004)", () => {
     const root = await person([ROOT_ROLE]);
     expect(await request(root, "GET", "/session-settings")).toMatchObject({ status: 200, body: { toolDetails: { default: "names", teamOverride: true }, personalSessions: { default: "team", teamOverride: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body).toEqual({
-      toolDetails: { value: "names", override: null, overridable: true },
-      personalSessions: { value: "team", override: null, overridable: true },
-      maxActiveSessions: { value: 3, override: null, overridable: true },
+      toolDetails: { value: "names", default: "names", override: null, overridable: true },
+      personalSessions: { value: "team", default: "team", override: null, overridable: true },
+      maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
     expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "owners" })).toMatchObject({ status: 200, body: { toolDetails: { value: "owners", override: "owners", overridable: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.toolDetails.value).toBe("owners");
@@ -118,19 +118,19 @@ describe("session settings (requirement 0004)", () => {
     // A setting left out keeps what is stored.
     expect(await request(root, "PUT", "/session-settings", installation)).toEqual({ status: 200, body: { ...installation, maxActiveSessions: { default: 3, teamOverride: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body).toEqual({
-      toolDetails: { value: "team", override: "owners", overridable: false },
-      personalSessions: { value: "owner", override: null, overridable: true },
-      maxActiveSessions: { value: 3, override: null, overridable: true },
+      toolDetails: { value: "team", default: "team", override: "owners", overridable: false },
+      personalSessions: { value: "owner", default: "owner", override: null, overridable: true },
+      maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
     expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "names" })).toEqual({ status: 409, body: { error: "Not overridable" } });
     expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "names", personalSessions: "team" }), "nothing of a refused write is kept").toMatchObject({ status: 409 });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.personalSessions.value).toBe("owner");
-    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "team" })).body.personalSessions).toEqual({ value: "team", override: "team", overridable: true });
+    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "team" })).body.personalSessions).toEqual({ value: "team", default: "owner", override: "team", overridable: true });
     // Clearing an override is always allowed, an ignored one included.
     expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: null, personalSessions: null })).body).toEqual({
-      toolDetails: { value: "team", override: null, overridable: false },
-      personalSessions: { value: "owner", override: null, overridable: true },
-      maxActiveSessions: { value: 3, override: null, overridable: true },
+      toolDetails: { value: "team", default: "team", override: null, overridable: false },
+      personalSessions: { value: "owner", default: "owner", override: null, overridable: true },
+      maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
 
     // A personal space's person is its admin.
@@ -139,32 +139,48 @@ describe("session settings (requirement 0004)", () => {
     expect((await request(ada, "PUT", `/teams/${space}/session-settings`, { personalSessions: "team" })).body.personalSessions.value).toBe("team");
   });
 
-  it("AS27: an agent works at most the session settings' active sessions, the team's number over the installation's, its own over both; while the installation fixes the number, the team's and the agent's are kept but not applied", async () => {
+  it("AS27: an agent works at most the session settings' active sessions, the team's number over the installation's, its own over both; while the installation fixes the number it is the most anyone gets, a lower number of the team's or the agent's still applying", async () => {
     const { teamId, admin, member } = await team();
     const other = await team();
     const root = await person([ROOT_ROLE]);
     const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const second = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Second" })).body;
     const theirs = (await request(other.admin, "POST", `/teams/${other.teamId}/agents`, { name: "Clerk" })).body;
     const capOf = async (who: Person, team: string, id: string) => (await request(who, "GET", `/teams/${team}/agents/${id}`)).body.effective.maxActiveSessions;
     expect((await request(root, "PUT", "/session-settings", { maxActiveSessions: { default: 2, teamOverride: true } })).body.maxActiveSessions).toEqual({ default: 2, teamOverride: true });
     expect(await capOf(member, teamId, agent.id)).toBe(2);
-    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 4 })).body.maxActiveSessions).toEqual({ value: 4, override: 4, overridable: true });
+    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 4 })).body.maxActiveSessions).toEqual({ value: 4, default: 2, override: 4, overridable: true });
     expect(await capOf(member, teamId, agent.id)).toBe(4);
     expect(await capOf(other.admin, other.teamId, theirs.id), "one team's number is not another's").toBe(2);
     expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.id}`, { version: 1, maxActiveSessions: 1 })).body.effective.maxActiveSessions).toBe(1);
 
-    // Fixed by the installation: the team's 4 and the agent's 1 are kept, 3 applies.
+    // Fixed by the installation at 3: the team's 4 is kept and 3 applies; the agent's lower 1 still applies.
     await request(root, "PUT", "/session-settings", { maxActiveSessions: { default: 3, teamOverride: false } });
-    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.maxActiveSessions).toEqual({ value: 3, override: 4, overridable: false });
-    expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.id}`)).body).toMatchObject({ maxActiveSessions: 1, effective: { maxActiveSessions: 3 } });
-    expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 5 })).toEqual({ status: 409, body: { error: "Not overridable" } });
+    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.maxActiveSessions).toEqual({ value: 3, default: 3, override: 4, overridable: false });
+    expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.id}`)).body).toMatchObject({ maxActiveSessions: 1, effective: { maxActiveSessions: 1 } });
+    expect(await capOf(member, teamId, second.id)).toBe(3);
+    // An agent's own number above it is kept, 3 applies.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${second.id}`, { version: 1, maxActiveSessions: 9 })).body).toMatchObject({ maxActiveSessions: 9, effective: { maxActiveSessions: 3 } });
+    expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${second.id}`, { version: 2, maxActiveSessions: null })).status).toBe(200);
+    // The team may still name a number up to it, which its agents follow.
+    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 2 })).body.maxActiveSessions).toEqual({ value: 2, default: 3, override: 2, overridable: false });
+    expect(await capOf(member, teamId, second.id)).toBe(2);
+    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 3 })).status, "the installation's number itself").toBe(200);
+  });
+
+  it("negative (AS27): while the installation fixes the number, a team's number above it is 409 and nothing is written", async () => {
+    const { teamId, admin, member } = await team();
+    const root = await person([ROOT_ROLE]);
+    await request(root, "PUT", "/session-settings", { maxActiveSessions: { default: 3, teamOverride: false } });
+    expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 4 })).toEqual({ status: 409, body: { error: "Not overridable" } });
+    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.maxActiveSessions).toEqual({ value: 3, default: 3, override: null, overridable: false });
   });
 
   it("negative (AS27): a team's number below 1, above 100 or not an integer is 400 and nothing is written; a member sets none (403)", async () => {
     const { teamId, admin, member } = await team();
     for (const value of [0, 101, 2.5, "3", true]) expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: value })).status, JSON.stringify(value)).toBe(400);
     expect((await request(member, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 2 })).status).toBe(403);
-    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.maxActiveSessions).toEqual({ value: 3, override: null, overridable: true });
+    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.maxActiveSessions).toEqual({ value: 3, default: 3, override: null, overridable: true });
   });
 
   it("negative (AS17): only installation admins read and set the installation's settings; only a team's admins its overrides; unknown settings and values are 400; a non-member sees nothing; one team's override is not another's", async () => {
@@ -199,7 +215,7 @@ describe("session settings (requirement 0004)", () => {
     for (const body of [{ colour: "red" }, { toolDetails: "everything" }, { personalSessions: "owners" }, { toolDetails: 1 }, []])
       expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, body)).status, JSON.stringify(body)).toBe(400);
     expect(await request(other.admin, "PUT", `/teams/${other.teamId}/session-settings`, { toolDetails: "team" })).toMatchObject({ status: 200 });
-    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.toolDetails).toEqual({ value: "names", override: null, overridable: true });
+    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.toolDetails).toEqual({ value: "names", default: "names", override: null, overridable: true });
   });
 });
 

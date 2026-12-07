@@ -35,7 +35,7 @@ export interface Agent {
   /** The user a personal agent belongs to; null for a team agent. */
   ownerUserId: string | null;
   profileId: string | null;
-  /** Its own limits, each in place of its model profile's; one left out is the profile's. */
+  /** Its own limits, each applied where it is lower than its model profile's; one left out is the profile's. */
   limits: Partial<RunLimits>;
   /** Its owner's free-text instructions, up to 10,000 characters. */
   playbook: string | null;
@@ -44,9 +44,9 @@ export interface Agent {
   timeZone: string;
   language: "en" | "de";
   paused: boolean;
-  /** Its own cap of sessions worked on at once (1–100) in place of the team's; null for the team's. Not applied while the installation fixes the number. */
+  /** Its own cap of sessions worked on at once (1–100) in place of the team's; null for the team's. While the installation fixes the number, applied only up to it. */
   maxActiveSessions: number | null;
-  /** What is in force, read with the agent: the profile's limits under its own, and the cap of the session settings unless it may and does name its own. */
+  /** What is in force, read with the agent: its limits (`limitsInForce`) and its cap of active sessions (`ACTIVE_SESSIONS_SQL`). */
   effective: { limits: RunLimits; maxActiveSessions: number };
   createdAt: string;
   updatedAt: string;
@@ -93,14 +93,27 @@ const json = (value: unknown) => (value === null || value === undefined ? null :
 
 const AGENT_COLUMNS =
   "id, team_id, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
-/** An agent's cap in force (requirement 0004, *Active sessions*): the installation's number while teams may not change it, else the agent's own, the team's, the installation's. */
-export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, ${SESSION_SETTINGS.maxActiveSessions.default}) ELSE s.default_value::int END
+/** An agent's cap in force (requirement 0004, *Active sessions*): the agent's own, else the team's, else the installation's; while teams may not change it, at most the installation's. */
+export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, ${SESSION_SETTINGS.maxActiveSessions.default}) ELSE LEAST(COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int), s.default_value::int) END
     FROM (SELECT 1) one
     LEFT JOIN session_settings s ON s.setting = 'maxActiveSessions'
     LEFT JOIN team_session_settings t ON t.team_id = agents.team_id AND t.setting = 'maxActiveSessions')`;
 const AGENT_READ = `${AGENT_COLUMNS},
-  '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE((SELECT p.doc->'limits' FROM profiles p WHERE p.team_id = agents.team_id AND p.id = agents.profile_id), '{}'::jsonb) || agents.limits AS effective_limits,
+  (SELECT '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE(p.doc->'limits', '{}'::jsonb) FROM profiles p WHERE p.team_id = agents.team_id AND p.id = agents.profile_id) AS profile_limits,
   ${ACTIVE_SESSIONS_SQL} AS effective_max_active_sessions`;
+/**
+ * The limits in force (requirement 0001, *Limits*): each the profile's, or the
+ * agent's own where that is lower; *None* is above every number. Without a
+ * profile, its own over the defaults.
+ */
+export function limitsInForce(own: Partial<RunLimits>, profile: RunLimits | null): RunLimits {
+  if (!profile) return { ...DEFAULT_LIMITS, ...own };
+  const lower = (key: keyof RunLimits) => {
+    const mine = own[key] ?? null;
+    return mine === null ? profile[key] : profile[key] === null ? mine : Math.min(mine, profile[key]);
+  };
+  return { steps: lower("steps"), inputTokens: lower("inputTokens"), runsPerTrigger: lower("runsPerTrigger") };
+}
 const PROFILE_COLUMNS = "id, team_id, doc, api_key, created_at, updated_at, version";
 
 const agentOf = (row: Row): Agent => ({
@@ -117,7 +130,7 @@ const agentOf = (row: Row): Agent => ({
   language: row["language"] as Agent["language"],
   paused: row["paused"] as boolean,
   maxActiveSessions: row["max_active_sessions"] === null ? null : Number(row["max_active_sessions"]),
-  effective: { limits: row["effective_limits"] as RunLimits, maxActiveSessions: Number(row["effective_max_active_sessions"]) },
+  effective: { limits: limitsInForce(row["limits"] as Partial<RunLimits>, (row["profile_limits"] as RunLimits | null) ?? null), maxActiveSessions: Number(row["effective_max_active_sessions"]) },
   createdAt: iso(row["created_at"])!,
   updatedAt: iso(row["updated_at"])!,
   removedAt: iso(row["removed_at"]),

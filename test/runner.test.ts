@@ -287,18 +287,19 @@ describe("waiting and resuming (requirements 0001, 0004)", () => {
 });
 
 describe("limits and runner questions (requirement 0001)", () => {
-  it("AS26: an agent naming no limits runs under its model profile's: out of the profile's steps the run ends; with its own number, under that", async () => {
+  it("AS26: an agent runs under a lower limit of its own: out of its steps the run ends; naming none, under its model profile's", async () => {
     w.hostTools.push(lookup);
     const { teamId, agent, member } = await w.team();
     const space = w.agents.forTeam(teamId);
-    await space.updateProfile(agent.profileId!, 1, { limits: { steps: 1, inputTokens: null, runsPerTrigger: 1 } });
+    await space.updateProfile(agent.profileId!, 1, { limits: { steps: 5, inputTokens: null, runsPerTrigger: 1 } });
+    await space.updateAgent(agent.id, agent.version, { limits: { steps: 1 } });
     const first = await w.work.receive({ teamId, agentId: agent.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: "Go." });
     w.anthropic.script(call("read_invoice", { id: "1" }), say("Summary one."));
     await w.tick();
     expect((await runsOf(teamId, first.sessionId)).map((r) => r.stopReason)[0]).toBe("steps-limit");
     await w.work.closeSession(teamId, first.sessionId, "closed", member);
 
-    await space.updateAgent(agent.id, (await space.findAgent(agent.id))!.version, { limits: { steps: 5 } });
+    await space.updateAgent(agent.id, (await space.findAgent(agent.id))!.version, { limits: {} });
     const second = await w.work.receive({ teamId, agentId: agent.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: "Go." });
     w.anthropic.script(call("read_invoice", { id: "1" }), say("Done."));
     await w.tick();
