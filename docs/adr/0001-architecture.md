@@ -97,8 +97,8 @@
      that no playbook or model output can raise, skip or answer: runs used,
      a write after a suspected injection, the same call three times, an
      unknown write outcome.
-   - The agent asks the session's owners with `ask_person`, on by default
-     (*Ask the owners*), a deliberate default: a question reaches only the
+   - The agent asks the session's owners with `ask_person`, always offered
+     and not a setting, since an agent that cannot ask guesses: a question reaches only the
      owners, as text, and an answer never widens a grant or approves an
      action. A session parks while it waits, so it holds at most one
      waiting item.

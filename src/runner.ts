@@ -322,7 +322,7 @@ export function createRunner(deps: RunnerDependencies) {
     }
 
     private get modelTools(): FunctionTool[] {
-      const own = this.agent.askOwners ? [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL] : [READ_PLAYBOOK_TOOL];
+      const own = [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL];
       return [...this.tools.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...own];
     }
 
@@ -337,7 +337,7 @@ export function createRunner(deps: RunnerDependencies) {
         timeZone: this.agent.timeZone,
         now: now(),
         playbooks: playbooks[language],
-        loaded: [WORK_PLAYBOOK, ...(this.agent.askOwners ? [ASKING_PLAYBOOK] : [])],
+        loaded: [WORK_PLAYBOOK, ASKING_PLAYBOOK],
         agentPlaybook: this.agent.playbook,
       });
       const parts: string[] = [];
@@ -463,7 +463,7 @@ export function createRunner(deps: RunnerDependencies) {
         const playbook = playbooks[this.transcript.language].find((p) => p.name === call.input["name"]);
         return playbook ? { result: { type: "tool_result", callId: call.id, content: `${playbook.title}\n${playbook.body}` } } : fail("No playbook of that name.");
       }
-      const tool = call.name === ASK_PERSON && this.agent.askOwners ? ASK_PERSON : this.tools.tools.find((t) => t.name === call.name);
+      const tool = call.name === ASK_PERSON ? ASK_PERSON : this.tools.tools.find((t) => t.name === call.name);
       if (!tool) return fail("Unknown tool: it is not in your tool list.");
       if (!allowed) {
         // Runner questions (RN13): a write after a suspected injection (asking counts as one), and the same call a third time.
@@ -913,7 +913,7 @@ export function createRunner(deps: RunnerDependencies) {
     const client = clientOf(choice, { teamId, cacheKey: run.id, ...(choice.cacheTtl ? { cacheTtl: choice.cacheTtl } : {}) });
     if (run.model && (run.model.format !== client.format || run.model.model !== client.model)) return false;
     const transcript = JSON.parse(await deps.sealer.open(teamId, "transcript", run.transcript)) as Transcript;
-    const tools = [...((await deps.tools.open(teamId, run.agentId, run.id, [ASK_PERSON, READ_PLAYBOOK]).catch(() => undefined))?.tools ?? []).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...(agent!.askOwners ? [ASK_PERSON_TOOL] : []), READ_PLAYBOOK_TOOL];
+    const tools = [...((await deps.tools.open(teamId, run.agentId, run.id, [ASK_PERSON, READ_PLAYBOOK]).catch(() => undefined))?.tools ?? []).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL];
     // The waiting call still waits: for this one request only, its result says so, so the conversation is well formed.
     const waiting: UserPart = { type: "tool_result", callId: run.waitingOn.callId, content: "Waiting for a person's decision." };
     const last = transcript.messages.at(-1);

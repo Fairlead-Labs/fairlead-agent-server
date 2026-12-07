@@ -36,7 +36,6 @@ export interface Agent {
   ownerUserId: string | null;
   profileId: string | null;
   /** *Ask the owners*, on by default. */
-  askOwners: boolean;
   limits: RunLimits;
   /** Its owner's free-text instructions, up to 10,000 characters. */
   playbook: string | null;
@@ -53,7 +52,7 @@ export interface Agent {
   version: number;
 }
 
-export type AgentChanges = Partial<Pick<Agent, "name" | "description" | "profileId" | "askOwners" | "limits" | "playbook" | "defaultOwnerUserIds" | "timeZone" | "language" | "paused" | "maxActiveSessions" | "removedAt" | "updatedAt">>;
+export type AgentChanges = Partial<Pick<Agent, "name" | "description" | "profileId" | "limits" | "playbook" | "defaultOwnerUserIds" | "timeZone" | "language" | "paused" | "maxActiveSessions" | "removedAt" | "updatedAt">>;
 export type ProfileChanges = Partial<Pick<Profile, keyof ProfileSettings | "apiKey" | "updatedAt">>;
 
 /** The agent's model, opened (an API key unsealed). */
@@ -91,7 +90,7 @@ const code = (error: unknown) => (typeof error === "object" && error !== null ? 
 const json = (value: unknown) => (value === null || value === undefined ? null : JSON.stringify(value));
 
 const AGENT_COLUMNS =
-  "id, team_id, name, description, owner_user_id, profile_id, ask_owners, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
+  "id, team_id, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
 const PROFILE_COLUMNS = "id, team_id, doc, api_key, created_at, updated_at, version";
 
 const agentOf = (row: Row): Agent => ({
@@ -101,7 +100,6 @@ const agentOf = (row: Row): Agent => ({
   description: row["description"] as string,
   ownerUserId: (row["owner_user_id"] as string | null) ?? null,
   profileId: (row["profile_id"] as string | null) ?? null,
-  askOwners: row["ask_owners"] as boolean,
   limits: row["limits"] as RunLimits,
   playbook: (row["playbook"] as string | null) ?? null,
   defaultOwnerUserIds: [...(row["default_owner_user_ids"] as string[])],
@@ -133,7 +131,6 @@ const AGENT_FIELDS: Record<keyof AgentChanges, [string, (value: unknown) => unkn
   name: ["name", (v) => v],
   description: ["description", (v) => v],
   profileId: ["profile_id", (v) => v],
-  askOwners: ["ask_owners", (v) => v],
   limits: ["limits", json],
   playbook: ["playbook", (v) => v],
   defaultOwnerUserIds: ["default_owner_user_ids", (v) => v],
@@ -177,14 +174,13 @@ class PostgresTeamAgents implements TeamAgentStore {
   async insertAgent(a: Agent) {
     try {
       await this.tx((tx) =>
-        tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
+        tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, [
           a.id,
           this.teamId,
           a.name,
           a.description,
           a.ownerUserId,
           a.profileId,
-          a.askOwners,
           JSON.stringify(a.limits),
           a.playbook,
           a.defaultOwnerUserIds,
