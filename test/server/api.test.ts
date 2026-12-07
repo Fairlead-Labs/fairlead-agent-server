@@ -276,11 +276,11 @@ describe("limits on the model profile (requirement 0001, *Limits*)", () => {
     expect(profile.body.limits).toEqual({ steps: 12, inputTokens: null, runsPerTrigger: 10 });
     const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id });
     expect(agent.body).toMatchObject({ limits: {}, effective: { limits: { steps: 12, inputTokens: null, runsPerTrigger: 10 } } });
-    // The profile's limits changed reach the agent at its next read.
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 40, runsPerTrigger: null } })).body.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
-    expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body.effective.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
+    // The profile's limits changed reach the agent at its next read; a limit the change leaves out keeps its stored value.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 40, runsPerTrigger: null } })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
+    expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body.effective.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
     // A change of something else keeps them.
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 2, name: "Careful 2" })).body.limits).toEqual({ steps: 40, inputTokens: 300_000, runsPerTrigger: null });
+    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 2, name: "Careful 2" })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
     const own = await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, limits: { inputTokens: 5_000, runsPerTrigger: 2 } });
     expect(own.body).toMatchObject({ limits: { inputTokens: 5_000, runsPerTrigger: 2 }, effective: { limits: { steps: 40, inputTokens: 5_000, runsPerTrigger: 2 } } });
     expect(own.body.limits).not.toHaveProperty("steps");

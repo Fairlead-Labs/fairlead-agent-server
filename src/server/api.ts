@@ -95,10 +95,6 @@ function ownLimitsOf(value: unknown): Partial<RunLimits> {
   return limits;
 }
 
-/** A model profile's limits: those named, the defaults for the rest. */
-function limitsOf(value: unknown): RunLimits {
-  return { ...DEFAULT_LIMITS, ...ownLimitsOf(value) };
-}
 
 /** Hosts a profile's address never names: this machine, private and shared networks, link-local (cloud metadata) and local names. */
 const PRIVATE_NETWORKS = new BlockList();
@@ -128,7 +124,7 @@ function isPublicHttpsAddress(value: string): boolean {
 function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
   const recommended = "recommended" in given ? given["recommended"] : (base?.recommended ?? false);
   check(typeof recommended === "boolean");
-  return { ...routeFields(given, base), recommended: recommended as boolean, limits: "limits" in given ? limitsOf(given["limits"]) : (base?.limits ?? { ...DEFAULT_LIMITS }) };
+  return { ...routeFields(given, base), recommended: recommended as boolean, limits: { ...DEFAULT_LIMITS, ...base?.limits, ...("limits" in given ? ownLimitsOf(given["limits"]) : {}) } };
 }
 
 function routeFields(given: Json, base?: ProfileSettings): Omit<ProfileSettings, "recommended" | "limits"> {
