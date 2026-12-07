@@ -165,6 +165,8 @@ describe("session settings (requirement 0004)", () => {
     // The team may still name a number up to it, which its agents follow.
     expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 2 })).body.maxActiveSessions).toEqual({ value: 2, default: 3, override: 2, overridable: false });
     expect(await capOf(member, teamId, second.id)).toBe(2);
+    // An agent's own number above the fixed one is applied up to it, not replaced by the team's lower 2.
+    expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${second.id}`, { version: 3, maxActiveSessions: 9 })).body).toMatchObject({ maxActiveSessions: 9, effective: { maxActiveSessions: 3 } });
     expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { maxActiveSessions: 3 })).status, "the installation's number itself").toBe(200);
   });
 
