@@ -37,6 +37,8 @@ export interface ProfileSettings {
   clientId: string | null;
   /** Provider `instance`: the instance model; null otherwise. */
   instanceModelId: string | null;
+  /** One of at most three profiles the team's admins recommend to its members. */
+  recommended: boolean;
 }
 
 export interface Profile extends ProfileSettings {

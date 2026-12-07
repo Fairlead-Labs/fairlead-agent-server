@@ -113,8 +113,8 @@ const agentOf = (row: Row): Agent => ({
 });
 
 const settingsOf = (profile: ProfileSettings): ProfileSettings => {
-  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId } = profile;
-  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId: instanceModelId ?? null };
+  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId, recommended } = profile;
+  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId: instanceModelId ?? null, recommended: recommended === true };
 };
 const profileOf = (row: Row): Profile => ({
   ...settingsOf(row["doc"] as ProfileSettings),
