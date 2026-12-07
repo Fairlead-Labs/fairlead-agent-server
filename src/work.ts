@@ -108,7 +108,7 @@ export function createWork({
   async function waitsForCap(runs: TeamRunStore, agent: Agent, sessionId: string) {
     const live = await runs.listRuns({ agentId: agent.id, states: ["queued", "working"] });
     const mine = live.find((run) => run.sessionId === sessionId);
-    return mine?.state === "queued" && Date.parse(mine.queuedAt) <= now().getTime() && !dueRuns(live, now(), () => agent.maxActiveSessions).some((run) => run.id === mine.id);
+    return mine?.state === "queued" && Date.parse(mine.queuedAt) <= now().getTime() && !dueRuns(live, now(), () => agent.effective.maxActiveSessions).some((run) => run.id === mine.id);
   }
 
   async function members(teamId: string, userIds: readonly string[]) {

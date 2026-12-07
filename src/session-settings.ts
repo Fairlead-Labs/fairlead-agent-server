@@ -13,10 +13,12 @@ export const SESSION_SETTINGS = {
   toolDetails: { values: ["names", "team", "owners"], default: "names" },
   /** Who reads a personal agent's sessions: every member, or the agent's owner alone. */
   personalSessions: { values: ["team", "owner"], default: "team" },
-} as const satisfies Record<string, { values: readonly string[]; default: string }>;
+  /** Sessions an agent may work on at once, unless the agent names its own number (requirement 0004, *Active sessions*). */
+  maxActiveSessions: { range: [1, 100], default: 3 },
+} as const satisfies Record<string, { values: readonly string[]; default: string } | { range: readonly [number, number]; default: number }>;
 
 export type SessionSettingName = keyof typeof SESSION_SETTINGS;
-export type SessionSettingValue<K extends SessionSettingName> = (typeof SESSION_SETTINGS)[K]["values"][number];
+export type SessionSettingValue<K extends SessionSettingName> = (typeof SESSION_SETTINGS)[K] extends { values: readonly (infer V)[] } ? V : number;
 export const SESSION_SETTING_NAMES = Object.keys(SESSION_SETTINGS) as SessionSettingName[];
 
 export type InstallationSessionSettings = { [K in SessionSettingName]: { default: SessionSettingValue<K>; teamOverride: boolean } };
@@ -26,8 +28,14 @@ export type EffectiveSessionSettings = { [K in SessionSettingName]: SessionSetti
 /** A team's changes: a value overrides, null clears. */
 export type TeamSessionSettingChanges = { [K in SessionSettingName]?: SessionSettingValue<K> | null };
 
-export const isSessionSettingValue = (name: string, value: unknown): boolean =>
-  Object.hasOwn(SESSION_SETTINGS, name) && (SESSION_SETTINGS[name as SessionSettingName].values as readonly unknown[]).includes(value);
+export const isSessionSettingValue = (name: string, value: unknown): boolean => {
+  if (!Object.hasOwn(SESSION_SETTINGS, name)) return false;
+  const setting: { values?: readonly unknown[]; range?: readonly [number, number] } = SESSION_SETTINGS[name as SessionSettingName];
+  return setting.values ? setting.values.includes(value) : Number.isInteger(value) && (value as number) >= setting.range![0] && (value as number) <= setting.range![1];
+};
+
+/** A stored text as its setting's value: a number for a setting with a range. */
+const stored = (name: string, text: string): string | number => (Object.hasOwn(SESSION_SETTINGS, name) && "range" in SESSION_SETTINGS[name as SessionSettingName] ? Number(text) : text);
 
 export const DEFAULT_SESSION_SETTINGS = Object.fromEntries(SESSION_SETTING_NAMES.map((name) => [name, { default: SESSION_SETTINGS[name].default, teamOverride: true }])) as InstallationSessionSettings;
 
@@ -37,18 +45,19 @@ export class PostgresSessionSettingsStore {
   /** Each setting as stored, else its default (allowed to override). */
   async installation(): Promise<InstallationSessionSettings> {
     const { rows } = await this.db.query<{ setting: string; default_value: string; team_override: boolean }>("SELECT setting, default_value, team_override FROM session_settings");
-    const settings = structuredClone(DEFAULT_SESSION_SETTINGS) as Record<string, { default: string; teamOverride: boolean }>;
-    for (const row of rows) if (isSessionSettingValue(row.setting, row.default_value)) settings[row.setting] = { default: row.default_value, teamOverride: row.team_override };
+    const settings = structuredClone(DEFAULT_SESSION_SETTINGS) as Record<string, { default: string | number; teamOverride: boolean }>;
+    for (const row of rows) if (isSessionSettingValue(row.setting, stored(row.setting, row.default_value))) settings[row.setting] = { default: stored(row.setting, row.default_value), teamOverride: row.team_override };
     return settings as InstallationSessionSettings;
   }
 
-  async setInstallation(settings: InstallationSessionSettings): Promise<void> {
+  /** Writes the settings given; one left out keeps what is stored. */
+  async setInstallation(settings: Partial<InstallationSessionSettings>): Promise<void> {
     await this.db.transaction(async (tx) => {
-      for (const name of SESSION_SETTING_NAMES)
+      for (const name of SESSION_SETTING_NAMES.filter((name) => settings[name] !== undefined))
         await tx.query(
           `INSERT INTO session_settings (setting, default_value, team_override) VALUES ($1, $2, $3)
            ON CONFLICT (setting) DO UPDATE SET default_value = EXCLUDED.default_value, team_override = EXCLUDED.team_override`,
-          [name, settings[name].default, settings[name].teamOverride],
+          [name, String(settings[name]!.default), settings[name]!.teamOverride],
         );
     });
   }
@@ -57,11 +66,11 @@ export class PostgresSessionSettingsStore {
     if (teamId === "") throw new Error("A team id is required");
     const overrides = async () => {
       const { rows } = await inTeam(this.db, teamId, (tx) => tx.query<{ setting: string; value: string }>("SELECT setting, value FROM team_session_settings WHERE team_id = $1", [teamId]));
-      return new Map(rows.filter((row) => isSessionSettingValue(row.setting, row.value)).map((row) => [row.setting, row.value]));
+      return new Map(rows.filter((row) => isSessionSettingValue(row.setting, stored(row.setting, row.value))).map((row) => [row.setting, stored(row.setting, row.value)]));
     };
     const read = async (): Promise<TeamSessionSettings> => {
       const [installation, own] = await Promise.all([this.installation(), overrides()]);
-      const view: Record<string, { value: string; override: string | null; overridable: boolean }> = {};
+      const view: Record<string, { value: string | number; override: string | number | null; overridable: boolean }> = {};
       for (const name of SESSION_SETTING_NAMES) {
         const { default: value, teamOverride } = installation[name];
         const override = own.get(name) ?? null;
@@ -85,7 +94,7 @@ export class PostgresSessionSettingsStore {
               await tx.query(
                 `INSERT INTO team_session_settings (team_id, setting, value, updated_at) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (team_id, setting) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-                [teamId, name, value, at.toISOString()],
+                [teamId, name, String(value), at.toISOString()],
               );
           }
         });

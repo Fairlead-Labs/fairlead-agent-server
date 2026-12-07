@@ -20,10 +20,9 @@ export interface RunLimits {
   runsPerTrigger: number | null;
 }
 
-/** A new agent's limits: 30 steps and 300,000 input tokens per run, 10 runs per piece of work. */
+/** A new model profile's limits: 30 steps and 300,000 input tokens per run, 10 runs per piece of work. */
 export const DEFAULT_LIMITS: RunLimits = { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 };
-/** A new agent's cap of active sessions, and the range it may be set in. */
-export const DEFAULT_MAX_ACTIVE_SESSIONS = 3;
+/** The range an agent's own cap of active sessions may be set in (the session setting `maxActiveSessions` has the same). */
 export const MAX_ACTIVE_SESSIONS_RANGE: [number, number] = [1, 100];
 export const LIMIT_RANGES: Record<keyof RunLimits, [number, number]> = { steps: [1, 500], inputTokens: [1_000, 10_000_000], runsPerTrigger: [1, 100] };
 
@@ -35,7 +34,8 @@ export interface Agent {
   /** The user a personal agent belongs to; null for a team agent. */
   ownerUserId: string | null;
   profileId: string | null;
-  limits: RunLimits;
+  /** Its own limits, each in place of its model profile's; one left out is the profile's. */
+  limits: Partial<RunLimits>;
   /** Its owner's free-text instructions, up to 10,000 characters. */
   playbook: string | null;
   /** Owners of sessions nobody else names, by user id (empty = the whole team). */
@@ -43,8 +43,10 @@ export interface Agent {
   timeZone: string;
   language: "en" | "de";
   paused: boolean;
-  /** Sessions it may hold open at once (1–100, default 3); enforcement is a later step (requirement 0004). */
-  maxActiveSessions: number;
+  /** Its own cap of sessions worked on at once (1–100) in place of the team's; null for the team's. Not applied while the installation fixes the number. */
+  maxActiveSessions: number | null;
+  /** What is in force, read with the agent: the profile's limits under its own, and the cap of the session settings unless it may and does name its own. */
+  effective: { limits: RunLimits; maxActiveSessions: number };
   createdAt: string;
   updatedAt: string;
   removedAt: string | null;
@@ -68,7 +70,7 @@ export interface TeamAgentStore {
   listAgents(): Promise<Agent[]>;
   /** Removed ones too. */
   findAgent(id: string): Promise<Agent | undefined>;
-  insertAgent(agent: Agent): Promise<void>;
+  insertAgent(agent: Omit<Agent, "effective">): Promise<void>;
   /** Compare-and-set on `version`. */
   updateAgent(id: string, version: number, changes: AgentChanges): Promise<Agent | undefined>;
 
@@ -90,6 +92,14 @@ const json = (value: unknown) => (value === null || value === undefined ? null :
 
 const AGENT_COLUMNS =
   "id, team_id, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
+/** An agent's cap in force (requirement 0004, *Active sessions*): the installation's number while teams may not change it, else the agent's own, the team's, the installation's. */
+export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, 3) ELSE s.default_value::int END
+    FROM (SELECT 1) one
+    LEFT JOIN session_settings s ON s.setting = 'maxActiveSessions'
+    LEFT JOIN team_session_settings t ON t.team_id = agents.team_id AND t.setting = 'maxActiveSessions')`;
+const AGENT_READ = `${AGENT_COLUMNS},
+  '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE((SELECT p.doc->'limits' FROM profiles p WHERE p.team_id = agents.team_id AND p.id = agents.profile_id), '{}'::jsonb) || agents.limits AS effective_limits,
+  ${ACTIVE_SESSIONS_SQL} AS effective_max_active_sessions`;
 const PROFILE_COLUMNS = "id, team_id, doc, api_key, created_at, updated_at, version";
 
 const agentOf = (row: Row): Agent => ({
@@ -99,13 +109,14 @@ const agentOf = (row: Row): Agent => ({
   description: row["description"] as string,
   ownerUserId: (row["owner_user_id"] as string | null) ?? null,
   profileId: (row["profile_id"] as string | null) ?? null,
-  limits: row["limits"] as RunLimits,
+  limits: row["limits"] as Partial<RunLimits>,
   playbook: (row["playbook"] as string | null) ?? null,
   defaultOwnerUserIds: [...(row["default_owner_user_ids"] as string[])],
   timeZone: row["time_zone"] as string,
   language: row["language"] as Agent["language"],
   paused: row["paused"] as boolean,
-  maxActiveSessions: Number(row["max_active_sessions"]),
+  maxActiveSessions: row["max_active_sessions"] === null ? null : Number(row["max_active_sessions"]),
+  effective: { limits: row["effective_limits"] as RunLimits, maxActiveSessions: Number(row["effective_max_active_sessions"]) },
   createdAt: iso(row["created_at"])!,
   updatedAt: iso(row["updated_at"])!,
   removedAt: iso(row["removed_at"]),
@@ -113,8 +124,8 @@ const agentOf = (row: Row): Agent => ({
 });
 
 const settingsOf = (profile: ProfileSettings): ProfileSettings => {
-  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId, recommended } = profile;
-  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId: instanceModelId ?? null, recommended: recommended === true };
+  const { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId, recommended, limits } = profile;
+  return { name, provider, model, effort, cacheWindow, region, project, roleArn, endpoint, tenantId, clientId, instanceModelId: instanceModelId ?? null, recommended: recommended === true, limits: { ...DEFAULT_LIMITS, ...limits } };
 };
 const profileOf = (row: Row): Profile => ({
   ...settingsOf(row["doc"] as ProfileSettings),
@@ -160,17 +171,17 @@ class PostgresTeamAgents implements TeamAgentStore {
   }
 
   async listAgents() {
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE team_id = $1 AND removed_at IS NULL ORDER BY created_at, id`, [this.teamId]));
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND removed_at IS NULL ORDER BY created_at, id`, [this.teamId]));
     return rows.map(agentOf);
   }
 
   async findAgent(id: string) {
     if (!UUID.test(id)) return undefined;
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE team_id = $1 AND id = $2`, [this.teamId, id]));
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND id = $2`, [this.teamId, id]));
     return rows[0] && agentOf(rows[0]);
   }
 
-  async insertAgent(a: Agent) {
+  async insertAgent(a: Omit<Agent, "effective">) {
     try {
       await this.tx((tx) =>
         tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, [
@@ -210,7 +221,7 @@ class PostgresTeamAgents implements TeamAgentStore {
       sets.push(`${column} = $${3 + values.length}`);
     }
     try {
-      const { rows } = await this.tx((tx) => tx.query<Row>(`UPDATE agents SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING ${AGENT_COLUMNS}`, [this.teamId, id, version, ...values]));
+      const { rows } = await this.tx((tx) => tx.query<Row>(`UPDATE agents SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING ${AGENT_READ}`, [this.teamId, id, version, ...values]));
       return rows[0] && agentOf(rows[0]);
     } catch (error) {
       if (code(error) === "23503") throw new UnknownProfileError();

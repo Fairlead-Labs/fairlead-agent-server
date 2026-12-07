@@ -395,7 +395,7 @@ export function createRunner(deps: RunnerDependencies) {
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
         }
-        const { steps, inputTokens } = this.agent.limits;
+        const { steps, inputTokens } = this.agent.effective.limits;
         const over = steps !== null && this.run.steps >= steps ? "steps-limit" : inputTokens !== null && this.run.inputTokens >= inputTokens ? "tokens-limit" : undefined;
         if (over) return this.atLimit(over);
         if (this.run.steps > 0) {
@@ -784,7 +784,7 @@ export function createRunner(deps: RunnerDependencies) {
         chain += 1;
         if (r.cause !== "continue") break;
       }
-      const limit = this.agent.limits.runsPerTrigger;
+      const limit = this.agent.effective.limits.runsPerTrigger;
       const run = newRun({ id: randomUUID(), teamId: this.teamId, sessionId: this.session.id, agentId: this.agent.id, cause, queuedAt: now().toISOString(), priority: this.run.priority, dueOn: this.run.dueOn });
       if (cause === "continue" && limit !== null && chain >= limit) {
         const text = "This work has used the runs it may take. Continue allows another round of runs; Stop ends it.";
