@@ -35,7 +35,6 @@ export interface Agent {
   /** The user a personal agent belongs to; null for a team agent. */
   ownerUserId: string | null;
   profileId: string | null;
-  /** *Ask the owners*, on by default. */
   limits: RunLimits;
   /** Its owner's free-text instructions, up to 10,000 characters. */
   playbook: string | null;

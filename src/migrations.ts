@@ -478,6 +478,9 @@ const SESSIONS_PAGE: readonly string[] = [
     WHERE a.team_id = s.team_id AND a.id = s.agent_id AND a.owner_user_id IS NOT NULL AND s.owner_user_ids <> ARRAY[a.owner_user_id]`,
 ];
 
+/** Every agent asks its owners (requirement 0004, AS25): the setting's column goes. */
+const NO_ASK_OWNERS: readonly string[] = [`ALTER TABLE agents DROP COLUMN ask_owners`];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -488,6 +491,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0007-credit", statements: CREDIT },
   { name: "0008-credit-grant-max", statements: GRANT_MAX },
   { name: "0009-sessions-page", statements: SESSIONS_PAGE },
+  { name: "0010-no-ask-owners", statements: NO_ASK_OWNERS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */
