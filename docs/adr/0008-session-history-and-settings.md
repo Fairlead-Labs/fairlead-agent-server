@@ -44,11 +44,14 @@ reads them at all.
    changed by installation admins only. A team's admins override a setting
    in a team table under row-level security while the installation allows
    it; an override stored while it does not is kept and not applied, so
-   allowing it again restores the team's choice. A further setting is one
+   allowing it again restores the team's choice. A number is then a
+   ceiling instead: a team or an agent may still stay below the
+   installation's number, since a lower number takes nothing the
+   installation meant to withhold. A further setting is one
    more entry in the table of known settings. A setting is one of a list
    of values or a whole number in a range; an agent's cap of active
    sessions is one (`maxActiveSessions`), which an agent may replace with
-   its own number while teams may change it.
+   its own number, up to the installation's while teams may not change it.
 5. **A personal agent's sessions may be its owner's alone**
    (`personalSessions: owner`). Everyone else, a team's admins included,
    gets `404`, as for a session that does not exist, and the list and its

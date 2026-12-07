@@ -13,7 +13,7 @@ import type { CreditStore } from "../credit.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { parseHistoryCursor, sessionHistory } from "../history.js";
-import { isSessionSettingValue, SESSION_SETTING_NAMES, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
+import { isSessionSettingValue, SESSION_SETTING_NAMES, teamMayStore, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
 import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus } from "../store.js";
 import { WorkError, type Work } from "../work.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
@@ -1227,8 +1227,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(isObject(given) && only(given, SESSION_SETTING_NAMES) && Object.entries(given).every(([name, value]) => value === null || isSessionSettingValue(name, value)));
     const team = deps.sessionSettings.forTeam(teamOf(c));
     const view = await team.read();
-    // Clearing is always allowed; a value only where the installation lets teams override.
-    if (Object.entries(given as Json).some(([name, value]) => value !== null && !view[name as keyof typeof view].overridable)) return c.json({ error: "Not overridable" }, 409);
+    // Clearing is always allowed; a value where the installation lets teams override, else only a number up to its own.
+    if (Object.entries(given as Json).some(([name, value]) => value !== null && !teamMayStore(view[name as keyof typeof view], value as string | number))) return c.json({ error: "Not overridable" }, 409);
     await team.set(given as TeamSessionSettingChanges, now());
     return c.json(await team.read());
   });

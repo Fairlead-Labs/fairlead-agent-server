@@ -82,7 +82,7 @@ describe("the runs store (requirement 0001)", () => {
     expect(await runs.findRun(queued.id)).toEqual({ id: queued.id, teamId, agentId: agent.id, sessionId: session.id, state: "working", sliceStartedAt: T0 });
   });
 
-  it("AS27: a claim holds the cap in force: the session settings' number for an agent naming none, the team's over the installation's, the agent's own over both, and the installation's alone while it fixes it", async () => {
+  it("AS27: a claim holds the cap in force: the session settings' number for an agent naming none, the team's over the installation's, the agent's own over both, and at most the installation's while it fixes it", async () => {
     const { team, session, teamId, agent } = await teamWithSession();
     const other = await teamWithSession();
     const settings = new PostgresSessionSettingsStore(db);
@@ -106,10 +106,13 @@ describe("the runs store (requirement 0001)", () => {
       expect(own).toMatchObject({ maxActiveSessions: 3, effective: { maxActiveSessions: 3 } });
       expect(await working(team, session, agent.id), "its own 3").toBe(true);
       expect(await working(team, session, agent.id)).toBe(false);
+      // Fixed at 4: its own lower 3 still holds, a higher own number does not.
       await settings.setInstallation({ maxActiveSessions: { default: 4, teamOverride: false } });
-      expect((await agents.forTeam(teamId).findAgent(agent.id))!).toMatchObject({ maxActiveSessions: 3, effective: { maxActiveSessions: 4 } });
+      expect((await agents.forTeam(teamId).findAgent(agent.id))!).toMatchObject({ maxActiveSessions: 3, effective: { maxActiveSessions: 3 } });
+      expect(await working(team, session, agent.id), "its own 3 under a fixed 4").toBe(false);
+      expect(await agents.forTeam(teamId).updateAgent(agent.id, agent.version + 1, { maxActiveSessions: 9 })).toMatchObject({ maxActiveSessions: 9, effective: { maxActiveSessions: 4 } });
       expect(await working(team, session, agent.id), "fixed at 4").toBe(true);
-      expect(await working(team, session, agent.id)).toBe(false);
+      expect(await working(team, session, agent.id), "not its own 9").toBe(false);
     } finally {
       await settings.setInstallation(DEFAULT_SESSION_SETTINGS);
     }
@@ -313,8 +316,8 @@ describe("a team's sessions as one page (requirement 0004)", () => {
     const settings = new PostgresSessionSettingsStore(db);
     await settings.setInstallation(DEFAULT_SESSION_SETTINGS);
     await settings.forTeam(a.teamId).set({ toolDetails: "team" }, new Date(T0));
-    expect((await settings.forTeam(a.teamId).read()).toolDetails).toEqual({ value: "team", override: "team", overridable: true });
-    expect((await settings.forTeam(b.teamId).read()).toolDetails).toEqual({ value: "names", override: null, overridable: true });
+    expect((await settings.forTeam(a.teamId).read()).toolDetails).toEqual({ value: "team", default: "names", override: "team", overridable: true });
+    expect((await settings.forTeam(b.teamId).read()).toolDetails).toEqual({ value: "names", default: "names", override: null, overridable: true });
     // Row-level security on its own: with no team bound, the role reads nothing.
     for (const table of ["session_activity", "team_session_settings"]) expect((await db.query(`SELECT team_id FROM ${table}`)).rows, table).toEqual([]);
   });
