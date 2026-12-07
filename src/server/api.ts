@@ -10,7 +10,7 @@ import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
-import { INSTANCE_PROVIDERS, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
+import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { parseHistoryCursor, sessionHistory } from "../history.js";
 import { isSessionSettingValue, SESSION_SETTING_NAMES, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
@@ -120,6 +120,12 @@ function isPublicHttpsAddress(value: string): boolean {
 }
 
 function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
+  const recommended = "recommended" in given ? given["recommended"] : (base?.recommended ?? false);
+  check(typeof recommended === "boolean");
+  return { ...routeFields(given, base), recommended: recommended as boolean };
+}
+
+function routeFields(given: Json, base?: ProfileSettings): Omit<ProfileSettings, "recommended"> {
   const text = (key: keyof ProfileSettings) => {
     const v = key in given ? given[key] : (base?.[key] ?? null);
     check(v === null || (typeof v === "string" && /^[\x21-\x7e]{1,300}$/.test(v)));
@@ -170,6 +176,8 @@ function profileFields(given: Json, base?: ProfileSettings): ProfileSettings {
     instanceModelId: null,
   };
 }
+
+const RECOMMENDED_FULL = "Three are recommended already";
 
 const MICROS = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 1e12;
 function priceOf(given: Json): Price {
@@ -619,6 +627,35 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   /** An instance model is paid from the team's credit (requirement 0006): without any, no profile turns to one. */
   const hasCredit = async (c: Context<Env>) => (await deps.instance!.credit.forTeam(teamOf(c)).get(now())).hasCredit;
 
+  /** A team recommends at most as many profiles as the installation models. ponytail: read then written, two admins at once may pass a fourth; a count under the team's lock if that ever matters. */
+  const recommendedFull = async (c: Context<Env>) => (await agents.forTeam(teamOf(c)).listProfiles()).filter((p) => p.recommended).length >= MAX_RECOMMENDED;
+
+  /**
+   * A recommended instance model chosen by a member (requirement 0006, RM3):
+   * the team's profile on it, made with the model's name when the team has
+   * none yet. No admin is needed: the installation recommended the model,
+   * and the profile holds nothing but its name.
+   */
+  app.post("/teams/:teamId/profiles/recommended", async (c) => {
+    const role = await roleIn(c);
+    if (!role) return notFound(c, "Team not found");
+    const given = await body(c);
+    const id = given["instanceModelId"];
+    check(typeof id === "string" && UUID.test(id));
+    const stamp = now().toISOString();
+    const model = await deps.instance?.models.find(id as string, stamp);
+    if (!model || model.retiredAt !== null || !model.recommended) return notFound(c, "Instance model not found");
+    const space = agents.forTeam(teamOf(c));
+    const existing = (await space.listProfiles()).find((p) => p.provider === "instance" && p.instanceModelId === model.id);
+    if (existing) return c.json(profileView(existing));
+    if (!(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
+    const none = { effort: null, cacheWindow: null, region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null };
+    // ponytail: two members choosing the same model at once make two profiles; both work, an admin deletes one.
+    const profile: Profile = { name: model.name, provider: "instance", model: model.model, ...none, instanceModelId: model.id, recommended: false, id: randomUUID(), teamId: teamOf(c), apiKey: null, createdAt: stamp, updatedAt: stamp, version: 1 };
+    await space.insertProfile(profile);
+    return c.json(profileView(profile), 201);
+  });
+
   app.post("/teams/:teamId/profiles", async (c) => {
     const role = await roleIn(c);
     if (!role) return notFound(c, "Team not found");
@@ -627,6 +664,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const stamp = now().toISOString();
     const settings = await withInstanceModel(profileFields(given));
     if (settings.provider === "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
+    if (settings.recommended && (await recommendedFull(c))) return c.json({ error: RECOMMENDED_FULL }, 409);
     const profile: Profile = {
       ...settings,
       id: randomUUID(),
@@ -647,6 +685,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(Number.isInteger(given["version"]));
     const settings = await withInstanceModel(profileFields(given, found.profile), found.profile);
     if (settings.provider === "instance" && found.profile.provider !== "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
+    if (settings.recommended && !found.profile.recommended && (await recommendedFull(c))) return c.json({ error: RECOMMENDED_FULL }, 409);
     const apiKey = settings.provider === "instance" ? null : await apiKeyOf(c, given);
     // The key is write-only: it goes to no other address than the one it was given for.
     const moved = settings.provider !== found.profile.provider || settings.endpoint !== found.profile.endpoint;
@@ -1115,6 +1154,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if ("keyName" in given) {
       check(found.model.provider !== "vertex" && typeof given["keyName"] === "string" && deps.instance!.keyNames.includes(given["keyName"]));
       changes.keyName = given["keyName"] as string;
+    }
+    if ("recommended" in given) {
+      check(typeof given["recommended"] === "boolean");
+      changes.recommended = given["recommended"] as boolean;
+      if (changes.recommended && !found.model.recommended && (await deps.instance!.models.list({ live: true })).filter((m) => m.recommended).length >= MAX_RECOMMENDED)
+        return c.json({ error: RECOMMENDED_FULL }, 409);
     }
     const next = await deps.instance!.models.update(found.model.id, given["version"] as number, changes, now().toISOString());
     return next ? c.json(next) : c.json({ error: "Changed meanwhile" }, 409);

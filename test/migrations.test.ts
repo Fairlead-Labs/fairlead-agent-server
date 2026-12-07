@@ -123,7 +123,7 @@ describe("migrations (requirement 0002)", () => {
       [run, team, mine, personal],
     );
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners"]);
+    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models"]);
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents' AND column_name = 'ask_owners'", [s])).rows).toEqual([]);
     expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
     expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([

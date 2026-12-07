@@ -481,6 +481,9 @@ const SESSIONS_PAGE: readonly string[] = [
 /** Every agent asks its owners (requirement 0004, AS25): the setting's column goes. */
 const NO_ASK_OWNERS: readonly string[] = [`ALTER TABLE agents DROP COLUMN ask_owners`];
 
+/** Recommended models (requirement 0006, RM1): the installation marks up to three of its live models; a team's marks are in its profiles' documents. */
+const RECOMMENDED: readonly string[] = [`ALTER TABLE instance_models ADD COLUMN recommended boolean NOT NULL DEFAULT false`];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -492,6 +495,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0008-credit-grant-max", statements: GRANT_MAX },
   { name: "0009-sessions-page", statements: SESSIONS_PAGE },
   { name: "0010-no-ask-owners", statements: NO_ASK_OWNERS },
+  { name: "0011-recommended-models", statements: RECOMMENDED },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

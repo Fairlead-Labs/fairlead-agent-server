@@ -41,6 +41,8 @@ export interface InstanceModelSettings {
 export interface InstanceModel extends InstanceModelSettings {
   id: string;
   retiredAt: string | null;
+  /** One of at most three live models the installation recommends to every team. */
+  recommended: boolean;
   createdAt: string;
   updatedAt: string;
   version: number;
@@ -48,7 +50,9 @@ export interface InstanceModel extends InstanceModelSettings {
   price: PriceRow | null;
 }
 
-export type InstanceModelChanges = Partial<Pick<InstanceModelSettings, "name" | "effort" | "keyName">>;
+export type InstanceModelChanges = Partial<Pick<InstanceModelSettings, "name" | "effort" | "keyName"> & Pick<InstanceModel, "recommended">>;
+/** How many live models may be recommended at once. */
+export const MAX_RECOMMENDED = 3;
 
 /** The installation's own cloud identity, for an instance model's cloud route (ADR 0007 §3). */
 export interface InstanceIdentity {
@@ -79,7 +83,7 @@ export function instanceTargetOf(model: InstanceModelSettings, keys: ReadonlyMap
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const COLUMNS = "id, name, provider, model, key_name, region, project, effort, cache_window, retired_at, created_at, updated_at, version";
+const COLUMNS = "id, name, provider, model, key_name, region, project, effort, cache_window, retired_at, recommended, created_at, updated_at, version";
 const PRICE_COLUMNS = "input, cache_read, cache_write, output, valid_from";
 /** The newest row in force at $1; before the first row starts (another clock behind), that first row: a call is never free. */
 const IN_FORCE_ORDER = "ORDER BY valid_from <= $1 DESC, CASE WHEN valid_from <= $1 THEN valid_from END DESC, valid_from LIMIT 1";
@@ -103,6 +107,7 @@ const modelOf = (row: Row): InstanceModel => ({
   effort: (row["effort"] as Effort | null) ?? null,
   cacheWindow: (row["cache_window"] as InstanceModel["cacheWindow"]) ?? null,
   retiredAt: iso(row["retired_at"]),
+  recommended: row["recommended"] === true,
   createdAt: iso(row["created_at"])!,
   updatedAt: iso(row["updated_at"])!,
   version: Number(row["version"]),
@@ -139,17 +144,18 @@ export class PostgresInstanceModelStore {
   async update(id: string, version: number, changes: InstanceModelChanges, at: string): Promise<InstanceModel | undefined> {
     if (!UUID.test(id)) return undefined;
     const { rows } = await this.db.query<{ id: string }>(
-      `UPDATE instance_models SET name = COALESCE($3, name), effort = CASE WHEN $4 THEN $5 ELSE effort END, key_name = CASE WHEN $6 THEN $7 ELSE key_name END, updated_at = $8, version = version + 1
-        WHERE id = $1 AND version = $2 AND retired_at IS NULL RETURNING id`,
-      [id, version, changes.name ?? null, "effort" in changes, changes.effort ?? null, "keyName" in changes, changes.keyName ?? null, at],
+      `UPDATE instance_models SET name = COALESCE($3, name), effort = CASE WHEN $4 THEN $5 ELSE effort END, key_name = CASE WHEN $6 THEN $7 ELSE key_name END, recommended = COALESCE($9, recommended), updated_at = $8, version = version + 1
+        WHERE id = $1 AND version = $2 AND retired_at IS NULL
+          AND ($9::boolean IS NOT TRUE OR recommended OR (SELECT count(*) FROM instance_models WHERE recommended AND retired_at IS NULL) < ${MAX_RECOMMENDED}) RETURNING id`,
+      [id, version, changes.name ?? null, "effort" in changes, changes.effort ?? null, "keyName" in changes, changes.keyName ?? null, at, changes.recommended ?? null],
     );
     return rows[0] ? this.find(id, at) : undefined;
   }
 
-  /** Retired for good: undefined when it already was, or is not there. */
+  /** Retired for good, and recommended no longer: undefined when it already was, or is not there. */
   async retire(id: string, at: string): Promise<InstanceModel | undefined> {
     if (!UUID.test(id)) return undefined;
-    const { rows } = await this.db.query<{ id: string }>(`UPDATE instance_models SET retired_at = $2, updated_at = $2, version = version + 1 WHERE id = $1 AND retired_at IS NULL RETURNING id`, [id, at]);
+    const { rows } = await this.db.query<{ id: string }>(`UPDATE instance_models SET retired_at = $2, recommended = false, updated_at = $2, version = version + 1 WHERE id = $1 AND retired_at IS NULL RETURNING id`, [id, at]);
     return rows[0] ? this.find(id, at) : undefined;
   }
 

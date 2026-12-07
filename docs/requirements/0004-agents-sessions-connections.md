@@ -86,7 +86,9 @@
   not API access; a profile needs an API address and key, or a cloud
   account of the space.) A profile may instead name one of the
   installation's instance models, with no key of its own
-  ([requirement 0006](0006-instance-models-and-credit.md)).
+  ([requirement 0006](0006-instance-models-and-credit.md)), which also
+  holds the one profile a member makes: on a model the installation
+  recommends. A team's admins mark up to three profiles as recommended.
 - **Another provider.** A profile of provider `anthropic-compatible`
   names another provider that speaks Anthropic's Messages format: its
   API address (`endpoint`, https with a host and a path only, no user,

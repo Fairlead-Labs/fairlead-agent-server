@@ -65,6 +65,7 @@ export function newProfile(teamId: string, overrides: Partial<Profile> = {}): Pr
     tenantId: null,
     clientId: null,
     instanceModelId: null,
+    recommended: false,
     apiKey: null,
     createdAt: T0,
     updatedAt: T0,
