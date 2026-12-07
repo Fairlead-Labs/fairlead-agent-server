@@ -35,7 +35,7 @@ export function loadPlaybooks(language: PlaybookLanguage = "en"): Playbook[] {
 
 /** Loaded in every run. */
 export const WORK_PLAYBOOK = "taking-on-work";
-/** Loaded in every run that may ask (*Ask the owners* on), at *Balanced*. */
+/** Loaded in every run, at *Balanced*: every agent may ask its session's owners. */
 export const ASKING_PLAYBOOK = "asking-a-person";
 export const READ_PLAYBOOK = "read_playbook";
 /** The server's own tool for asking the session's owners (requirement 0004, *Work intake*); offered while *Ask the owners* is on. */

@@ -103,6 +103,10 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     expect(JSON.stringify((await request(member, "GET", `/teams/${teamId}/profiles`)).body)).not.toMatch(/"apiKey"/);
     const changed = await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, playbook: "Book to cost centre 4711." });
     expect(changed).toMatchObject({ status: 200, body: { version: 2, playbook: "Book to cost centre 4711." } });
+    // AS25, negative: asking the owners is no setting; a body that switches it off changes nothing and no agent names it.
+    const quiet = await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 2, askOwners: false });
+    expect(quiet.status).toBe(200);
+    expect(quiet.body).not.toHaveProperty("askOwners");
     expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, name: "Stale" })).status).toBe(409);
     expect((await request(admin, "DELETE", `/teams/${teamId}/profiles/${profile.body.id}`)).status).toBe(409);
     expect(responses.join("\n")).not.toContain(CANARY);

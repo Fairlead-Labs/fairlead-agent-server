@@ -34,7 +34,6 @@ export function newAgent(teamId: string, overrides: Partial<Agent> = {}): Agent 
     description: "",
     ownerUserId: null,
     profileId: null,
-    askOwners: true,
     limits: { ...DEFAULT_LIMITS },
     playbook: null,
     defaultOwnerUserIds: [],

@@ -212,7 +212,6 @@ const agentView = (a: Agent) => ({
   personal: a.ownerUserId !== null,
   ownerUserId: a.ownerUserId,
   profileId: a.profileId,
-  askOwners: a.askOwners,
   limits: a.limits,
   playbook: a.playbook,
   defaultOwnerUserIds: a.defaultOwnerUserIds,
@@ -480,7 +479,6 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       description: "",
       ownerUserId: personal ? me(c) : null,
       profileId: null,
-      askOwners: true,
       limits: { ...DEFAULT_LIMITS },
       playbook: null,
       defaultOwnerUserIds: [],
@@ -515,10 +513,6 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
         if (!profile) throw new UnknownProfileError();
       }
       changes.profileId = id as string | null;
-    }
-    if ("askOwners" in given) {
-      check(typeof given["askOwners"] === "boolean");
-      changes.askOwners = given["askOwners"] as boolean;
     }
     if ("limits" in given) changes.limits = limitsOf(given["limits"]);
     if ("playbook" in given) {
