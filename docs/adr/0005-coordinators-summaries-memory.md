@@ -1,115 +1,147 @@
-# ADR 0005: Project coordinators, the server's own summaries, and a project memory
+# ADR 0005: Coordinators per space, the server's own summaries, and a space's memory
 
-- Status: **accepted**. Built: the server's own summaries (4; owners
-  correcting them is not built yet) and progress in the API (5).
-  Coordinators, the server tools beyond `ask_person`, task services and the
-  memory (1–3, 6–10) are not built yet.
+- Status: **accepted**. Built: the server's own summaries (6; owners
+  correcting them is not built yet) and progress in the API (7). The
+  coordinator, hand-overs, side questions, the loop and cost bounds, and
+  the memory (1–5, 8–10) are not built yet.
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 
 ## Context
 
-Work outlives a model's context. A task worked over days, and a project
-coordinated over months, cannot live in one ever-growing conversation: it
-would exceed the window, and between turns the provider's cache goes cold,
-so every turn pays for the whole history again. A project also needs one
-place that knows what is going on in it, and agents keep relearning the
-same facts without a memory.
+Work outlives a model's context. A task worked over days cannot live in one
+ever-growing conversation: it would exceed the window, and between turns
+the provider's cache goes cold, so every turn pays for the whole history
+again.
+
+Work also does not sit in one project. It starts from mail, from a task, or
+from a person who simply starts a session, and one request often touches
+several projects. Sessions that pass work to each other directly each act
+as their own coordinator: two of them take up the same thing, and what one
+learned never reaches the other.
+
+Memory has two risks of its own. Content an agent read can be written into
+memory and recalled later as if it were true, so memory written without a
+person is a path for injected text. And a memory shared by every agent of
+a space shows each of them what only one agent's grants reached.
 
 ## Decision
 
-1. **A coordinator is its own session kind, one per project.** It does not
-   carry a growing conversation. Each of its runs starts fresh from a
-   **state record** the server keeps (open items, who works on what, what
-   was decided, what waits), plus what woke it. It may look things up in
-   its own history. A run ends by writing the record back. Other sessions
-   may look things up in a project's coordinator or ask it, as the
-   project's memory, for example when a task spans projects. A level above
-   projects is not built until one project's coordinator proves too
-   little.
-2. **A fixed, minimal set of server tools.** An agent never reaches the
-   server itself. The server offers a small, fixed list of tools about the
-   work only: `delegate` (start or continue a session for an agent),
-   reading a session's state, asking a coordinator, and the default
-   memory's tools. They are listed per session kind, judged by the
-   session's team and owners, and get negative tests like any way in.
-3. **Task services are optional.** Creating or finding a task for
-   delegated work is used when a team marks one of its connections as its
-   **task service**, and never needed. The coordinator's state record is
-   the place of record either way.
-4. **The server compacts.** Long work is a chain of short runs, each
+1. **One coordinator per space, switched on per space.** A coordinator is
+   its own session kind, at most one per space (a team, or a user's
+   personal space). It is off until the space's admins switch it on and
+   pick its model profile. It holds no credential at any service: it reads
+   the space's work and delegates, and agents act under their own grants.
+   Each of its runs starts fresh from its records and what woke it, and
+   ends by writing the records back.
+2. **A record per origin.** An origin is what started a piece of work: an
+   object at a service that a trigger names (a mail thread, a task), or a
+   session a person started. The coordinator keeps one record per origin:
+   open items with their agent, session and status; decisions with their
+   reasons; what waits on whom; and what was already sent. A later trigger
+   or message for the same origin continues its record. People read the
+   records; only the coordinator writes them.
+3. **Sessions hand over; only the coordinator delegates.** An agent has no
+   `delegate`. It calls the server tool `hand_over` with what it needs and
+   why, and its run waits. The coordinator reads every open record of its
+   space, then joins existing work, starts or continues a session for an
+   agent that holds the grants, or answers from its records and the memory.
+   A hand-over passes references to objects, never their content: the
+   receiving agent reaches them under its own grants.
+4. **Information, cheapest first.** The coordinator asks, in order:
+   - its own records and the memory, at no model cost;
+   - an **active** session, by a side question: a separate model call on
+     that session's cached context, whose answer is never added to the
+     session's transcript;
+   - a stale session's latest summary, which every run leaves for pickup
+     (decision 6).
+
+   A session that is not active is never asked. An answer reaches another
+   session only when that session's agent holds the connections the
+   answering session used; otherwise the coordinator says only that the
+   work is in hand.
+5. **Bounds on loops and cost.** An item is never handed to an agent that
+   held it within a set window: the server refuses the hand-over, stops the
+   run, tells the owners, and announces a content-free event (space, time,
+   number of hand-overs) to the host. A space's coordinator has a monthly
+   cap of runs; at the cap a hand-over is answered "do it yourself or ask
+   your owners". The coordinator's model calls are charged to the space's
+   credit and marked as the coordinator's, so a host can count them apart.
+6. **The server compacts.** Long work is a chain of short runs, each
    starting from the last summary, and shown to people as one session.
    The server writes the summaries itself (not a provider's compaction,
    whose result is opaque or bound to one vendor), keeps them sealed with
    the team's key, tied to the session and its task, and lets the
-   session's owners read and correct them. No copy goes to a task: a
-   connected task service gets the task's usual status changes only.
-   Every object a summary relies on is re-checked before a run continues
-   from it.
-5. **Progress is in the API.** A session's state, its current run's state
+   session's owners read and correct them. No copy goes to a task. Every
+   object a summary relies on is re-checked before a run continues from
+   it.
+7. **Progress is in the API.** A session's state, its current run's state
    and its latest summary are readable through the API by whoever may read
    the session, so a client can show that work moves on.
-6. **One memory for now: the project's, kept by its coordinator.** Only
-   the coordinator writes it, from what reaches it: its sessions'
-   summaries, tasks and answers. Every agent working on the project may
-   read it; none writes to it directly. It is separate from the
-   coordinator's state record, which is working state. Each run of an
-   agent on the project recalls from it at the start.
-7. **What the coordinator takes in is a setting on the project:** *save
-   from team agents* and *save from personal agents*, each `always`,
-   `approval` (a person confirms the entry) or `never`, starting at
-   `always` and `approval`. A personal agent may be set stricter than its
-   project's value, never looser. Since only the project memory exists,
-   this is the one gate for content from a person's private sources
-   reaching the project.
-8. **A default memory in the server, replaceable behind a small tool
-   contract** (`recall` for the project's agents; `remember` and `forget`
-   for its coordinator; perhaps `list`). The server implements it itself,
-   in its own tables with row-level security, as part of its fixed tool
-   list. A team may mark one of its connections as its **memory**, which
-   then replaces it. A memory server that does not follow the contract
-   still works through the playbook, without the recall at the start of a
-   run.
-9. **Designed for more kinds, built for one.** Every entry, tool call and
-   API route names its memory's kind and owner (`project` and the
-   project's id today), so a team, agent or personal memory can be added
-   later without changing the contract or the API's shape.
+8. **One memory per space, and nothing enters it without a person.** No
+   agent, the coordinator included, writes memory. When a session ends,
+   the server proposes what its work would change: entries new, changed
+   and dropped. The session's owners save, edit or discard each one; what
+   is not answered in 7 days is dropped. Every entry names its sources (the
+   connection and the objects it came from) and the origin it was learned
+   in. Each run recalls from the memory at its start, and agents may
+   `recall` again; an entry is recalled only by an agent that may still
+   reach its sources, checked at the source's service. People read and
+   delete entries. A personal space's memory is its user's alone.
+9. **A default memory in the server, replaceable behind a small contract**
+   (`recall` for agents; confirmed changes written by the server). The
+   server implements it in its own tables with row-level security. A team
+   may mark one of its connections as its **memory**, which then receives
+   the confirmed changes and answers `recall` instead.
 10. **The same rules for every memory:** each entry records its source;
-    recalled entries come back in the untrusted envelope; people can read,
-    correct and delete every entry; nothing crosses teams.
+    recalled entries come back in the untrusted envelope; people can read
+    and delete every entry; nothing crosses spaces.
 
 ## Rejected
 
+- **A coordinator per project:** work outside projects (mail, a person's
+  own request, work across projects) has no coordinator, and work on the
+  same thing in two projects is never matched.
+- **One coordinator over a team's agents and its members' personal
+  agents:** to plan their work it would read what personal agents read
+  from their users' private sources, and carry it into the team's records.
+- **Agents delegating to each other directly:** each session becomes its
+  own coordinator; duplicate work and missed information follow.
+- **Workstreams as a grouping of their own:** a second concept beside
+  projects, named by an agent; a record per origin covers what starts
+  work.
+- **Asking a session that is not active:** its cache is cold, so the
+  question pays for its whole context again; its summary answers for less.
 - **A coordinator as a long conversation with provider compaction:**
   context grows without end, the cache is cold at most wake-ups, and the
   compacted state is opaque or tied to one provider.
-- **A coordinator as an ordinary session with a delegating playbook:** it
-  gives the coordinator no state record and no way for others to ask it.
 - **Summaries kept on the task as well:** a second copy to keep in step,
   visible to the whole project although a summary may draw on private
   sources, and editable there by anyone, so untrusted input to the next
   run.
-- **Memory only as an outside service, with a reference service shipped
-  beside the server:** one more thing for every installation to run, for
-  the same limits as a built-in one.
-- **Agents writing to the project memory directly:** many writers, each
-  with its own view of what is worth keeping, and no single place to
-  apply the intake setting.
-- **A memory per agent, team or person now:** most sessions belong to a
-  project, and every further kind adds scopes, settings and leak paths
-  before anyone has needed it. The contract and API leave room for them.
+- **The coordinator, or any agent, writing memory:** content an agent read
+  would become memory without a person ever seeing it.
+- **A memory per project only:** the same fact is learned again in every
+  project.
+- **A space's memory open to every agent of the space:** an agent would
+  recall what it was never granted.
+- **Memory stored in model weights:** an entry can be neither cited,
+  deleted nor hidden from an agent that lost its source.
+- **Memory only as an outside service:** one more thing for every
+  installation to run, for the same limits as a built-in one.
 - **A private memory inside the harness:** it would skip the sources'
   permission checks, and outside agents could not use it.
-- **No memory until coordinators are in use:** agents would keep relearning
-  the same facts, and the contract is small enough to fix now.
 
 ## Consequences
 
-- Only a memory that knows the sources' grants can hide an entry whose
-  source the agent lost. The built-in memory cannot, since the server
-  does not know a service's grants, and its documentation says so; the
-  intake setting and people's review are its guard.
-- The server gains tools of its own; each needs a negative test that it
-  reaches nothing beyond the work.
-- The state record, the summaries and the progress read need tables and
-  API routes, specified when their block starts.
+- Recall checks each entry's sources at their service, so a service the
+  memory relies on needs a check "may this agent read this object?". The
+  host connection offers one; a team's own connection without one makes
+  its entries recalled by no agent but the one that read them.
+- The server gains tools of its own (`hand_over` for agents; delegating,
+  side questions and the records for the coordinator; `recall`); each
+  needs a negative test that it reaches nothing beyond the work.
+- Every memory change waits for a person, so memory grows only as fast as
+  people confirm it.
+- The records, the summaries, the proposals and the progress read need
+  tables and API routes, specified in requirement 0005.
