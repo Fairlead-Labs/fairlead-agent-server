@@ -81,8 +81,11 @@ export interface TeamAgentStore {
   findProfile(id: string): Promise<Profile | undefined>;
   insertProfile(profile: Profile): Promise<void>;
   updateProfile(id: string, version: number, changes: ProfileChanges): Promise<Profile | undefined>;
-  /** `in-use` while an agent names it. */
-  deleteProfile(id: string): Promise<"deleted" | "in-use" | "not-found">;
+  /**
+   * `in-use` while an agent names it; `coordinator` while the space's coordinator is on with it. The coordinator off, it is
+   * left without a profile (requirement 0005).
+   */
+  deleteProfile(id: string): Promise<"deleted" | "in-use" | "coordinator" | "not-found">;
 }
 
 export type AgentStore = TeamScoped<TeamAgentStore>;
@@ -290,11 +293,21 @@ class PostgresTeamAgents implements TeamAgentStore {
   async deleteProfile(id: string) {
     if (!UUID.test(id)) return "not-found" as const;
     try {
-      const { rows } = await this.tx((tx) => tx.query("DELETE FROM profiles WHERE team_id = $1 AND id = $2 RETURNING id", [this.teamId, id]));
+      const { rows } = await this.tx(async (tx) => {
+        await tx.query(
+          `UPDATE agents SET profile_id = NULL, updated_at = now(), version = version + 1
+            WHERE team_id = $1 AND profile_id = $2 AND kind = 'coordinator' AND NOT EXISTS (SELECT 1 FROM coordinators c WHERE c.team_id = $1 AND c.enabled)`,
+          [this.teamId, id],
+        );
+        return tx.query("DELETE FROM profiles WHERE team_id = $1 AND id = $2 RETURNING id", [this.teamId, id]);
+      });
       return rows.length === 1 ? ("deleted" as const) : ("not-found" as const);
     } catch (error) {
-      if (code(error) === "23503") return "in-use" as const;
-      throw error;
+      if (code(error) !== "23503") throw error;
+      const { rows } = await this.tx((tx) =>
+        tx.query("SELECT 1 FROM agents a JOIN coordinators c ON c.team_id = a.team_id AND c.agent_id = a.id WHERE a.team_id = $1 AND a.profile_id = $2 AND c.enabled", [this.teamId, id]),
+      );
+      return rows.length > 0 ? ("coordinator" as const) : ("in-use" as const);
     }
   }
 }

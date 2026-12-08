@@ -260,6 +260,7 @@ export function createRunner(deps: RunnerDependencies) {
     const hold = await agentHold(agent, deps.directory);
     const stop = async (state: "cancelled" | "queued", reason: string) => {
       await runs.updateRun(claimed.id, claimed.version, state === "queued" ? { state, sliceStartedAt: null } : { state, endedAt: now().toISOString(), stopReason: reason, sliceStartedAt: null });
+      if (state === "cancelled" && agent?.kind === "coordinator") await deps.coordination?.runEnded(teamId, claimed, { declineWaiting: true });
       return state === "queued" ? ("queued" as const) : ("cancelled" as const);
     };
     if (!session || session.state !== "open") return stop("cancelled", "session-closed");
@@ -950,7 +951,13 @@ export function createRunner(deps: RunnerDependencies) {
     private async end(state: "completed" | "failed" | "cancelled", reason: string, changes: RunChanges = {}): Promise<WorkOutcome> {
       await this.save({ ...changes, state, stopReason: reason, endedAt: now().toISOString(), sliceStartedAt: null, waitingOn: null });
       await this.runs.touchSession(this.session.id, now().toISOString());
-      if (this.coordinates) await deps.coordination?.runEnded(this.teamId, this.run);
+      if (this.coordinates) {
+        // What came meanwhile goes to its next run, as after any end that took its work (HO5); a run that ended before it
+        // took any (no profile, a retired model, switched off) would end so again: what waits is declined instead.
+        const goesOn = state === "completed" || (state === "failed" && this.transcript !== undefined);
+        await deps.coordination?.runEnded(this.teamId, this.run, { declineWaiting: !goesOn });
+        if (goesOn && (await this.runs.listTriggers(this.session.id, { undelivered: true })).length > 0) await this.queueNext("trigger");
+      }
       this.announce({ type: "run.ended", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state, stopReason: reason });
       return state;
     }

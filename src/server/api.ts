@@ -717,6 +717,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const found = await profileOf(c);
     if (found.response) return found.response;
     const outcome = await agents.forTeam(teamOf(c)).deleteProfile(found.profile.id);
+    if (outcome === "coordinator") return c.json({ error: "The coordinator uses this profile: switch it off first" }, 409);
     return outcome === "in-use" ? c.json({ error: "An agent uses this profile" }, 409) : c.body(null, 204);
   });
 
@@ -884,13 +885,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   // ---- sessions
 
   /**
-   * Whether a session is hidden from this reader: under `personalSessions: owner` a personal agent's
-   * sessions are its owner's alone (requirement 0004, *Session settings*). `owners` caches the agents' owners.
+   * Whether a session is hidden from this reader: the coordinator's from everyone, as an unknown id (requirement 0005, CO5:
+   * its records are the view of its work, and switching it off stops it); under `personalSessions: owner` a personal agent's
+   * sessions are its owner's alone (requirement 0004, *Session settings*). `seen` caches the agents.
    */
-  const hidden = async (teamId: string, session: Session, viewer: string, settings: EffectiveSessionSettings, owners = new Map<string, string | null>()) => {
+  const hidden = async (teamId: string, session: Session, viewer: string, settings: EffectiveSessionSettings, seen = new Map<string, Agent | undefined>()) => {
+    if (!seen.has(session.agentId)) seen.set(session.agentId, await agents.forTeam(teamId).findAgent(session.agentId));
+    const agent = seen.get(session.agentId);
+    if (agent?.kind === "coordinator") return true;
     if (settings.personalSessions !== "owner") return false;
-    if (!owners.has(session.agentId)) owners.set(session.agentId, (await agents.forTeam(teamId).findAgent(session.agentId))?.ownerUserId ?? null);
-    const owner = owners.get(session.agentId)!;
+    const owner = agent?.ownerUserId ?? null;
     return owner !== null && owner !== viewer;
   };
 
@@ -1079,7 +1083,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   // ---- the coordinator (requirement 0005): its setting, by the space's admins; its records, read only
 
   /** Whether the reader may read a record: an admin every one; a member one none of whose origin's sessions is hidden from them. */
-  const readsRecord = async (c: Context<Env>, role: string, record: CoordinationRecord, settings: EffectiveSessionSettings, owners = new Map<string, string | null>()) => {
+  const readsRecord = async (c: Context<Env>, role: string, record: CoordinationRecord, settings: EffectiveSessionSettings, owners = new Map<string, Agent | undefined>()) => {
     if (role === "admin") return true;
     for (const session of await store.forTeam(teamOf(c)).listSessions({ origin: record.origin })) if (await hidden(teamOf(c), session, me(c), settings, owners)) return false;
     return true;
@@ -1112,7 +1116,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.coordination || !role) return notFound(c, "Team not found");
     const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
-    const owners = new Map<string, string | null>();
+    const owners = new Map<string, Agent | undefined>();
     const records = [];
     for (const record of await deps.coordination.store.forTeam(teamOf(c)).listRecords())
       if (await readsRecord(c, role, record, settings, owners)) records.push(await deps.coordination.recordView(teamOf(c), record));
@@ -1153,7 +1157,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
     const runs = store.forTeam(teamOf(c));
     const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
-    const owners = new Map<string, string | null>();
+    const owners = new Map<string, Agent | undefined>();
     const mine: Question[] = [];
     for (const q of await runs.listQuestions({ state: "open" })) {
       const session = await runs.findSession(q.sessionId);

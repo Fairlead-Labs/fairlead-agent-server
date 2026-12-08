@@ -88,7 +88,7 @@ export interface Activity {
 /** A person's latest action in a session. */
 export type LatestActivity = Pick<Activity, "userId" | "kind" | "at">;
 
-/** The list's query (requirement 0004, *The sessions list*): every filter optional; `viewer` is who reads, `hidePersonal` whether others' personal agents' sessions are left out. */
+/** The list's query (requirement 0004, *The sessions list*): every filter optional; `viewer` is who reads, `hidePersonal` whether others' personal agents' sessions are left out. The coordinator's sessions are never listed (requirement 0005, CO5). */
 export interface SessionPageQuery {
   viewer: string;
   hidePersonal: boolean;
@@ -696,7 +696,7 @@ class PostgresTeamRunStore implements TeamRunStore {
           FROM sessions s
           JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
           LEFT JOIN runs r ON r.team_id = s.team_id AND r.session_id = s.id AND r.state IN ('queued', 'working', 'input_required', 'auth_required')
-         WHERE s.team_id = $1)`;
+         WHERE s.team_id = $1 AND a.kind = 'agent')`;
     const values: unknown[] = [this.teamId, query.hidePersonal, query.viewer];
     const where = [readable];
     const add = (sql: (n: string) => string, value: unknown) => {

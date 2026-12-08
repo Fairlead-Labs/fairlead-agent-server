@@ -16,8 +16,8 @@ export interface RecordedRequest {
   problem?: string;
 }
 
-/** An answer: a status with headers and a body. */
-export type Reply = { readonly status?: number; readonly headers?: Record<string, string>; readonly body: unknown };
+/** An answer: a status with headers and a body; with `after`, sent once that settles (a slow provider, for a test to act meanwhile). */
+export type Reply = { readonly status?: number; readonly headers?: Record<string, string>; readonly body: unknown; readonly after?: Promise<unknown> };
 /** A scripted answer: a `Reply` (a numeric `status` and a `body`), any other object a 200's body, or a function of the request. */
 export type Script = object | ((request: RecordedRequest) => Reply);
 
@@ -72,8 +72,10 @@ export async function startFakeHttp(route: (method: string, url: string) => stri
         recorded.problem ??= String(error);
         reply = { status: 500, body: { error: { type: "api_error", message: "the fake failed" } } };
       }
-      outgoing.writeHead(reply.status ?? 200, { "content-type": "application/json", ...reply.headers });
-      outgoing.end(JSON.stringify(reply.body));
+      void Promise.resolve(reply.after).finally(() => {
+        outgoing.writeHead(reply.status ?? 200, { "content-type": "application/json", ...reply.headers });
+        outgoing.end(JSON.stringify(reply.body));
+      });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

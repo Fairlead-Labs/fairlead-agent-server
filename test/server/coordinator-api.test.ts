@@ -8,7 +8,8 @@ import { createOidcVerifier } from "../../src/server/oidc.js";
 import { hostTokenSender } from "../../src/server/senders.js";
 import { DEFAULT_SESSION_SETTINGS } from "../../src/session-settings.js";
 import { startFakeOidcIssuer, type FakeOidcIssuer } from "../../src/testing/index.js";
-import { HOST_TOKEN, startWorld, type World } from "../support/world.js";
+import { HAND_OVER } from "../../src/index.js";
+import { call, HOST_TOKEN, startWorld, type World } from "../support/world.js";
 
 /**
  * The coordinator through the API (requirement 0005, CO1, CO4, LP2): a
@@ -150,6 +151,34 @@ describe("the coordinator's setting (requirement 0005)", () => {
     expect(trigger.status).toBe(404);
     expect(await w.store.forTeam(teamId).listSessions({ agentId: coordinatorId })).toEqual([]);
   });
+
+  it("CO1: the first setting makes the coordinator in one write; two first settings at once are both answered and make one", async () => {
+    const { teamId, admin, profileId } = await team();
+    const all = await Promise.allSettled([w.coordination.configure(teamId, { enabled: true, profileId }), w.coordination.configure(teamId, { runsPerMonth: 40 })]);
+    expect(all.map((r) => (r.status === "rejected" ? String(r.reason) : r.status))).toEqual(["fulfilled", "fulfilled"]);
+    const count = async (sql: string) => (await inTeam(w.db, teamId, (tx) => tx.query<{ n: number }>(sql))).rows[0]!.n;
+    expect(await count("SELECT count(*)::int AS n FROM agents WHERE kind = 'coordinator'")).toBe(1);
+    expect(await count("SELECT count(*)::int AS n FROM coordinators")).toBe(1);
+    expect((await request(admin, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: true, profileId, runsPerMonth: 40 });
+  });
+
+  it("the coordinator's profile: deleted while the coordinator is off, which is left without one; refused naming the coordinator while it is on", async () => {
+    const { teamId, admin, profileId } = await team();
+    const own = (await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Coordination", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
+    expect((await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true, profileId: own })).status).toBe(200);
+    expect(await request(admin, "DELETE", `/teams/${teamId}/profiles/${own}`)).toEqual({ status: 409, body: { error: "The coordinator uses this profile: switch it off first" } });
+    expect(await w.agents.forTeam(teamId).findProfile(own)).toBeDefined();
+
+    // Negative: off, on a profile an agent uses too: refused for the agent, and the coordinator keeps it.
+    await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: false, profileId });
+    expect(await request(admin, "DELETE", `/teams/${teamId}/profiles/${profileId}`)).toEqual({ status: 409, body: { error: "An agent uses this profile" } });
+    expect((await request(admin, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: false, profileId });
+
+    await request(admin, "PUT", `/teams/${teamId}/coordinator`, { profileId: own });
+    expect((await request(admin, "DELETE", `/teams/${teamId}/profiles/${own}`)).status).toBe(204);
+    expect((await request(admin, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: false, profileId: null });
+    expect((await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true })).status, "on without a profile").toBe(400);
+  });
 });
 
 describe("records (requirement 0005)", () => {
@@ -185,5 +214,50 @@ describe("records (requirement 0005)", () => {
     expect((await request(other.admin, "GET", `/teams/${other.teamId}/coordinator/records/${open.id}`)).status).toBe(404);
     expect((await request(other.admin, "GET", `/teams/${other.teamId}/coordinator/records`)).body.records).toEqual([]);
     expect((await request(other.admin, "GET", `/teams/${teamId}/coordinator/records`)).status).toBe(404);
+  });
+});
+
+describe("the coordinator's sessions (requirement 0005, CO5)", () => {
+  it("negative (CO5): the coordinator's sessions and runs are in no session or run route, for a member or an admin: 404 as for an unknown id, never listed or counted", async () => {
+    for (const { id } of await w.directory.allTeams())
+      for (const run of await w.store.forTeam(id).listRuns({ states: ["queued", "working", "input_required", "auth_required"] })) await w.work.stopRun(id, run.id);
+    const { teamId, admin, member, profileId, agentId } = await team();
+    const coordinatorId = (await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true, profileId })).body.agentId as string;
+    const clerk = await w.work.receive({ teamId, agentId, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "{}" });
+    w.anthropic.reset();
+    w.anthropic.script(call(HAND_OVER, { need: "Book invoice 7", why: "No ledger grant" }));
+    await w.tick();
+    const [session] = await w.store.forTeam(teamId).listSessions({ agentId: coordinatorId });
+    const [run] = await w.store.forTeam(teamId).listRuns({ agentId: coordinatorId });
+    expect(session).toBeDefined();
+    expect(run).toMatchObject({ state: "queued" });
+
+    const sessionPath = `/teams/${teamId}/sessions/${session!.id}`;
+    for (const who of [admin, member]) {
+      const routes: [string, string, unknown?][] = [
+        ["GET", sessionPath],
+        ["GET", `${sessionPath}/history`],
+        ["POST", `${sessionPath}/messages`, { message: "Hello" }],
+        ["PATCH", sessionPath, { version: session!.version, ownerUserIds: [who.id] }],
+        ["POST", `${sessionPath}/close`],
+        ["POST", `/teams/${teamId}/runs/${run!.id}/stop`],
+      ];
+      for (const [method, path, body] of routes)
+        expect(await request(who, method, path, body), `${method} ${path}`).toEqual({ status: 404, body: { error: path.includes("/runs/") ? "Run not found" : "Session not found" } });
+      for (const query of ["", "?state=all", `?agentId=${coordinatorId}`, "?assignee=none", "?status=queued"]) {
+        const page = (await request(who, "GET", `/teams/${teamId}/sessions${query}`)).body;
+        expect(page.sessions.map((s: { agentId: string }) => s.agentId), query).not.toContain(coordinatorId);
+        expect(page.counts.open, query).toBe(1);
+      }
+      expect((await request(who, "GET", `/teams/${teamId}/sessions?agentId=${coordinatorId}&state=all`)).body.total).toBe(0);
+      expect((await request(who, "GET", `/teams/${teamId}/sessions/${clerk.sessionId}`)).status, "an agent's own session is read").toBe(200);
+    }
+    // Nothing changed: its session open, its run queued, the hand-over open; switching it off is the way to stop it.
+    expect(await w.store.forTeam(teamId).findSession(session!.id)).toMatchObject({ state: "open" });
+    expect(await w.store.forTeam(teamId).findRun(run!.id)).toMatchObject({ state: "queued" });
+    expect((await w.coordination.store.forTeam(teamId).listHandOvers())[0]).toMatchObject({ outcome: null });
+    await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: false });
+    expect(await w.store.forTeam(teamId).findRun(run!.id)).toMatchObject({ state: "cancelled" });
+    expect((await w.coordination.store.forTeam(teamId).listHandOvers())[0]).toMatchObject({ outcome: "declined" });
   });
 });
