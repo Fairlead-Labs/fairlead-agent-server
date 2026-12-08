@@ -493,7 +493,7 @@ describe("the summary while waiting (requirement 0001)", () => {
     expect(run).toMatchObject({ state: "input_required", cacheUntil: null });
     expect(await open(teamId, "summary", run.summary)).toBe("Waiting for which invoice.");
     const summaryRequest = w.anthropic.requests.at(-1)!.body;
-    expect(summaryRequest.tool_choice).toEqual({ type: "none" });
+    expect(summaryRequest.tool_choice, "no tool_choice: a changed one loses the messages cache").toBeUndefined();
     const [question] = await w.store.forTeam(teamId).listQuestions({ state: "open" });
     await w.work.answer(teamId, question!.id, member, "Number 7");
     w.anthropic.script(say("Done."), say("Summary."));

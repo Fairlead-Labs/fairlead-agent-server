@@ -80,7 +80,8 @@
      enforced per call, so a summary can cost quality but never safety.
 6. **A summary before the cache goes cold, and a version check on resume.**
    - Shortly before the cache window a run paid for closes, a parked run
-     with no decision makes one model call without tools that reads the
+     with no decision makes one model call (its tools declared, no
+     `tool_choice`, its text the summary) that reads the
      conversation at the cache price and writes a summary, where the
      conversation is long enough for that to pay.
    - For every object a tool answered about, the run keeps an id and a
