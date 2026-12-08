@@ -46,6 +46,8 @@ export interface TriggerInput {
   projectId?: string | null;
   projectName?: string | null;
   taskId?: string | null;
+  /** What the work is about (requirement 0005, CO3): opaque, 1–200 printable characters; kept on the trigger and on a session it starts. */
+  origin?: string;
 }
 
 const EVENT = /^[\x21-\x7e]{1,200}$/;
@@ -148,6 +150,7 @@ export function createWork({
      */
     async receive(input: TriggerInput): Promise<{ sessionId: string; triggerId: string; duplicate: boolean; queued: boolean }> {
       if (!EVENT.test(input.event) || !EVENT.test(input.reference) || Buffer.byteLength(input.body) > MAX_BODY) throw new WorkError("invalid");
+      if (input.origin !== undefined && !EVENT.test(input.origin)) throw new WorkError("invalid");
       if (input.dueOn !== undefined && (!DAY.test(input.dueOn) || Number.isNaN(Date.parse(input.dueOn)))) throw new WorkError("invalid");
       const labels = labelsOf(input);
       if (input.actorUserId !== undefined) await members(input.teamId, [input.actorUserId]);
@@ -170,8 +173,9 @@ export function createWork({
         if (session.state !== "open") throw new WorkError("closed");
       } else {
         const stamp = at();
+        const id = randomUUID();
         session = {
-          id: randomUUID(),
+          id,
           teamId: input.teamId,
           agentId: agent!.id,
           state: "open",
@@ -187,6 +191,7 @@ export function createWork({
           projectId: labels.projectId ?? null,
           projectName: labels.projectName ?? null,
           taskId: labels.taskId ?? null,
+          origin: input.origin ?? id,
           version: 1,
         };
         // ponytail: two first sends of one reference at once may leave an empty session, closed as idle after 7 days.
@@ -206,6 +211,7 @@ export function createWork({
         body: await sealer.seal(input.teamId, "trigger", input.body),
         receivedAt: at(),
         runId: null,
+        origin: input.origin ?? null,
       };
       const stored = await runs.insertTrigger(trigger);
       if (stored.stored === "exists")

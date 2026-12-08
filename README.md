@@ -53,8 +53,9 @@ runtime and Postgres, no particular cloud.
 
 ## Not built yet
 
-- **Coordinators** per space, hand-overs and a space's memory
-  ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)).
+- **Coordinators** per space, their records, hand-overs and a space's
+  memory ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md));
+  triggers and sessions already carry an `origin`.
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
   outbox for webhook events.

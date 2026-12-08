@@ -1,8 +1,9 @@
 # Requirement 0005: Coordinators and a space's memory
 
 - Status: **specified, not built** (summaries and progress are built,
-  [requirement 0001](0001-runs.md)). The criteria below name the tests
-  they will have.
+  [requirement 0001](0001-runs.md); so is CO3's first half, a trigger's
+  and a session's `origin`, [requirement 0004](0004-agents-sessions-connections.md),
+  *Work intake*). The criteria below name the tests they will have.
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md).
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,

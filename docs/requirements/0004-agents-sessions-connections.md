@@ -260,7 +260,7 @@
   `400`.
 - **Answer:** `{ sessions, nextCursor, total, counts: { open, waiting } }`,
   by last activity, newest first. Each item is the session with its
-  labels, `status`, its current `run` (the open one, else the newest),
+  labels, its `origin`, `status`, its current `run` (the open one, else the newest),
   `active` and `activeCount`. `total` counts every match; `counts` every
   open session the caller reads, and those waiting on a person (`answer`,
   `approval`, `signin`).
@@ -277,7 +277,8 @@
   reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
   actorUserId?, title?, projectId?, projectName?, taskId?, origin? }`
   (`origin`: what the work is about, for the coordinator's records,
-  [requirement 0005](0005-coordinators-and-memory.md))
+  [requirement 0005](0005-coordinators-and-memory.md); opaque, 1 to 200
+  printable characters without spaces, else `400` and nothing starts)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
   `queued` is true while the session's run waits for a free session (the
@@ -288,6 +289,10 @@
   characters) are labels for listing: the latest trigger naming one sets
   it on the session, null clears it, a malformed one is `400`. They are
   shown in the session and the list, and never sent to the model.
+- **Origin.** A trigger keeps the `origin` it names. A session it starts
+  takes that origin, else its own id is its origin; a later trigger
+  naming another changes the session's no more. The session and the list
+  answer it as `origin`.
 - **Who may send.** The installation's host, for any team
   ([ADR 0006](../adr/0006-the-host.md)). A credential per team for other
   senders is a later adapter of the same port. People start and continue
