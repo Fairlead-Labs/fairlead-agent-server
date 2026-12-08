@@ -368,6 +368,22 @@ describe("loops and cost (requirement 0005)", () => {
     expect((await lastRun(teamId, bookerSession)).stopReason).not.toBe("loop");
   });
 
+  for (const references of [[], [ref("invoice:7")]]) {
+    it(`negative (LP1): the work is never delegated back to the agent that handed it over (${references.length} references): a tool error, nothing started, no loop declared`, async () => {
+      const { teamId, clerk } = await coordinated();
+      const { sessionId, handOver: open } = await handOver(teamId, clerk.id, references);
+      w.events.splice(0);
+      plan("the coordinator", call("delegate", { handOverId: open.id, agentId: clerk.id }), say("Waiting."));
+      await w.tick();
+      expect(lastSentTo("the coordinator")).toContain("Clerk handed this over: choose another agent, or decline.");
+      // Not delegated: the run ending without an answer declines it (CO5), never a start into Clerk's own session.
+      expect(await w.coordination.store.forTeam(teamId).findHandOver(open.id)).toMatchObject({ outcome: "declined", toAgentId: null, toSessionId: null });
+      expect(w.events.filter((e) => e.type === "coordinator.loop")).toEqual([]);
+      expect((await lastRun(teamId, sessionId)).stopReason).not.toBe("loop");
+      expect(await w.store.forTeam(teamId).listSessions({ agentId: clerk.id })).toHaveLength(1);
+    });
+  }
+
   it("LP2: at the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent once; the next month starts at 0", async () => {
     const { teamId, clerk } = await coordinated({ runsPerMonth: 1 });
     const first = await handOver(teamId, clerk.id);
