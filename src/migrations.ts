@@ -512,6 +512,79 @@ const SESSION_ORIGIN = [
   `CREATE INDEX sessions_origin ON sessions (team_id, origin)`,
 ];
 
+/**
+ * The coordinator (requirement 0005, ADR 0005): an agent row of its own
+ * kind, at most one per space, so its sessions, runs and usage keep their
+ * keys; its setting (on, its run cap, the month its cap was announced);
+ * a record per origin, sealed; the hand-overs, their need and why and the
+ * answer sealed, their references kept as ids; triggers the coordination
+ * sends; questions of kind `loop`. The host's views never list the
+ * coordinator or its runs: it signs in nowhere.
+ */
+const COORDINATOR = [
+  `ALTER TABLE agents ADD COLUMN kind text NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'coordinator'))`,
+  `CREATE UNIQUE INDEX agents_one_coordinator ON agents (team_id) WHERE kind = 'coordinator'`,
+  `CREATE TABLE coordinators (
+        team_id        text PRIMARY KEY,
+        agent_id       uuid NOT NULL,
+        enabled        boolean NOT NULL,
+        runs_per_month integer NOT NULL CHECK (runs_per_month BETWEEN 1 AND 10000),
+        capped_month   text CHECK (capped_month ~ '^[0-9]{4}-[0-9]{2}$'),
+        updated_at     timestamptz NOT NULL,
+        version        integer NOT NULL CHECK (version >= 1),
+        FOREIGN KEY (team_id, agent_id) REFERENCES agents (team_id, id)
+      )`,
+  ...rls("coordinators"),
+  `CREATE TABLE coordination_records (
+        id         uuid PRIMARY KEY,
+        team_id    text NOT NULL,
+        origin     text NOT NULL CHECK (char_length(origin) BETWEEN 1 AND 200),
+        state      text NOT NULL CHECK (state IN ('open', 'closed')),
+        doc        jsonb,
+        created_at timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL,
+        closed_at  timestamptz,
+        UNIQUE (team_id, id),
+        UNIQUE (team_id, origin)
+      )`,
+  ...rls("coordination_records"),
+  `CREATE TABLE hand_overs (
+        id             uuid PRIMARY KEY,
+        team_id        text NOT NULL,
+        record_id      uuid NOT NULL,
+        run_id         uuid NOT NULL,
+        session_id     uuid NOT NULL,
+        agent_id       uuid NOT NULL,
+        refs           jsonb NOT NULL,
+        body           jsonb NOT NULL,
+        outcome        text CHECK (outcome IN ('joined', 'started', 'answered', 'declined')),
+        answer         jsonb,
+        to_agent_id    uuid,
+        to_session_id  uuid,
+        created_at     timestamptz NOT NULL,
+        answered_at    timestamptz,
+        FOREIGN KEY (team_id, record_id) REFERENCES coordination_records (team_id, id),
+        FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id),
+        CHECK ((outcome IS NULL) = (answered_at IS NULL))
+      )`,
+  `CREATE INDEX hand_overs_record ON hand_overs (team_id, record_id, created_at)`,
+  `CREATE INDEX hand_overs_created ON hand_overs (team_id, created_at)`,
+  ...rls("hand_overs"),
+  `ALTER TABLE triggers DROP CONSTRAINT triggers_sender_check`,
+  `ALTER TABLE triggers ADD CONSTRAINT triggers_sender_check CHECK (sender IN ('host', 'user', 'coordinator'))`,
+  `ALTER TABLE questions DROP CONSTRAINT questions_kind_check`,
+  `ALTER TABLE questions ADD CONSTRAINT questions_kind_check CHECK (kind IN ('agent', 'runner', 'loop'))`,
+  `CREATE OR REPLACE VIEW host_agents AS SELECT id, team_id, owner_user_id, removed_at FROM agents WHERE kind = 'agent'`,
+  `CREATE OR REPLACE VIEW host_runs AS
+        SELECT r.id, r.team_id, r.agent_id, r.state,
+               r.slice_started_at + interval '15 minutes' AS slice_ends_at,
+               (SELECT s.id FROM steps s WHERE s.run_id = r.id ORDER BY s.n DESC LIMIT 1) AS step_id,
+               r.session_id,
+               (SELECT se.origin FROM sessions se WHERE se.team_id = r.team_id AND se.id = r.session_id) AS session_origin
+          FROM runs r
+         WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.team_id = r.team_id AND a.id = r.agent_id AND a.kind = 'coordinator')`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -526,6 +599,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0011-recommended-models", statements: RECOMMENDED },
   { name: "0012-inherited-limits", statements: INHERITED_LIMITS },
   { name: "0013-session-origin", statements: SESSION_ORIGIN },
+  { name: "0014-coordinator", statements: COORDINATOR },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

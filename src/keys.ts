@@ -7,7 +7,7 @@ import { kmsDecrypt, kmsEncrypt, type CloudKmsKey } from "./google.js";
  * bytes per team, wrapped by the installation's
  * `KeyWrapper` (a key service such as Cloud KMS, or a local key) and kept
  * in `team_keys`. It seals a team's transcripts, summaries, results, model
- * API keys, triggers, questions, answers and service credentials with AES-256-GCM bound to the team and the value's purpose, so a
+ * API keys, triggers, questions, answers, service credentials, and the coordinator's records and hand-overs with AES-256-GCM bound to the team and the value's purpose, so a
  * sealed value opens only for its team and purpose.
  */
 
@@ -81,7 +81,7 @@ export interface SealedValue {
 }
 
 /** What a value is for: its AAD's last part, so a transcript never opens as a model key. */
-export type SealPurpose = "transcript" | "summary" | "result" | "model-key" | "trigger" | "question" | "answer" | "connection-credential";
+export type SealPurpose = "transcript" | "summary" | "result" | "model-key" | "trigger" | "question" | "answer" | "connection-credential" | "record" | "hand-over";
 
 /** A sealed value that does not open: another team's or purpose's, changed, or its key unavailable. Never says which. */
 export class SealError extends Error {

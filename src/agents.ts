@@ -30,6 +30,8 @@ export const LIMIT_RANGES: Record<keyof RunLimits, [number, number]> = { steps: 
 export interface Agent {
   id: string;
   teamId: string;
+  /** `coordinator`: the space's coordinator (requirement 0005), at most one, never listed, granted or given work as an agent. */
+  kind: "agent" | "coordinator";
   name: string;
   description: string;
   /** The user a personal agent belongs to; null for a team agent. */
@@ -67,8 +69,8 @@ export interface ModelChoice {
 }
 
 export interface TeamAgentStore {
-  /** Live agents (not removed), oldest first. */
-  listAgents(): Promise<Agent[]>;
+  /** Live agents (not removed), oldest first; the coordinator only when asked, then first. */
+  listAgents(query?: { coordinator?: boolean }): Promise<Agent[]>;
   /** Removed ones too. */
   findAgent(id: string): Promise<Agent | undefined>;
   insertAgent(agent: Omit<Agent, "effective">): Promise<void>;
@@ -92,7 +94,7 @@ const code = (error: unknown) => (typeof error === "object" && error !== null ? 
 const json = (value: unknown) => (value === null || value === undefined ? null : JSON.stringify(value));
 
 const AGENT_COLUMNS =
-  "id, team_id, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
+  "id, team_id, kind, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
 /** An agent's cap in force (requirement 0004, *Active sessions*): the agent's own, else the team's, else the installation's; while teams may not change it, at most the installation's. */
 export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, ${SESSION_SETTINGS.maxActiveSessions.default}) ELSE LEAST(COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int), s.default_value::int) END
     FROM (SELECT 1) one
@@ -119,6 +121,7 @@ const PROFILE_COLUMNS = "id, team_id, doc, api_key, created_at, updated_at, vers
 const agentOf = (row: Row): Agent => ({
   id: row["id"] as string,
   teamId: row["team_id"] as string,
+  kind: row["kind"] as Agent["kind"],
   name: row["name"] as string,
   description: row["description"] as string,
   ownerUserId: (row["owner_user_id"] as string | null) ?? null,
@@ -184,8 +187,9 @@ class PostgresTeamAgents implements TeamAgentStore {
     return inTeam(this.db, this.teamId, work);
   }
 
-  async listAgents() {
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND removed_at IS NULL ORDER BY created_at, id`, [this.teamId]));
+  async listAgents(query: { coordinator?: boolean } = {}) {
+    const kinds = query.coordinator ? "" : "AND kind = 'agent'";
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND removed_at IS NULL ${kinds} ORDER BY kind = 'agent', created_at, id`, [this.teamId]));
     return rows.map(agentOf);
   }
 
@@ -198,9 +202,10 @@ class PostgresTeamAgents implements TeamAgentStore {
   async insertAgent(a: Omit<Agent, "effective">) {
     try {
       await this.tx((tx) =>
-        tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, [
+        tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
           a.id,
           this.teamId,
+          a.kind,
           a.name,
           a.description,
           a.ownerUserId,

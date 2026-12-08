@@ -42,6 +42,10 @@
   changes it: its instructions, model, settings, and that it exists. What
   it may reach in a service is at most what its owner may reach; the
   service enforces that at every call.
+- **A space's coordinator** ([requirement 0005](0005-coordinators-and-memory.md))
+  is an agent of kind `coordinator`: left out of the agents list unless
+  asked with `?include=coordinator`, and every other agent route answers
+  404 for it. Every agent in the list carries its `kind`.
 - **Its owner leaving the team** disables it at once: it starts no run, and
   a working run is stopped at its next save. It stays in the team, and
   works again if its owner is invited back. Whether it is disabled is read
@@ -230,7 +234,9 @@
   - `activity`: `userId`, `action` (a kind of *Who acted*), and `event` for
     a host action;
   - `message`: a person's message, `userId`, `text`;
-  - `event`: a host trigger by its event name only, never its body;
+  - `event`: a host's or the coordinator's trigger by its event name only
+    (the coordinator's `coordinator.started`, `coordinator.joined`,
+    `hand_over`), never its body;
   - `run`: `id`, `n`, `cause`, `state`, `stopReason`, `queuedAt`,
     `endedAt`, at the time it was made;
   - `text`: the agent's own text between its calls, `runId`;
@@ -307,8 +313,10 @@
   session without owners), each with its session, agent, kind, text and
   its run's priority and due date (the trigger's), so a host can order
   them beside its own items; `POST …/questions/:id/answer` answers as the
-  caller. The host webhook hears of each new question, each answer and
-  each run that ends or waits (and of a team's credit, [requirement
+  caller. A question of kind `loop` comes from the coordinator's loop rule
+  ([requirement 0005](0005-coordinators-and-memory.md)); its answer goes to
+  the session as the caller's message. The host webhook hears of each new question, each answer and
+  each run that ends or waits (and of a team's credit and its coordinator, [requirement
   0006](0006-instance-models-and-credit.md)), by ids and kinds only: never a question's
   text or answer, which people read through the API. A webhook per team
   is a later adapter.
@@ -390,8 +398,8 @@ review.
 
 - Private sources in team sessions (the service's mark and hiding a tool
   answer from all but the owners).
-- A team's task service and memory connection, and coordinators
-  ([requirement 0005](0005-coordinators-and-memory.md)).
+- A team's task service and memory connection, and the coordinators'
+  side questions and waking ([requirement 0005](0005-coordinators-and-memory.md)).
 - Usage limits per team, agent and user.
 - Owners correcting a session's summary (they read it today).
 - Trigger senders with a credential for one team, and a webhook per team.

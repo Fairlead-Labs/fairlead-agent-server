@@ -4,7 +4,8 @@ import type { CreditEvent } from "./credit.js";
 /**
  * What the server announces (requirement 0004, *Work intake*; ADR 0006):
  * a new question for a session's owners, an answered one, a run that
- * waits, a run that ended, and a team's credit at 80 % and 100 % of a pool
+ * waits, a run that ended, a coordinator's loop declined or its run cap
+ * reached (requirement 0005), and a team's credit at 80 % and 100 % of a pool
  * or its prepaid balance low or empty (requirement 0006). Ids and kinds only, never content: a question's
  * text and its answer are read through the API by the people who may. The
  * destination is a port; the host webhook is one adapter, a webhook per
@@ -20,16 +21,21 @@ export type WorkEvent =
       sessionId: string;
       runId: string;
       questionId: string;
-      kind: "agent" | "runner";
+      /** `loop`: the coordinator's loop rule stopped the session's run (requirement 0005, LP1). */
+      kind: "agent" | "runner" | "loop";
       /** The runner's reason, for a runner question. */
       cause: string | null;
       /** Users; empty = the whole team. */
       ownerUserIds: string[];
     }
-  | { type: "question.answered"; teamId: string; agentId: string; sessionId: string; runId: string; questionId: string; kind: "agent" | "runner" }
+  | { type: "question.answered"; teamId: string; agentId: string; sessionId: string; runId: string; questionId: string; kind: "agent" | "runner" | "loop" }
   /** `queued` waiting on `credit`: its instance model's pool is used up (requirement 0006). */
   | { type: "run.waiting"; teamId: string; agentId: string; sessionId: string; runId: string; state: "input_required" | "auth_required" | "queued"; waitingOn: string }
   | { type: "run.ended"; teamId: string; agentId: string; sessionId: string; runId: string; state: "completed" | "cancelled" | "failed"; stopReason: string | null }
+  /** The coordinator's loop rule declined a hand-over (requirement 0005, LP1): the space, the time and the number of hand-overs of the item in the window, nothing else. */
+  | { type: "coordinator.loop"; teamId: string; at: string; handOvers: number }
+  /** The coordinator reached its runs for the month (requirement 0005, LP2): once per space and month. */
+  | { type: "coordinator.capped"; teamId: string; month: string }
   | CreditEvent;
 
 export interface Notifier {
@@ -66,7 +72,7 @@ export function createWebhookNotifier({
   // ponytail: in-process retries, no outbox; an event is lost when the process stops meanwhile or the host stays down.
   async function deliver(event: WorkEvent) {
     const id = `msg_${randomUUID()}`;
-    const body = JSON.stringify({ ...event, at: now().toISOString() });
+    const body = JSON.stringify({ at: now().toISOString(), ...event });
     for (let attempt = 0; ; attempt += 1) {
       try {
         const timestamp = Math.floor(now().getTime() / 1000).toString();

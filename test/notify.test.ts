@@ -53,4 +53,16 @@ describe("the host webhook (requirement 0004)", () => {
     expect(receiver.requests[0]!.headers).toMatchObject({ authorization: "Bearer id-token" });
     expect(receiver.requests[0]!.headers["webhook-signature"]).toBeUndefined();
   });
+
+  it("LP1, LP2: `coordinator.loop` carries the space, the time and the number of hand-overs; `coordinator.capped` the space and the month; nothing else", async () => {
+    receiver.requests.splice(0);
+    const notifier = createWebhookNotifier({ url: `${receiver.url}/hooks`, token: async () => "id-token", delays: [] });
+    receiver.script({ status: 200, body: {} }, { status: 200, body: {} });
+    notifier.notify({ type: "coordinator.loop", teamId: "t1", at: "2026-12-08T09:00:00.000Z", handOvers: 2 });
+    notifier.notify({ type: "coordinator.capped", teamId: "t1", month: "2026-12" });
+    await settled(2);
+    const bodies = receiver.requests.map((r) => r.body as Record<string, unknown>).sort((a, b) => String(a["type"]).localeCompare(String(b["type"])));
+    expect(bodies.map((b) => Object.keys(b).sort())).toEqual([["at", "month", "teamId", "type"], ["at", "handOvers", "teamId", "type"]]);
+    expect(bodies[1]).toMatchObject({ type: "coordinator.loop", teamId: "t1", handOvers: 2 });
+  });
 });

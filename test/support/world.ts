@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
+  createCoordination,
+  PostgresCoordinationStore,
   createModelClient,
   createRunner,
   createScheduler,
@@ -13,6 +15,7 @@ import {
   type RunTool,
   type TeamIdentity,
   type WorkEvent,
+  type Coordination,
 } from "../../src/index.js";
 import { createDirectory, type Directory } from "../../src/directory/index.js";
 import { PostgresInstanceModelStore } from "../../src/instance-models.js";
@@ -79,6 +82,8 @@ export interface World {
   events: WorkEvent[];
   runner: ReturnType<typeof createRunner>;
   work: ReturnType<typeof createWork>;
+  /** The coordinators (requirement 0005), their window 24 hours. */
+  coordination: Coordination;
   scheduler: ReturnType<typeof createScheduler>;
   /** A team with an admin, a member and an agent on a Claude profile. */
   team(overrides?: Partial<Agent>): Promise<{ teamId: string; admin: string; member: string; agent: Agent }>;
@@ -108,6 +113,8 @@ export async function startWorld(): Promise<World> {
   world.events = [];
   const notifier: Notifier = { notify: (event) => void world.events.push(event) };
   const tools = createToolHub({ host: { url: world.host.url, token: async () => HOST_TOKEN }, connections: world.connections, sealer: world.sealer, now });
+  world.work = createWork({ store: world.store, agents: world.agents, directory: world.directory, sealer: world.sealer, notifier, now });
+  world.coordination = createCoordination({ store: new PostgresCoordinationStore(db), runs: world.store, agents: world.agents, connections: world.connections, sealer: world.sealer, work: world.work, notifier, now });
   world.runner = createRunner({
     store: world.store,
     agents: world.agents,
@@ -117,10 +124,10 @@ export async function startWorld(): Promise<World> {
     identity: noIdentity,
     instance: { models: world.instanceModels, credit: world.credit, keys: new Map([["anthropic", world.anthropic.apiKey]]) },
     notifier,
+    coordination: world.coordination,
     now,
     client: (choice, context) => createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: world.anthropic.url } : choice.target, context),
   });
-  world.work = createWork({ store: world.store, agents: world.agents, directory: world.directory, sealer: world.sealer, notifier, now });
   world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, now, onError: (error) => { throw error; } });
   world.tick = async () => {
     await Promise.all(await world.scheduler.tick());

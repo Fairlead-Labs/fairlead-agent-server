@@ -31,6 +31,7 @@ export function newAgent(teamId: string, overrides: Partial<Agent> = {}): Agent 
   const agent: Omit<Agent, "effective"> = {
     id: randomUUID(),
     teamId,
+    kind: "agent",
     name: "Clerk",
     description: "",
     ownerUserId: null,

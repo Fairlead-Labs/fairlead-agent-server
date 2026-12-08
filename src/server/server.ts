@@ -11,6 +11,7 @@ import { createScheduler } from "../scheduler.js";
 import { PostgresRunStore } from "../store.js";
 import { createToolHub } from "../tools.js";
 import { createWork } from "../work.js";
+import { createCoordination, PostgresCoordinationStore } from "../coordinator.js";
 import type { TeamIdentity } from "../model/index.js";
 import { PostgresInstanceModelStore, type InstanceIdentity } from "../instance-models.js";
 import { PostgresCreditStore } from "../credit.js";
@@ -57,6 +58,8 @@ export interface ServerOptions {
   instanceModelKeys?: ReadonlyMap<string, string>;
   /** The installation's own cloud identity, for an instance model on Vertex AI; none by default. */
   instanceIdentity?: InstanceIdentity;
+  /** The coordinator's loop window in hours (requirement 0005, LP1); default 24. */
+  coordinatorLoopHours?: number;
   /** The model client for a run; default the adapters over `fetch`. */
   client?: RunnerDependencies["client"];
   now?: () => Date;
@@ -92,8 +95,12 @@ export function createServer(options: ServerOptions): AgentServer {
   const instanceKeys = options.instanceModelKeys ?? new Map<string, string>();
   const credit = new PostgresCreditStore(db);
   const instance = { models: instanceModels, credit, keys: instanceKeys, ...(options.instanceIdentity ? { identity: options.instanceIdentity } : {}) };
-  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, now, ...(options.client ? { client: options.client } : {}) });
   const work = createWork({ store, agents, directory, sealer, notifier, now });
+  const coordination = createCoordination({
+    store: new PostgresCoordinationStore(db), runs: store, agents, connections, sealer, work, notifier, now,
+    ...(options.coordinatorLoopHours !== undefined ? { loopHours: options.coordinatorLoopHours } : {}),
+  });
+  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, now, ...(options.client ? { client: options.client } : {}) });
   const scheduler = createScheduler({ store, agents, directory, runner, credit, now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
@@ -102,7 +109,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),

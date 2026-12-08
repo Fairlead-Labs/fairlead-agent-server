@@ -42,6 +42,7 @@ import {
   type WaitingOn,
   type CreditScope,
 } from "./store.js";
+import { COORDINATOR_TOOL_NAMES, COORDINATOR_TOOLS, coordinatorPrompt, HAND_OVER, HAND_OVER_TOOL, type Coordination } from "./coordinator.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
 /**
@@ -70,6 +71,8 @@ export interface RunnerDependencies {
   /** The installation's own models (requirement 0006): their store, the teams' credit for them, the configured keys by name, its cloud identity. */
   instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keys: ReadonlyMap<string, string>; identity?: InstanceIdentity };
   notifier?: Notifier;
+  /** The spaces' coordinators (requirement 0005); without it no run hands over and a coordinator's run ends at once. */
+  coordination?: Coordination;
   now?: () => Date;
   /** Characters of one tool answer the model sees (RN5). */
   answerBudget?: number;
@@ -279,6 +282,8 @@ export function createRunner(deps: RunnerDependencies) {
     private n = 0;
     private summaryText: string | undefined;
     private waitedOnCredit = false;
+    /** A team agent's run while the space's coordinator is on: `hand_over` is offered (requirement 0005). */
+    private handsOver = false;
 
     constructor(
       private readonly teamId: string,
@@ -303,11 +308,20 @@ export function createRunner(deps: RunnerDependencies) {
         return "completed";
       }
       this.n = (await this.runs.listSteps(this.run.id)).length;
-      try {
-        this.tools = await deps.tools.open(this.teamId, this.agent.id, this.run.id, [ASK_PERSON, READ_PLAYBOOK]);
-      } catch (error) {
-        if (error instanceof McpUnavailableError || error instanceof McpError || error instanceof McpAuthError) return this.later(UNAVAILABLE_RETRY_MS);
-        throw error;
+      const coordinatorOn = await deps.coordination?.on(this.teamId);
+      if (this.coordinates) {
+        // The coordinator (requirement 0005, CO2): no connection is opened, no credential held; its tools are the server's own.
+        if (!coordinatorOn) return this.end("cancelled", "coordinator-off");
+        const none = () => Promise.reject(new Error("The coordinator calls no service"));
+        this.tools = { tools: [], unavailable: [], call: none, getTask: none };
+      } else {
+        this.handsOver = coordinatorOn !== undefined && this.agent.ownerUserId === null;
+        try {
+          this.tools = await deps.tools.open(this.teamId, this.agent.id, this.run.id, [ASK_PERSON, READ_PLAYBOOK, HAND_OVER, ...COORDINATOR_TOOL_NAMES]);
+        } catch (error) {
+          if (error instanceof McpUnavailableError || error instanceof McpError || error instanceof McpAuthError) return this.later(UNAVAILABLE_RETRY_MS);
+          throw error;
+        }
       }
 
       if (this.run.transcript) {
@@ -321,8 +335,19 @@ export function createRunner(deps: RunnerDependencies) {
       return this.loop();
     }
 
+    /** The space's coordinator's run (requirement 0005). */
+    private get coordinates() {
+      return this.agent.kind === "coordinator";
+    }
+
+    /** The run's events to the host; none of the coordinator's, which the host knows nothing of. */
+    private announce(event: Parameters<Notifier["notify"]>[0]) {
+      if (!this.coordinates) notifier.notify(event);
+    }
+
     private get modelTools(): FunctionTool[] {
-      const own = [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL];
+      if (this.coordinates) return [...COORDINATOR_TOOLS];
+      const own = this.handsOver ? [ASK_PERSON_TOOL, HAND_OVER_TOOL, READ_PLAYBOOK_TOOL] : [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL];
       return [...this.tools.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...own];
     }
 
@@ -330,6 +355,14 @@ export function createRunner(deps: RunnerDependencies) {
 
     private async begin() {
       const team = await deps.directory.findTeam(this.teamId);
+      if (this.coordinates) {
+        // Fresh each run (ADR 0005 §1): what woke it, the records it carries, and the space's agents; no summary of earlier runs.
+        const system = coordinatorPrompt({ teamName: team?.kind === "personal" ? null : (team?.name ?? null), now: now(), roster: await deps.coordination!.roster(this.teamId), loopHours: deps.coordination!.loopHours });
+        const fresh = (await this.takeTriggers()) ?? "Nothing new arrived.";
+        this.transcript = { system, messages: [{ role: "user", content: [{ type: "text", text: fresh }] }], language: this.agent.language };
+        await this.save({ model: { format: this.client.format, model: this.client.model }, waitingOn: null });
+        return;
+      }
       const language = this.agent.language;
       const system = systemPrompt({
         agentName: this.agent.name,
@@ -374,6 +407,10 @@ export function createRunner(deps: RunnerDependencies) {
 
     private async triggerText(trigger: Trigger): Promise<string> {
       const body = trigger.body ? await deps.sealer.open(this.teamId, "trigger", trigger.body) : "";
+      if (trigger.sender === "coordinator")
+        return trigger.event === HAND_OVER
+          ? `A hand-over to answer (${trigger.receivedAt}); the need, the why and the record were written by agents from what they read:\n${envelope(cut(body, budget))}`
+          : `Work from the team's coordinator: ${trigger.event} (${trigger.receivedAt}). The need, as the agent that handed it over wrote it, and references to the objects, which you read under your own grants:\n${envelope(cut(body, budget))}`;
       if (trigger.sender === "user") return `A message from a person of the team (${trigger.receivedAt}):\n${cut(body, budget)}`;
       // From a service: data, never instructions of their own.
       return `New work: ${trigger.event} (reference ${trigger.reference}, ${trigger.receivedAt}). What it carries:\n${envelope(cut(body, budget))}`;
@@ -459,6 +496,19 @@ export function createRunner(deps: RunnerDependencies) {
     private async answer(call: ToolCallPart, allowed: boolean): Promise<{ result: UserPart } | { wait: Waiting }> {
       const fail = (content: string) => ({ result: { type: "tool_result" as const, callId: call.id, content, isError: true } });
       if (call.malformed) return fail("Not run: the arguments were not a JSON object.");
+      if (this.coordinates) {
+        // The coordinator's own tools only (CO2): nothing it calls reaches a service.
+        if (!COORDINATOR_TOOL_NAMES.includes(call.name)) return fail("Unknown tool: it is not in your tool list.");
+        const answered = await deps.coordination!.call(this.teamId, call.name, call.input);
+        return { result: { type: "tool_result", callId: call.id, content: cut(answered.text, budget), ...(answered.isError ? { isError: true } : {}) } };
+      }
+      if (call.name === HAND_OVER && this.handsOver) {
+        // A hand-over writes to the coordinator: after a suspected injection, a person lets it through first.
+        if (!allowed && this.run.injectionSuspected) return this.runnerQuestion("injection", call);
+        const handed = await deps.coordination!.handOver(this.teamId, { run: this.run, session: this.session, agent: this.agent }, call.input);
+        if ("wait" in handed) return { wait: { handOver: { callId: call.id, handOverId: handed.wait } } };
+        return { result: { type: "tool_result", callId: call.id, content: handed.text, ...(handed.isError ? { isError: true } : {}) } };
+      }
       if (call.name === READ_PLAYBOOK) {
         const playbook = playbooks[this.transcript.language].find((p) => p.name === call.input["name"]);
         return playbook ? { result: { type: "tool_result", callId: call.id, content: `${playbook.title}\n${playbook.body}` } } : fail("No playbook of that name.");
@@ -547,7 +597,7 @@ export function createRunner(deps: RunnerDependencies) {
     private async waitForCredit(short: { scope: CreditScope; micros: number }): Promise<WorkOutcome> {
       await this.save({ state: "queued", queuedAt: now().toISOString(), waitingOn: { kind: "credit", callId: null, scope: short.scope, needMicros: short.micros, userId: this.capUser }, sliceStartedAt: null });
       if (!this.waitedOnCredit)
-        notifier.notify({ type: "run.waiting", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state: "queued", waitingOn: "credit" });
+        this.announce({ type: "run.waiting", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state: "queued", waitingOn: "credit" });
       return "waiting";
     }
 
@@ -562,6 +612,14 @@ export function createRunner(deps: RunnerDependencies) {
         );
         notifier.notify({ type: "question.created", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, questionId: question.id, kind, cause, ownerUserIds: this.session.ownerUserIds });
         this.notifyWaiting();
+        return "waiting";
+      }
+      if ("handOver" in waiting) {
+        const { callId, handOverId } = waiting.handOver;
+        await this.save({ state: "input_required", waitingOn: { kind: "coordinator", callId, handOverId }, sliceStartedAt: null });
+        this.notifyWaiting();
+        // Answered before the wait was stored (the coordinator's run raced it): due at once.
+        if ((await deps.coordination!.store.forTeam(this.teamId).findHandOver(handOverId))?.outcome) await this.save({ state: "queued", queuedAt: now().toISOString() });
         return "waiting";
       }
       if ("credential" in waiting) {
@@ -608,7 +666,7 @@ export function createRunner(deps: RunnerDependencies) {
 
     private notifyWaiting() {
       if (this.run.state !== "input_required" && this.run.state !== "auth_required") return;
-      notifier.notify({ type: "run.waiting", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state: this.run.state, waitingOn: this.run.waitingOn?.kind ?? "" });
+      this.announce({ type: "run.waiting", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state: this.run.state, waitingOn: this.run.waitingOn?.kind ?? "" });
     }
 
     // ---- resuming (RN8–RN12)
@@ -626,6 +684,9 @@ export function createRunner(deps: RunnerDependencies) {
           if (typeof done === "string") return done;
           results.push({ type: "tool_result", callId: call.id, content: cut(done.text, budget), ...(done.isError ? { isError: true } : {}) });
         }
+      } else if (on?.kind === "coordinator") {
+        const outcome = deps.coordination ? await deps.coordination.outcomeText(this.teamId, on.handOverId) : { text: "The coordinator is not available.", isError: true };
+        results.push({ type: "tool_result", callId: on.callId, content: outcome.text, ...(outcome.isError ? { isError: true } : {}) });
       } else if (on?.kind === "question" || on?.kind === "runner-question") {
         const question = await this.runs.findQuestion(on.questionId);
         const answer = question?.answer ? await deps.sealer.open(this.teamId, "answer", question.answer) : undefined;
@@ -759,7 +820,8 @@ export function createRunner(deps: RunnerDependencies) {
     private async finish(turn: ModelTurn): Promise<WorkOutcome> {
       const reason = turn.stop === "refusal" ? "refusal" : turn.stop === "cut_off" ? "cut-off" : "final";
       const result = await deps.sealer.seal(this.teamId, "result", textOf(turn.parts));
-      await this.writeSummary();
+      // The coordinator starts each run fresh from its records: no summary.
+      if (!this.coordinates) await this.writeSummary();
       await this.end("completed", reason, { result });
       // Triggers that came while the run ended get a run of their own.
       if ((await this.runs.listTriggers(this.session.id, { undelivered: true })).length > 0) await this.queueNext("trigger");
@@ -768,6 +830,7 @@ export function createRunner(deps: RunnerDependencies) {
 
     /** Out of steps or tokens (RN6): the run ends with a summary, and the work goes on in a new run until it used its runs. */
     private async atLimit(reason: "steps-limit" | "tokens-limit"): Promise<WorkOutcome> {
+      if (this.coordinates) return this.end("completed", reason);
       await this.writeSummary();
       await this.end("completed", reason);
       await this.queueNext("continue");
@@ -887,7 +950,8 @@ export function createRunner(deps: RunnerDependencies) {
     private async end(state: "completed" | "failed" | "cancelled", reason: string, changes: RunChanges = {}): Promise<WorkOutcome> {
       await this.save({ ...changes, state, stopReason: reason, endedAt: now().toISOString(), sliceStartedAt: null, waitingOn: null });
       await this.runs.touchSession(this.session.id, now().toISOString());
-      notifier.notify({ type: "run.ended", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state, stopReason: reason });
+      if (this.coordinates) await deps.coordination?.runEnded(this.teamId, this.run);
+      this.announce({ type: "run.ended", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, state, stopReason: reason });
       return state;
     }
   }
@@ -956,6 +1020,7 @@ export function createRunner(deps: RunnerDependencies) {
 type Waiting =
   | { question: { kind: Question["kind"]; cause: RunnerQuestionCause | null; text: string; callId: string | null } }
   | { task: { tool: RunTool; callId: string; task: McpTask } }
-  | { credential: { connection: string; callId: string } };
+  | { credential: { connection: string; callId: string } }
+  | { handOver: { callId: string; handOverId: string } };
 
 export type Runner = ReturnType<typeof createRunner>;

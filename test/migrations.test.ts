@@ -46,7 +46,7 @@ describe("migrations (requirement 0002)", () => {
     await migrateDatabase(db);
     const columns = async (view: string) =>
       (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [SERVER_SCHEMA, view])).rows.map((r) => r.column_name);
-    expect(await columns("host_runs")).toEqual(["id", "team_id", "agent_id", "state", "slice_ends_at", "step_id", "session_id"]);
+    expect(await columns("host_runs")).toEqual(["id", "team_id", "agent_id", "state", "slice_ends_at", "step_id", "session_id", "session_origin"]);
     expect(await columns("host_agents")).toEqual(["id", "team_id", "owner_user_id", "removed_at"]);
 
     const [teamA, teamB, agentA, agentB, owner, session, run, idle, firstStep, lastStep] = ["team-a", "team-b", randomUUID(), randomUUID(), "user-1", randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
@@ -56,7 +56,7 @@ describe("migrations (requirement 0002)", () => {
          ($1, $3, 'Clerk', NULL, $5, now(), now(), NULL, 1), ($2, $4, 'Helper', $6, $5, now(), now(), '2026-11-22T10:00:00Z', 1)`,
       [agentA, agentB, teamA, teamB, limits, owner],
     );
-    await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, $4)`, [session, teamA, agentA, session]);
+    await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, $4)`, [session, teamA, agentA, "task:p1:t1"]);
     await db.query(
       `INSERT INTO ${SERVER_SCHEMA}.runs (id, team_id, session_id, agent_id, state, cause, queued_at, claimed_at, slice_started_at, ended_at, transcript, version) VALUES
          ($1, $3, $4, $5, 'working', 'trigger', now(), now(), '2026-11-23T09:00:00Z', NULL, '{"secret": true}', 1),
@@ -70,8 +70,8 @@ describe("migrations (requirement 0002)", () => {
     await db.exec(`CREATE ROLE host NOSUPERUSER; GRANT USAGE ON SCHEMA ${SERVER_SCHEMA} TO host; GRANT SELECT ON ${SERVER_SCHEMA}.host_runs, ${SERVER_SCHEMA}.host_agents TO host; SET ROLE host`);
     const runs = (await db.query(`SELECT * FROM ${SERVER_SCHEMA}.host_runs ORDER BY state DESC`)).rows;
     expect(runs).toEqual([
-      { id: run, team_id: teamA, agent_id: agentA, state: "working", slice_ends_at: new Date("2026-11-23T09:15:00Z"), step_id: lastStep, session_id: session },
-      { id: idle, team_id: teamA, agent_id: agentA, state: "completed", slice_ends_at: null, step_id: null, session_id: session },
+      { id: run, team_id: teamA, agent_id: agentA, state: "working", slice_ends_at: new Date("2026-11-23T09:15:00Z"), step_id: lastStep, session_id: session, session_origin: "task:p1:t1" },
+      { id: idle, team_id: teamA, agent_id: agentA, state: "completed", slice_ends_at: null, step_id: null, session_id: session, session_origin: "task:p1:t1" },
     ]);
     expect((await db.query(`SELECT * FROM ${SERVER_SCHEMA}.host_agents ORDER BY team_id`)).rows).toEqual([
       { id: agentA, team_id: teamA, owner_user_id: null, removed_at: null },
@@ -114,7 +114,7 @@ describe("migrations (requirement 0002)", () => {
          ($2, $3, 'Changed', '{"steps":50,"inputTokens":null,"runsPerTrigger":10}', 5, now(), now(), 1)`,
       [plain, changed, team],
     );
-    expect(await migrateDatabase(db)).toEqual(["0012-inherited-limits", "0013-session-origin"]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0012").map((m) => m.name));
     expect((await db.query(`SELECT name, limits, max_active_sessions FROM ${s}.agents ORDER BY name DESC`)).rows).toEqual([
       { name: "Plain", limits: {}, max_active_sessions: null },
       { name: "Changed", limits: { steps: 50, inputTokens: null }, max_active_sessions: 5 },
@@ -131,7 +131,7 @@ describe("migrations (requirement 0002)", () => {
     await db.query(`INSERT INTO ${s}.agents (id, team_id, name, limits, created_at, updated_at, version) VALUES ($1, $2, 'Clerk', '{}', now(), now(), 1)`, [agent, team]);
     await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', '{}', now(), now(), now(), 1)`, [session, team, agent]);
     await db.query(`INSERT INTO ${s}.triggers (id, team_id, session_id, agent_id, sender, event, reference, received_at) VALUES ($1, $2, $3, $4, 'host', 'e', 'r1', now())`, [randomUUID(), team, session, agent]);
-    expect(await migrateDatabase(db)).toEqual(["0013-session-origin"]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0013").map((m) => m.name));
     expect((await db.query(`SELECT origin FROM ${s}.sessions`)).rows).toEqual([{ origin: session }]);
     expect((await db.query(`SELECT origin FROM ${s}.triggers`)).rows).toEqual([{ origin: null }]);
     // Negative: from now on every session names its origin.
@@ -162,7 +162,7 @@ describe("migrations (requirement 0002)", () => {
       [run, team, mine, personal],
     );
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models", "0012-inherited-limits", "0013-session-origin"]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0009").map((m) => m.name));
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents' AND column_name = 'ask_owners'", [s])).rows).toEqual([]);
     expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
     expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([

@@ -156,6 +156,8 @@ export function createWork({
       if (input.actorUserId !== undefined) await members(input.teamId, [input.actorUserId]);
       const agent = await agents.forTeam(input.teamId).findAgent(input.agentId);
       if ((await agentHold(agent, directory)) === "removed") throw new WorkError("not-found");
+      // The coordinator takes work only from the coordination (requirement 0005): no person or host gives it any.
+      if (agent!.kind === "coordinator" && input.sender !== "coordinator") throw new WorkError("not-found");
       const runs = store.forTeam(input.teamId);
       if (input.ownerUserIds) {
         if (input.ownerUserIds.length > 50) throw new WorkError("invalid");
@@ -235,7 +237,10 @@ export function createWork({
       return { sessionId: session.id, triggerId: trigger.id, duplicate: false, queued: await waitsForCap(runs, agent!, session.id) };
     },
 
-    /** An answer to a question by one of its session's owners (any member while the session has none): the run that waits on it goes on, or, for a runner question answered `stop`, ends. */
+    /**
+     * An answer to a question by one of its session's owners (any member while the session has none): the run that waits on it goes on, or, for a runner question answered `stop`, ends.
+     * A `loop` question's run was stopped by the coordinator's loop rule (requirement 0005): its answer goes to the session as the person's message.
+     */
     async answer(teamId: string, questionId: string, userId: string, answer: string): Promise<Question> {
       const runs = store.forTeam(teamId);
       const question = await runs.findQuestion(questionId);
@@ -258,6 +263,8 @@ export function createWork({
       );
       if (run && stop) notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason: "stopped-by-owner" });
       await record(runs, session.id, userId, "answered", answered.answeredAt!);
+      if (question.kind === "loop" && session.state === "open")
+        await this.receive({ teamId, agentId: session.agentId, sender: "user", userId, event: "message", reference: randomUUID(), body: text, sessionId: session.id });
       await runs.touchSession(session.id, at());
       return answered;
     },
