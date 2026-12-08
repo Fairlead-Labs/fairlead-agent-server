@@ -106,6 +106,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 | `AWS_STS_AUDIENCE` | The audience for AWS STS, default `sts.amazonaws.com`. |
 | `INSTANCE_MODEL_KEYS` | The installation's own API keys for instance models ([requirement 0006](requirements/0006-instance-models-and-credit.md)): a JSON list of `{ "name": "anthropic-eu", "env": "INSTANCE_KEY_ANTHROPIC_EU" }`, each name lower case and once, each value read from the variable it names (put those in your secret store). An installation admin's instance model names a key by its name; no value is stored, returned or logged. Unset, none. |
 | `INSTANCE_IDENTITY` | `google`: instance models on Vertex AI are reached as this service's own identity (the metadata server). Unset, none. |
+| `COORDINATOR_LOOP_HOURS` | The coordinators' loop window ([requirement 0005](requirements/0005-coordinators-and-memory.md), LP1): an item is never handed back to an agent that held it within this many hours. A whole number from 1 to 720; unset, 24. |
 | `KMS_ENDPOINT`, `GCE_METADATA_HOST` | Other addresses for Cloud KMS and the metadata server, for tests. |
 
 ## A host on the same database
@@ -116,8 +117,8 @@ else of the schema ([ADR 0006](adr/0006-the-host.md) §5). Grant its role
 
 | View | Columns |
 | --- | --- |
-| `host_runs` | `id`, `team_id`, `agent_id`, `state`, `slice_ends_at` (null while the run holds no slice), `step_id` (its latest step, the one a call in progress names), `session_id` |
-| `host_agents` | `id`, `team_id`, `owner_user_id` (null for a team agent), `removed_at` |
+| `host_runs` | `id`, `team_id`, `agent_id`, `state`, `slice_ends_at` (null while the run holds no slice), `step_id` (its latest step, the one a call in progress names), `session_id`, `session_origin` (the session's origin, which a host may store with what the run creates); a coordinator's runs are not listed |
+| `host_agents` | `id`, `team_id`, `owner_user_id` (null for a team agent), `removed_at`; a space's coordinator is not listed |
 
 A host that boots the server in its own tests imports `createServer` from
 the package export `./server`: the API and the runner wired as the entry

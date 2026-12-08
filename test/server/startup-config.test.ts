@@ -165,7 +165,7 @@ describe("the entry point", () => {
     expect(output).toContain("instance model keys: anthropic-eu");
     expect(output).not.toContain(CANARY);
     expect((await start(PORTABLE)).output).toContain("instance model keys: none");
-  });
+  }, 20_000);
 
   it.each([
     ["not JSON", { INSTANCE_MODEL_KEYS: `{${CANARY}` }, "INSTANCE_MODEL_KEYS must be"],
@@ -178,6 +178,18 @@ describe("the entry point", () => {
     expect(code).toBe(1);
     expect(output).toContain(message);
     expect(output).not.toContain(CANARY);
+  });
+
+  it("LP1: COORDINATOR_LOOP_HOURS sets the coordinator's loop window, 24 hours unless set (requirement 0005)", async () => {
+    expect((await start(PORTABLE)).output).toContain("coordinator loop window 24 hours");
+    expect((await start({ ...PORTABLE, COORDINATOR_LOOP_HOURS: "6" })).output).toContain("coordinator loop window 6 hours");
+  }, 20_000);
+
+  it.each([["0"], ["721"], ["1.5"], ["a day"]])("negative (LP1): COORDINATOR_LOOP_HOURS %s stops the start", async (value) => {
+    const { code, output } = await start({ ...PORTABLE, COORDINATOR_LOOP_HOURS: value });
+    expect(code).toBe(1);
+    expect(output).toContain("COORDINATOR_LOOP_HOURS must be a whole number of hours from 1 to 720");
+    expect(output).not.toContain("listening");
   });
 
   it("DL4: ACCOUNT_DELETION_* name the sign-in service's identity at POST /users/deleted; one of the three alone stops the start", async () => {

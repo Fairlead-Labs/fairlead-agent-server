@@ -12,8 +12,9 @@ about the work itself: the server has no power of its own.
 Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
-work. Coordinators, the memory and usage limits are next (see *Not
-built yet*).
+work. A space may switch on a coordinator that takes the agents'
+hand-overs. Side questions, the memory and usage limits are next (see
+*Not built yet*).
 
 ## What is here
 
@@ -29,6 +30,7 @@ built yet*).
 | `src/store.ts`, `src/runs.ts` | Sessions (their labels, status and activity, the list's page), runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
+| `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
@@ -53,9 +55,10 @@ runtime and Postgres, no particular cloud.
 
 ## Not built yet
 
-- **Coordinators** per space, their records, hand-overs and a space's
-  memory ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md));
-  triggers and sessions already carry an `origin`.
+- **The rest of the coordinators** ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)):
+  waking at a session's end and a daily review, closing and purging
+  records, side questions, hand-overs from and to personal agents, and a
+  space's memory.
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
   outbox for webhook events.

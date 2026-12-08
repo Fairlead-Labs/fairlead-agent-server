@@ -1,9 +1,12 @@
 # Requirement 0005: Coordinators and a space's memory
 
-- Status: **specified, not built** (summaries and progress are built,
-  [requirement 0001](0001-runs.md); so is CO3's first half, a trigger's
-  and a session's `origin`, [requirement 0004](0004-agents-sessions-connections.md),
-  *Work intake*). The criteria below name the tests they will have.
+- Status: **partly built.** Built: the coordinator's setting, records per
+  origin, `hand_over` with its four outcomes, the loop window, the run cap
+  and the coordinator's credit (CO1–CO4, HO1–HO4, LP1–LP3), and summaries
+  and progress ([requirement 0001](0001-runs.md)). Not built: waking the
+  coordinator at a session's end and for a daily review, closing and
+  purging records, side questions (SQ1–SQ2), hand-overs from and to
+  personal agents, and the memory (ME1–ME5).
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md).
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,
@@ -98,6 +101,64 @@
 - **Credit.** The coordinator's model calls, side questions included, are
   charged to the space's credit like any agent's (requirement 0006),
   marked `coordinator` in usage.
+
+## How it is built
+
+- **The coordinator is an agent row of kind `coordinator`**, one per
+  space (a unique index), made when its setting is first saved, named
+  "Coordinator", with at most one active session. Its setting
+  (`coordinators`), records (`coordination_records`, one per origin) and
+  hand-overs (`hand_overs`) carry `team_id` under row-level security
+  (migration `0014-coordinator`). A record's document and a hand-over's
+  need, reason and answer are sealed with the team's key.
+- **Its tools** are `read_records { origin? }`, `write_record { origin,
+  items?, decisions?, waiting?, sent? }`, `delegate { handOverId,
+  agentId?, sessionId? }` and `answer_hand_over { handOverId, outcome:
+  answered | declined, text }`, and nothing else: no host tool, no
+  connection, no `ask_person`. Its run starts from its prompt and what woke
+  it, writes no summary, and an agent's tools of those names are never
+  offered.
+- **A hand-over wakes it** as a trigger from the sender `coordinator`
+  into its open session (or a new one), the hand-over and the origin's
+  record as the body. A hand-over its run ends without answering is
+  `declined`.
+- **`delegate`** joins when `sessionId` is given or an open item holds
+  the same references in an open session (never the handing session);
+  otherwise it starts or continues a session of the named team agent for
+  the record's origin, with the trigger body `{ need, references }`, the
+  owners those of the handing session. An agent lacking a referenced
+  connection is a tool error for the coordinator. Starting work and
+  continuing it this way counts against no allowance a host keeps.
+- **The loop rule** looks at the item's hand-overs in the window (shared
+  references, else the same record); a start of an agent that handed one
+  of them over or was given one is refused. Joining is never refused.
+- **The cap** counts the coordinator's runs made this month (UTC). A
+  hand-over at the cap is recorded `declined` and resumes its run at once;
+  `coordinator.capped` is sent once a month.
+- **Switching it off** declines every open hand-over, resuming those runs,
+  and stops the coordinator's runs.
+- **The answer to a `loop` question** goes to the session as a person's
+  message.
+- **The host** sees none of the coordinator's runs: neither in
+  `host_runs` nor `host_agents`, nor as `run.*` events; triggers to it are
+  404.
+
+## The API
+
+| Route | Who | What |
+|----|----|----|
+| `GET /teams/{team}/coordinator` | members | `{ enabled, profileId, runsPerMonth, runsThisMonth, agentId, version }`; before the first setting `enabled: false`, `runsPerMonth: 300`, `agentId: null` |
+| `PUT /teams/{team}/coordinator` | admins | any of `{ enabled, profileId, runsPerMonth }`; the same answer. On without a profile, a profile of another space, or a cap outside 1 to 10,000 or not an integer: 400 |
+| `GET /teams/{team}/coordinator/records` | members | `{ records }`, those the reader may read |
+| `GET /teams/{team}/coordinator/records/{record}` | members | one record: `{ id, origin, state, items: [{ what, agentId?, sessionId?, status, sessionStatus? }], decisions: [{ what, why }], waiting: [{ what, on }], sent: [{ what }], handOvers: [{ id, agentId, sessionId, need, why, references, outcome, answer, toAgentId, toSessionId, createdAt, answeredAt }], createdAt, updatedAt, closedAt }`; 404 when the reader may not read it |
+
+A session's read names its record as `recordId` when the reader may read
+it. `GET /teams/{team}/agents?include=coordinator` lists the coordinator
+first, `kind: "coordinator"`; every other agent route answers 404 for it.
+Usage rows carry `coordinator: true` for its calls. The webhook's events:
+`coordinator.loop { teamId, at, handOvers }` and `coordinator.capped {
+teamId, month }` (`YYYY-MM`); a `loop` question is announced as
+`question.created` with `kind: "loop"`.
 
 ## The memory
 

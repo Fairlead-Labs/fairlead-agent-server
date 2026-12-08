@@ -1,9 +1,10 @@
 # ADR 0005: Coordinators per space, the server's own summaries, and a space's memory
 
-- Status: **accepted**. Built: the server's own summaries (6; owners
-  correcting them is not built yet) and progress in the API (7). The
-  coordinator, hand-overs, side questions, the loop and cost bounds, and
-  the memory (1–5, 8–10) are not built yet.
+- Status: **accepted**. Built: the coordinator, its records and
+  hand-overs (1–3; waking at a session's end and a daily review not yet),
+  the loop and cost bounds (5), the server's own summaries (6; owners
+  correcting them is not built yet) and progress in the API (7). Side
+  questions (4) and the memory (8–10) are not built yet.
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 

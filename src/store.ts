@@ -118,7 +118,8 @@ export interface Trigger {
   teamId: string;
   sessionId: string;
   agentId: string;
-  sender: "host" | "user";
+  /** `coordinator`: sent by the coordination (requirement 0005), a hand-over to the coordinator or work it passes on. */
+  sender: "host" | "user" | "coordinator";
   userId: string | null;
   event: string;
   reference: string;
@@ -149,6 +150,8 @@ export type WaitingOn =
       nextPollAt: string;
     }
   | { kind: "credential"; callId: string; connection: string }
+  /** A `hand_over` call waiting on the space's coordinator (requirement 0005). */
+  | { kind: "coordinator"; callId: string; handOverId: string }
   /** Queued until its pool has credit again (requirement 0006): the pool that refused, the call's reserve, the user whose cap counts. */
   | { kind: "credit"; callId: null; scope: CreditScope; needMicros: number; userId: string | null };
 
@@ -222,7 +225,8 @@ export interface Question {
   teamId: string;
   sessionId: string;
   runId: string;
-  kind: "agent" | "runner";
+  /** `loop`: the coordinator's loop rule stopped the run (requirement 0005, LP1); its answer is a message to the session. */
+  kind: "agent" | "runner" | "loop";
   cause: RunnerQuestionCause | null;
   /** The question as asked, sealed (`question`). */
   body: SealedValue;
@@ -247,9 +251,11 @@ export interface UsageRow {
   cacheWriteTokens: number;
   /** Instance models' calls only (requirement 0006). */
   costMicros: number;
+  /** The space's coordinator's (requirement 0005, LP3). */
+  coordinator: boolean;
 }
 /** An instance model's share of a day's usage (requirement 0006). */
-export interface InstanceUsageRow extends Pick<UsageRow, "day" | "agentId" | "userId" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros"> {
+export interface InstanceUsageRow extends Pick<UsageRow, "day" | "agentId" | "userId" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros" | "coordinator"> {
   instanceModelId: string;
 }
 export type UsageDelta = Partial<Pick<UsageRow, "sessions" | "runs" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros">>;
@@ -284,7 +290,7 @@ export type QuestionChanges = Partial<Pick<Question, "state" | "answer" | "answe
 export interface TeamRunStore {
   insertSession(session: Session): Promise<void>;
   findSession(id: string): Promise<Session | undefined>;
-  listSessions(query?: { state?: Session["state"]; agentId?: string }): Promise<Session[]>;
+  listSessions(query?: { state?: Session["state"]; agentId?: string; origin?: string }): Promise<Session[]>;
   /** A page of the sessions list with its counts. */
   listSessionPage(query: SessionPageQuery): Promise<SessionPage>;
   /** Sets the labels given (null clears), whatever the session's version. */
@@ -404,6 +410,8 @@ export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentI
 }
 
 type Row = Record<string, unknown>;
+/** A usage row's agent is the space's coordinator (requirement 0005, LP3). */
+const COORDINATOR_ROW = "EXISTS (SELECT 1 FROM agents a WHERE a.team_id = u.team_id AND a.id = u.agent_id AND a.kind = 'coordinator') AS coordinator";
 const tokensOf = (row: Row) => ({
   inputTokens: Number(row["input_tokens"]),
   outputTokens: Number(row["output_tokens"]),
@@ -666,12 +674,12 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows[0] && sessionOf(rows[0]);
   }
 
-  async listSessions(query: { state?: Session["state"]; agentId?: string } = {}) {
+  async listSessions(query: { state?: Session["state"]; agentId?: string; origin?: string } = {}) {
     if (query.agentId !== undefined && !UUID.test(query.agentId)) return [];
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        `SELECT ${SESSION_COLUMNS} FROM sessions WHERE team_id = $1 AND ($2::text IS NULL OR state = $2) AND ($3::uuid IS NULL OR agent_id = $3) ORDER BY last_activity_at DESC, id`,
-        [this.teamId, query.state ?? null, query.agentId ?? null],
+        `SELECT ${SESSION_COLUMNS} FROM sessions WHERE team_id = $1 AND ($2::text IS NULL OR state = $2) AND ($3::uuid IS NULL OR agent_id = $3) AND ($4::text IS NULL OR origin = $4) ORDER BY last_activity_at DESC, id`,
+        [this.teamId, query.state ?? null, query.agentId ?? null, query.origin ?? null],
       ),
     );
     return rows.map(sessionOf);
@@ -1037,21 +1045,21 @@ class PostgresTeamRunStore implements TeamRunStore {
   async listUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        "SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id",
+        `SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${COORDINATOR_ROW} FROM usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id`,
         [this.teamId, from, to],
       ),
     );
-    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, sessions: Number(row["sessions"]), runs: Number(row["runs"]) }));
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, sessions: Number(row["sessions"]), runs: Number(row["runs"]), coordinator: row["coordinator"] as boolean }));
   }
 
   async listInstanceUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        "SELECT day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros FROM instance_usage WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id",
+        `SELECT day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${COORDINATOR_ROW} FROM instance_usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id`,
         [this.teamId, from, to],
       ),
     );
-    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string }));
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string, coordinator: row["coordinator"] as boolean }));
   }
 
   async purgeTranscripts(before: Date) {

@@ -132,6 +132,9 @@ if (env["INSTANCE_MODEL_KEYS"]) {
 }
 const instanceIdentity = env["INSTANCE_IDENTITY"] || undefined;
 if (instanceIdentity !== undefined && instanceIdentity !== "google") fail("INSTANCE_IDENTITY must be google");
+const loopHoursText = env["COORDINATOR_LOOP_HOURS"] || "24";
+const coordinatorLoopHours = Number(loopHoursText);
+if (!/^\d+$/.test(loopHoursText) || coordinatorLoopHours < 1 || coordinatorLoopHours > 720) fail("COORDINATOR_LOOP_HOURS must be a whole number of hours from 1 to 720");
 const port = Number(env["PORT"] ?? 3000);
 if (!Number.isInteger(port) || port < 0 || port > 65_535) fail("PORT must be a port number");
 
@@ -172,6 +175,7 @@ const { app, scheduler } = createServer({
     ? { notifier: createWebhookNotifier({ url: hostWebhook.url, ...("portable" in hostWebhook.way ? { secret: hostWebhook.way.portable } : { token: tokenFor(hostWebhook.way) }) }) }
     : {}),
   instanceModelKeys: instanceKeys,
+  coordinatorLoopHours,
   ...(instanceIdentity === "google" ? { instanceIdentity: { googleAccessToken: metadataAccessToken(metadata) } } : {}),
   ...(identityProject !== undefined ? { identity: createTeamIdentity({ project: identityProject, runnerToken: metadataAccessToken(metadata), ...(awsAudience ? { awsAudience } : {}) }) } : {}),
 });
@@ -183,5 +187,6 @@ console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);
 console.log(identityProject === undefined ? "fairlead-agent-server: no team identities (no TEAM_IDENTITY_PROJECT): API-key profiles only" : `fairlead-agent-server: team identities in ${identityProject}`);
 console.log(`fairlead-agent-server: instance model keys: ${instanceKeys.size === 0 ? "none" : [...instanceKeys.keys()].join(", ")}; instance identity ${instanceIdentity ?? "none"}`);
+console.log(`fairlead-agent-server: coordinator loop window ${coordinatorLoopHours} hours`);
 scheduler.start();
 serve({ fetch: app.fetch, port }, (info) => console.log(`fairlead-agent-server listening on port ${info.port}`));

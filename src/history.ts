@@ -134,7 +134,7 @@ export async function sessionHistory(
   };
 
   async function triggerItem(trigger: Trigger): Promise<HistoryItem> {
-    if (trigger.sender === "host") return { kind: "event", at: trigger.receivedAt, event: trigger.event };
+    if (trigger.sender !== "user") return { kind: "event", at: trigger.receivedAt, event: trigger.event };
     if (trigger.body === null) return { kind: "message", at: trigger.receivedAt, userId: trigger.userId, text: null, purged: true };
     return { kind: "message", at: trigger.receivedAt, userId: trigger.userId, ...cut(await sealer.open(teamId, "trigger", trigger.body), TEXT_MAX) };
   }

@@ -10,6 +10,7 @@ import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
+import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { parseHistoryCursor, sessionHistory } from "../history.js";
@@ -28,7 +29,8 @@ import type { TriggerSenders } from "./senders.js";
  * is its owner's alone; every member reads the team's sessions, starts work and
  * answers the questions of sessions they own; under the session setting
  * `personalSessions: owner` a personal agent's sessions are its owner's
- * alone. A space the caller is not in
+ * alone. A space's admins switch its coordinator and every member reads
+ * its setting; its records are read, never edited (requirement 0005). A space the caller is not in
  * is 404. Secrets are write-only. The host's triggers come in by its own
  * credential, and the OAuth callback by its state.
  */
@@ -41,6 +43,8 @@ export interface ApiDependencies {
   connections: ConnectionStore;
   sealer: TeamSealer;
   work: Work;
+  /** The spaces' coordinators (requirement 0005); without it their routes are 404. */
+  coordination?: Coordination;
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
   sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
@@ -217,6 +221,7 @@ const only = (given: Json, keys: readonly string[]) => Object.keys(given).every(
 
 const agentView = (a: Agent) => ({
   id: a.id,
+  kind: a.kind,
   name: a.name,
   description: a.description,
   personal: a.ownerUserId !== null,
@@ -269,6 +274,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.onError((error, c) => {
     if (error instanceof Invalid) return c.json({ error: "Invalid request" }, 400);
     if (error instanceof UnknownProfileError) return c.json({ error: "Unknown profile" }, 400);
+    if (error instanceof CoordinationError) return c.json({ error: "Invalid request" }, 400);
     if (error instanceof WorkError) {
       const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"], fixed: [409, "Owners fixed"] } as const)[error.code];
       return c.json({ error: text }, status);
@@ -462,7 +468,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!role) return { response: notFound(c, "Team not found") };
     const agent = await agents.forTeam(teamOf(c)).findAgent(c.req.param("agentId")!);
-    if (!agent || agent.removedAt !== null) return { response: notFound(c, "Agent not found") };
+    // The coordinator is no agent here: neither read, changed, paused, granted, removed nor given work as one (requirement 0005).
+    if (!agent || agent.removedAt !== null || agent.kind === "coordinator") return { response: notFound(c, "Agent not found") };
     /** Who edits it: a team agent the team's admins, a personal agent its owner alone. */
     const edits = agent.ownerUserId === null ? role === "admin" : agent.ownerUserId === me(c);
     return { role, agent, edits };
@@ -474,7 +481,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   app.get("/teams/:teamId/agents", async (c) => {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
-    return c.json({ agents: (await agents.forTeam(teamOf(c)).listAgents()).map(agentView) });
+    const include = c.req.query("include");
+    check(include === undefined || include === "coordinator");
+    return c.json({ agents: (await agents.forTeam(teamOf(c)).listAgents({ coordinator: include === "coordinator" })).map(agentView) });
   });
 
   app.post("/teams/:teamId/agents", async (c) => {
@@ -488,6 +497,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const agent: Omit<Agent, "effective"> = {
       id: randomUUID(),
       teamId: teamOf(c),
+      kind: "agent",
       name: (given["name"] as string).trim(),
       description: "",
       ownerUserId: personal ? me(c) : null,
@@ -1003,8 +1013,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const resulted = runs.filter((r) => r.result !== null).at(-1);
     const open = (await store.forTeam(teamOf(c)).listQuestions({ state: "open", sessionId: found.session.id }))[0];
     const active = (await store.forTeam(teamOf(c)).latestActivity([found.session.id])).get(found.session.id) ?? [];
+    const record = await recordOfSession(c, found.session, found.settings);
     return c.json({
       ...found.session,
+      recordId: record?.id ?? null,
       status: sessionStatus(found.session, runs.find((r) => OPEN_RUN_STATES.includes(r.state))),
       active: active.slice(0, 10),
       runs: runs.map(runView),
@@ -1062,6 +1074,57 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const owner = found.settings.toolDetails === "owners" ? ((await agents.forTeam(teamOf(c)).findAgent(found.session.agentId))?.ownerUserId ?? null) : null;
     const details = found.settings.toolDetails === "team" || (found.settings.toolDetails === "owners" && (owner === null || owner === me(c)));
     return c.json(await sessionHistory({ store, sealer }, teamOf(c), found.session, { limit: Number(limit), before, details }));
+  });
+
+  // ---- the coordinator (requirement 0005): its setting, by the space's admins; its records, read only
+
+  /** Whether the reader may read a record: an admin every one; a member one none of whose origin's sessions is hidden from them. */
+  const readsRecord = async (c: Context<Env>, role: string, record: CoordinationRecord, settings: EffectiveSessionSettings, owners = new Map<string, string | null>()) => {
+    if (role === "admin") return true;
+    for (const session of await store.forTeam(teamOf(c)).listSessions({ origin: record.origin })) if (await hidden(teamOf(c), session, me(c), settings, owners)) return false;
+    return true;
+  };
+  const recordOfSession = async (c: Context<Env>, session: Session, settings: EffectiveSessionSettings) => {
+    const record = await deps.coordination?.store.forTeam(teamOf(c)).findRecordByOrigin(session.origin);
+    return record && (await readsRecord(c, (await roleIn(c))!, record, settings)) ? record : undefined;
+  };
+
+  app.get("/teams/:teamId/coordinator", async (c) => {
+    if (!deps.coordination || !(await roleIn(c))) return notFound(c, "Team not found");
+    return c.json(await deps.coordination.view(teamOf(c)));
+  });
+
+  app.put("/teams/:teamId/coordinator", async (c) => {
+    if (!deps.coordination) return notFound(c, "Team not found");
+    const refused = await adminOnly(c);
+    if (refused) return refused;
+    const given = await body(c);
+    const [min, max] = RUNS_PER_MONTH_RANGE;
+    check(only(given, ["enabled", "profileId", "runsPerMonth"]));
+    check(given["enabled"] === undefined || typeof given["enabled"] === "boolean");
+    check(given["profileId"] === undefined || typeof given["profileId"] === "string");
+    check(given["runsPerMonth"] === undefined || (Number.isInteger(given["runsPerMonth"]) && (given["runsPerMonth"] as number) >= min && (given["runsPerMonth"] as number) <= max));
+    await deps.coordination.configure(teamOf(c), given as { enabled?: boolean; profileId?: string; runsPerMonth?: number });
+    return c.json(await deps.coordination.view(teamOf(c)));
+  });
+
+  app.get("/teams/:teamId/coordinator/records", async (c) => {
+    const role = await roleIn(c);
+    if (!deps.coordination || !role) return notFound(c, "Team not found");
+    const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
+    const owners = new Map<string, string | null>();
+    const records = [];
+    for (const record of await deps.coordination.store.forTeam(teamOf(c)).listRecords())
+      if (await readsRecord(c, role, record, settings, owners)) records.push(await deps.coordination.recordView(teamOf(c), record));
+    return c.json({ records });
+  });
+
+  app.get("/teams/:teamId/coordinator/records/:recordId", async (c) => {
+    const role = await roleIn(c);
+    if (!deps.coordination || !role) return notFound(c, "Team not found");
+    const record = await deps.coordination.store.forTeam(teamOf(c)).findRecord(c.req.param("recordId"));
+    if (!record || !(await readsRecord(c, role, record, await deps.sessionSettings.forTeam(teamOf(c)).effective()))) return notFound(c, "Record not found");
+    return c.json(await deps.coordination.recordView(teamOf(c), record));
   });
 
   // ---- questions: listed to the sessions' owners

@@ -13,6 +13,7 @@ export * from "./tools.js";
 export * from "./notify.js";
 export * from "./prompt.js";
 export * from "./runner.js";
+export * from "./coordinator.js";
 export * from "./work.js";
 export * from "./history.js";
 export * from "./session-settings.js";
