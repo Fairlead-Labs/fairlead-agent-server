@@ -4,8 +4,9 @@
   hand-overs (1–3; waking at a session's end and a daily review not yet),
   the loop and cost bounds (5), the server's own summaries (6; owners
   correcting them is not built yet), progress in the API (7) and
-  information cheapest first (4: side questions and summaries read). The
-  memory (8–10) is not built yet.
+  information cheapest first (4: side questions and summaries read), and
+  the memory in the server's own tables (8–10). A team's memory
+  connection (9) is not built yet.
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 
@@ -64,8 +65,9 @@ a space shows each of them what only one agent's grants reached.
 
    A session that is not active is never asked. An answer reaches another
    session only when that session's agent holds the connections the
-   answering session used; otherwise the coordinator says only that the
-   work is in hand.
+   answering session used, and may read the host's objects it read as the
+   host's source check confirms; otherwise the coordinator says only that
+   the work is in hand.
 5. **Bounds on loops and cost.** An item is never handed to an agent that
    held it within a set window: the server refuses the hand-over, stops the
    run, tells the owners, and announces a content-free event (space, time,
@@ -89,11 +91,19 @@ a space shows each of them what only one agent's grants reached.
    the server proposes what its work would change: entries new, changed
    and dropped. The session's owners save, edit or discard each one; what
    is not answered in 7 days is dropped. Every entry names its sources (the
-   connection and the objects it came from) and the origin it was learned
-   in. Each run recalls from the memory at its start, and agents may
+   connection and the objects it came from, the host's objects a trigger
+   names) and the origin it was learned in. What a person tells a team's
+   agent is the team's: a person's message is no source, and an entry
+   drawn only from such messages is recalled by every agent of the space. Each run recalls from the memory at its start, and agents may
    `recall` again; an entry is recalled only by an agent that may still
-   reach its sources, checked at the source's service. People read and
-   delete entries. A personal space's memory is its user's alone.
+   reach its sources, checked at the source's service: the host through
+   a source check it serves; a connection, which has none, by the agent
+   whose session read it alone, while it still holds a credential there.
+   What passes from one agent's sessions to another through the
+   coordinator (an answer, delegated work) keeps the host's objects as
+   sources and is otherwise bound to the agent receiving it; another
+   agent's binding is never carried over. People read and delete entries. A
+   personal space's memory is its user's alone.
 9. **A default memory in the server, replaceable behind a small contract**
    (`recall` for agents; confirmed changes written by the server). The
    server implements it in its own tables with row-level security. A team

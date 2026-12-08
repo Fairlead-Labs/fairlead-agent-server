@@ -13,9 +13,9 @@ Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
 work. A space may switch on a coordinator that takes the agents'
-hand-overs and may ask active sessions a side question. The memory and
-usage limits are next (see
-*Not built yet*).
+hand-overs and may ask active sessions a side question. A space keeps a
+memory its people confirm and its agents recall. Usage limits are next
+(see *Not built yet*).
 
 ## What is here
 
@@ -32,6 +32,7 @@ usage limits are next (see
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
 | `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines |
+| `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
@@ -40,7 +41,7 @@ usage limits are next (see
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
 | `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers |
-| `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS and OIDC servers (real HTTP on loopback) |
+| `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |
 | `Dockerfile`, `docs/configuration.md` | The container and everything it is configured with |
 
 ## Commands
@@ -58,8 +59,8 @@ runtime and Postgres, no particular cloud.
 
 - **The rest of the coordinators** ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)):
   waking at a session's end and a daily review, closing and purging
-  records, hand-overs from and to personal agents, and a
-  space's memory.
+  records, hand-overs from and to personal agents, and a team's memory
+  connection (ME5).
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
   outbox for webhook events.

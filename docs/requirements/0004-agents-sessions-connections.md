@@ -85,7 +85,8 @@
   one of them renewed is taken by the others.
 - **Safety controls.** A team admin may stop or pause any agent of the
   team, a personal one included. Editing a personal agent stays its
-  owner's.
+  owner's. A paused agent's ended sessions wait for its resume
+  before their memory proposal is asked (requirement 0005).
 - A personal agent's questions go to its owner by default.
 - **Behaviour:** the playbooks ship with the server and are refined in this
   repository for everyone. An agent's owner adds free-text instructions.
@@ -283,10 +284,16 @@
   sealed at rest. The server pulls work from nowhere.
 - **The host's `POST /triggers`** takes `{ teamId, agentId, event,
   reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
-  actorUserId?, title?, projectId?, projectName?, taskId?, origin? }`
+  actorUserId?, title?, projectId?, projectName?, taskId?, origin?,
+  sources? }`
   (`origin`: what the work is about, for the coordinator's records,
   [requirement 0005](0005-coordinators-and-memory.md); opaque, 1 to 200
-  printable characters without spaces, else `400` and nothing starts)
+  printable characters without spaces, else `400` and nothing starts;
+  `sources`: the host's objects the trigger carries from, for the memory,
+  at most 200 `{ feature, kind, id }` of lower-case names and ids of
+  letters, digits, `_` and `-`, exactly as an answer's
+  `_meta["fairlead/sources"]` (requirement 0005, *Sources per trigger*),
+  else `400` and nothing starts)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
   `queued` is true while the session's run waits for a free session (the

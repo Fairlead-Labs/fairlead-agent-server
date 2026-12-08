@@ -3,10 +3,11 @@
 - Status: **partly built.** Built: the coordinator's setting, records per
   origin, `hand_over` with its four outcomes, the loop window, the run cap
   and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), side
-  questions and summaries read (SQ1–SQ2), and summaries and progress
-  ([requirement 0001](0001-runs.md)). Not built: waking the coordinator at
-  a session's end and for a daily review, closing and purging records,
-  hand-overs from and to personal agents, and the memory (ME1–ME5).
+  questions and summaries read (SQ1–SQ2), summaries and progress
+  ([requirement 0001](0001-runs.md)), and the server's own memory
+  (ME1–ME4). Not built: waking the coordinator at a session's end and for
+  a daily review, closing and purging records, hand-overs from and to
+  personal agents, and a memory connection (ME5).
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md).
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,
@@ -180,9 +181,17 @@
   available is not asked: the tool error points to `read_summary`.
 - **`read_summary`** answers the newest summary any run of the session
   left, enveloped, or says there is none yet.
-- **In hand (SQ2).** What a session used is read from its runs' tool
-  steps: a team connection by name (`<connection>__<tool>`), any other
-  tool as the host. A run's sources are the sessions it asked or read and
+- **In hand (SQ2).** What a session used is read from what its runs'
+  tool steps stored, never from a tool's name: a team connection's step
+  keeps `{ connection, agent }`, a host step the sources its answer named
+  (`_meta["fairlead/sources"]`, see *The memory*), a recall its entries'
+  sources. A step whose sources are unknown or an empty list is a reason
+  for `in hand`; so is a team connection the receiving agent holds no
+  active credential at, a recalled entry bound to another agent (or to the
+  receiving agent at a connection it no longer holds), and a host source
+  the host's source check does not confirm for the receiving agent (a
+  failed check included). Without a source check every host step of
+  another agent is. A run's sources are the sessions it asked or read and
   the sources of every record it saw (those of the hand-overs delivered to
   it and those it read); `write_record` keeps the run's asked and read
   sessions with the record, never shown. When the coordinator answers a
@@ -192,10 +201,20 @@
   credential at, the server stores and sends only "in hand: session {id}
   has this; its content is not passed on, …" (a fixed text, not
   enveloped) and tells the coordinator its text was not passed on. A
-  session of the handing agent itself is never a reason. The check counts
+  session of the handing agent itself is never a reason. What a source
+  session's triggers carried counts too: their host sources through the
+  check, a binding only when it is the receiving agent's own (at a
+  connection while it still holds it); a person's message carries none.
+  The check counts
   every source, whether or not the answer drew on it: it errs towards `in
   hand`; the coordinator can still use what it learned to delegate or
   join.
+- **What an answer carries.** An `answered` hand-over that is passed on
+  is stored on the handing session as its `hand_over` step with the
+  sources of the sessions the coordinator consulted, carried as *Sources
+  per trigger* says (with the handing agent receiving them, `@host` its
+  binding), so the handing session's proposal counts them; a
+  withheld or `declined` one carries none.
 - **The answer to a `loop` question** goes to the session as a person's
   message.
 - **The host** sees none of the coordinator's runs: neither in
@@ -210,6 +229,10 @@
 | `PUT /teams/{team}/coordinator` | admins | any of `{ enabled, profileId, runsPerMonth }`; the same answer. On without a profile, a profile of another space, or a cap outside 1 to 10,000 or not an integer: 400 |
 | `GET /teams/{team}/coordinator/records` | members | `{ records }`, those the reader may read |
 | `GET /teams/{team}/coordinator/records/{record}` | members | one record: `{ id, origin, state, items: [{ what, agentId?, sessionId?, status, sessionStatus? }], decisions: [{ what, why }], waiting: [{ what, on }], sent: [{ what }], handOvers: [{ id, agentId, sessionId, need, why, references, outcome, answer, toAgentId, toSessionId, createdAt, answeredAt }], createdAt, updatedAt, closedAt }`; 404 when the reader may not read it |
+| `GET /teams/{team}/memory` | members | `{ entries: [{ id, text, sources, origin, confirmedBy, createdAt, updatedAt }] }`: admins all, a member those readable by a team agent or one of their own personal agents |
+| `DELETE /teams/{team}/memory/{entry}` | admins, or the member who confirmed it | 204; a member's other visible entry 403 `Team admin required`, an entry they cannot see 404 |
+| `GET /teams/{team}/memory/proposals` | members | `{ proposals: [{ id, sessionId, agentId, origin, ownerUserIds, lines: [{ n, op, text?, entryId?, old?, sources, origin, entryShown? }], createdAt, expiresAt, mayApply }] }`, the open ones of sessions the reader may read; a change or drop of an entry the reader may not see (the list's rule) shows no `entryId`, `old` or entry sources (a drop no sources or origin) and `entryShown: false`; `expiresAt` the earlier of 7 days after `createdAt` and the team's retention |
+| `POST /teams/{team}/memory/proposals/{proposal}/apply` | the session's owners (every member when it has none) | `{ lines: [{ n, action: "save" \| "discard" \| "edit", text? }] }`, every line exactly once, `edit` never on a drop; 200 `{ applied: true, stale: [n] }`, `stale` the change and drop lines skipped because their entry no longer holds the text shown as `old`; a non-owner 403 `Not an owner` (admins too), a malformed body 400, an applied, dropped or expired proposal 409 |
 
 A session's read names its record as `recordId` when the reader may read
 it. Every session and run route answers 404 for the coordinator's sessions
@@ -234,18 +257,118 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
   and apply it; a member who owns none of the session cannot. A proposal
   not applied in 7 days is dropped and writes nothing. No tool writes
   memory, the coordinator's included.
-- **Recall.** Each run recalls at its start with its trigger as the query,
+- **Recall.** Each run recalls at its start with its triggers' bodies as the query,
   and agents may call `recall { query }` again. An entry is returned only
   when the agent may still read each of its sources, asked of the source's
   service through its check; a source whose service has no check is
-  readable only by the agent whose session read it. Recalled entries come
-  back in the untrusted envelope, with their sources.
+  readable only by the agent whose session read it, and at a team
+  connection only while it still holds an active credential there.
+  Recalled entries come back in the untrusted envelope, with their sources.
 - **People** read the space's entries (the space's admins all; a member
   those they may recall through an agent they may use) and delete them; a
   deleted entry is gone at once from every recall.
 - **A memory connection.** A team may mark one connection as its memory;
   it then receives the applied changes and answers `recall`, and the
   server's own tables are not used.
+
+### How the memory is built
+
+- **Tables.** `memory_entries` (text sealed with the team's key, sources,
+  origin, who confirmed it) and `memory_proposals` (one per session, its
+  lines sealed, its owners copied at the session's end, applied or
+  dropped), both with `team_id` and row-level security (migration
+  `0015-memory`); `steps.sources` keeps each tool step's sources. Steps
+  stored before it: a tool step named `<connection>__…` (the longest
+  connection name of its team that fits) is bound to its run's agent at
+  that connection; every other step's sources stay unknown. An
+  applied or dropped proposal keeps no lines, and the team's retention
+  purge takes the lines of proposals older than it (an open one dropped).
+- **Sources per step.** A host tool's answer names what it read in
+  `_meta["fairlead/sources"]`: a list of at most 200 `{ feature, kind, id }`
+  (lower-case names, ids of letters, digits, `_` and `-`); anything else
+  counts as no sources. A team connection's step is bound to
+  `{ connection, agent }`, readable only by that agent while it holds an
+  active credential at that connection, from the moment the step is
+  stored, whatever its answer (a refused call, a task). A host call's
+  sources go on every step of that call: a task's call and its polls, and
+  a call made again after it was cut off. A host step without
+  valid sources, or with an empty list, is bound as `{ connection: "@host",
+  agent }`, readable by that agent alone. The server's own bindings start
+  with `@`, which no connection's name can.
+- **Sources per trigger.** A host trigger contributes the sources it
+  names (`sources` on `POST /triggers`, [requirement
+  0004](0004-agents-sessions-connections.md): `{ feature, kind, id }`
+  exactly as an answer's `_meta["fairlead/sources"]`, else `400`); one that
+  names none is bound as `{ connection: "@trigger", agent }`, readable by
+  that agent alone. Its labels and `origin` are never read as a source. A
+  hand-over the coordinator delegates contributes what the handing
+  session, the sessions it consulted and those behind its record read:
+  their host sources as they are, and every other source (a binding of any
+  agent) replaced by one `{ connection: "@trigger", agent }` for the
+  receiving agent, added too when nothing is known. Another agent's
+  binding is never carried over. A person's message contributes no
+  source: what a person tells a team's agent is the team's, so an entry
+  drawn only from people's messages has no sources and every agent of the
+  space recalls it (a choice that may change). A recall of only
+  such entries is no reason for `in hand`.
+- **The proposal.** When a session of an agent is closed (by a person, by
+  its task or idle), the scheduler's next tick asks the session's agent's
+  model, with no tools, for JSON lines (`add`, `change`, `drop`) from the
+  session's latest summaries (20,000 characters at most, the oldest left
+  out) and the 20 readable entries ranked nearest them, charged to the
+  agent like any of its calls (its usage and credit) but a step of no run.
+  At most 2 proposals' calls are in flight per team and 4 in all; the
+  rest wait for a later tick. A paused agent's session waits, unclaimed,
+  until the agent is resumed; one whose agent is removed or has no model
+  is dropped at once. The call asks for up to 16,384 output tokens, enough
+  for 20 lines of 2,000 characters; an answer the model refused or cut off
+  is a failed call. A proposal claimed but not made within 10
+  minutes (an interrupted call, or a call that failed: a refusal, an
+  outage, no credit) is taken up again, 3 times in all. With the memory,
+  the summaries a session's proposal will read (its latest within the
+  20,000 characters) stay past the team's retention until it is made (or 7
+  days after the session closed), an open session's too, a summary that
+  does not open included; its older summaries go at the retention. An add
+  and a change carry all of the session's sources (a change also the
+  entry's own) and the origin the session's first trigger named, else the
+  session's id; a drop carries only the entry's sources and origin. No
+  summary, more than 500 sources read (a recall's not counted: its
+  entries are confirmed already) or an answer with no valid line: the
+  proposal is dropped, never retried. Proposals older than 7 days are
+  dropped by the hourly job; the team's retention purge drops those older
+  than it, stamped with the server's clock. A proposal past its
+  `expiresAt` is neither listed nor applied (`409`), whether or not a
+  purge has run.
+- **The host's source check.** `HOST_SOURCE_CHECK_URL` receives `POST {
+  teamId, agentId, sources }` (at most 100 per call) and answers `{
+  readable: boolean[] }` in the same order, the calls one after another
+  under one deadline (10 s) for the whole check. A failure, the deadline or
+  any other answer makes every source of that call and of every later one
+  unreadable; nothing more is asked, in that check or later in the same
+  read (a recall's further candidates, another agent's entries for a
+  person's list): its host sources are then unreadable, its bindings still
+  judged. Sources of entries already unreadable by a binding are never
+  asked. Without it a host source is never readable.
+- **Recall.** At each run's start the bodies of its new triggers are the
+  query (for work the coordinator passes on, its `need` alone), each sliced
+  to the budget with no marker, never the server's own words around them; `recall { query }`
+  (1–2,000 characters, else a tool error and no step) is offered to every agent but the coordinator.
+  Entries bound to another agent are left out before any is opened; the rest are opened and
+  ranked in process by shared words (common English and German words and
+  the server's trigger wording never count), checked 50 at a time, best
+  first, until 8 are readable (200 at most), and returned in the envelope
+  with their sources and origin: each text at most 2,000 characters, its
+  sources at most 2,000 (the rest counted as `moreSources`), the entries
+  within the answer's budget, so the envelope always closes. An entry that
+  does not open is left out of every read (recall, the people's list) with
+  one line of no content. A recall at a run's start that fails leaves the
+  run without the memory, never without its trigger, and a `recall` that
+  fails is a tool error; each logs one line with no content.
+- **Applying.** Each saved or edited line is written in one transaction
+  with the proposal marked applied. A change or drop is written only when
+  its entry still holds the text shown as `old`; otherwise it is skipped
+  and answered as `stale`. A change writes the applying person as the
+  entry's confirmer and the line's origin.
 
 ## Summaries and progress
 
@@ -276,12 +399,12 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 | HO4 | Negative: no agent has `delegate`; a session the coordinator started cannot delegate | `test/coordinator.test.ts` |
 | HO5 | However the coordinator's run ends, what was delivered to it and not answered is declined and the handing runs resume; a hand-over that came meanwhile gets its next run after a failed or limited run. Negative: after a stop or a closed session nothing is left waiting; a run failing before it took any queues no run again; the host is told nothing | `test/coordinator.test.ts` |
 | SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts` (the request's system, tools, first message and `tool_choice` compared with the session's own) |
-| SQ2 | Negative: an answer drawn from a connection the receiving agent lacks, or from another agent's host tools, is passed on only as `in hand`, with no content, `answered` or `declined`, in the run that read it or a later one that sees its record | `test/coordinator.test.ts` |
+| SQ2 | Negative: an answer drawn from a connection the receiving agent lacks, or from another agent's host tools whose sources the host's check does not confirm for the receiving agent, is passed on only as `in hand`, with no content, `answered` or `declined`, in the run that read it or a later one that sees its record; host steps whose every source is confirmed pass, whatever their tool's name; a step that named an empty list of sources is `in hand` | `test/coordinator.test.ts`, `test/memory.test.ts` |
 | LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item; never delegated back to the agent that handed it over, a tool error, with references or without | `test/coordinator.test.ts`, `test/notify.test.ts` |
 | LP2 | At the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent; the next month starts at 0. Negative: a cap below 1, above 10,000 or not an integer 400; a member 403 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
 | LP3 | The coordinator's model calls are charged to the space's credit, marked `coordinator` in usage | `test/credit.test.ts` |
-| ME1 | A session's end makes one proposal (add, change, drop, each with sources and origin); its owners apply it line by line. Negative: a non-owner 403; nothing is written before it is applied; a proposal older than 7 days is dropped and writes nothing | `test/memory.test.ts`, `test/server/memory-api.test.ts` |
+| ME1 | A session's end makes one proposal (add, change, drop, each with sources and origin); its owners apply it line by line. Negative: a non-owner 403; nothing is written before it is applied; a proposal older than 7 days is dropped and writes nothing; a change or drop of an entry changed since is skipped and named `stale`; an applied or dropped proposal keeps no lines. A host trigger contributes the sources it names (malformed ones 400), else it is bound to the agent; a delegated hand-over what its record's sessions read; a person's message none, its entries every agent's of the space; the proposal reads the latest summaries within its budget, only those kept past the retention until it is made, an open session's too; an interrupted or failed call taken up again (a refused or cut-off answer included), an answer with no valid line not; a paused agent's session waits for its resume, a removed agent's or one without a model is dropped at once; a summary that does not open is kept for the proposal; a change or drop of an entry the reader may not see is listed without it, and an edit of a drop is 400; a recall's sources not counted toward the cap; at most 2 calls in flight per team and 4 in all; `expiresAt` the earlier of 7 days and the retention, the purge stamped with the server's clock | `test/memory.test.ts`, `test/server/memory-api.test.ts` |
 | ME2 | Negative: no tool writes memory, the coordinator's included | `test/memory.test.ts` |
-| ME3 | Recall at a run's start and by `recall` returns only entries whose every source the agent may still read, enveloped with their sources; a source without a check is readable only by the agent that read it. Negative: an entry whose source the agent lost is never returned; another space's entries never | `test/memory.test.ts` |
+| ME3 | Recall at a run's start and by `recall` returns only entries whose every source the agent may still read, enveloped with their sources; a source without a check is readable only by the agent that read it. Negative: an entry whose source the agent lost is never returned, a team connection's entry not once its agent lost its credential there, one named `host` or `trigger` too (the server's bindings are `@host` and `@trigger`); a connection's step bound whatever its answer; another space's entries never; the server's own words never match; texts and sources are cut inside the envelope; a failed source check asks nothing more, in that recall or that list; an entry that does not open is left out; a failed recall at a run's start loses no trigger, a failed `recall` is a tool error, an empty query or one over 2,000 characters too, with no step; a resumed run and a summary number their steps after the highest stored; for work the coordinator passes on the query is its `need` alone | `test/memory.test.ts` |
 | ME4 | People list and delete entries as allowed; a deleted entry is never recalled again. Negative: a member never lists an entry they could not recall through an agent they may use | `test/server/memory-api.test.ts` |
 | ME5 | With a memory connection the applied changes go to it and `recall` is answered by it; the server's tables stay empty | `test/memory.test.ts` |

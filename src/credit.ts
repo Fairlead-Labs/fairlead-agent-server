@@ -83,8 +83,8 @@ export interface TeamCreditStore {
   listGrants(): Promise<Grant[]>;
   setCap(subject: CreditCap["subject"], subjectId: string, monthlyMicros: number): Promise<void>;
   removeCap(subject: CreditCap["subject"], subjectId: string): Promise<boolean>;
-  /** Reserves `micros` for one call of the run against the team's month and the agent's and user's caps: the reserve's id, else the pool that refused. */
-  reserve(runId: string, reserve: Reserve): Promise<{ ok: true; id: string; events: CreditEvent[] } | { ok: false; scope: CreditScope; events: CreditEvent[] }>;
+  /** Reserves `micros` for one call of the run (null: a call of no run, a memory proposal's) against the team's month and the agent's and user's caps: the reserve's id, else the pool that refused. */
+  reserve(runId: string | null, reserve: Reserve): Promise<{ ok: true; id: string; events: CreditEvent[] } | { ok: false; scope: CreditScope; events: CreditEvent[] }>;
   /** A call cost this much: charged to the pools it drew on, its reserve (if still there) released, its usage added, in one transaction. */
   charge(reserveId: string | null, costMicros: number, call: CreditCall, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }): Promise<CreditEvent[]>;
   /** Releases a call's reserve: one that failed. */
@@ -127,9 +127,13 @@ const left = (pools: Pools, meter: Meter) =>
   meter.subject === "team" ? Math.max(0, (pools.limit ?? 0) - (meter.spent - meter.prepaidSpent)) + pools.prepaid - meter.reserved : meter.cap! - meter.spent - meter.reserved;
 const n = (value: unknown) => Number(value ?? 0);
 const ENDED = "('completed', 'cancelled', 'failed')";
-/** Reserves that still count this month: a run's that ended does not, whether or not anything released it. */
+/**
+ * Reserves that still count this month: a run's that ended does not, whether or not anything released it; one of no run
+ * (a memory proposal's call) counts for an hour, longer than any call takes.
+ */
 const LIVE_RESERVES = `SELECT agent_id, user_id, micros FROM credit_reserves cr WHERE cr.team_id = $1 AND cr.month = $2
-  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED})`;
+  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED})
+  AND (cr.run_id IS NOT NULL OR cr.reserved_at > now() - interval '1 hour')`;
 const reservedOf = (live: Row[], subject: CreditScope | string, subjectId: string) =>
   live.filter((r) => subject === "team" || (subject === "agent" ? r["agent_id"] === subjectId : r["user_id"] === subjectId)).reduce((sum, r) => sum + n(r["micros"]), 0);
 const nullable = (value: unknown) => (value === null || value === undefined ? null : Number(value));
@@ -276,10 +280,11 @@ class PostgresTeamCreditStore implements TeamCreditStore {
     return { credit, limit, prepaid: n(credit?.["prepaid_micros"]), meters };
   }
 
-  async reserve(runId: string, reserve: Reserve) {
+  async reserve(runId: string | null, reserve: Reserve) {
     return this.tx(async (tx) => {
-      // Ended runs' reserves no longer count; dropped here so they do not pile up.
+      // Ended runs' reserves and runless ones past their hour no longer count; dropped here so they do not pile up.
       await tx.query(`DELETE FROM credit_reserves cr USING runs r WHERE cr.team_id = $1 AND r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED}`, [this.teamId]);
+      await tx.query("DELETE FROM credit_reserves WHERE team_id = $1 AND run_id IS NULL AND reserved_at <= now() - interval '1 hour'", [this.teamId]);
       const pools = await this.pools(tx, reserve.month, reserve.agentId, reserve.userId);
       const short = pools.credit ? pools.meters.find((m) => left(pools, m) < reserve.micros) : pools.meters[0]!;
       if (short) {

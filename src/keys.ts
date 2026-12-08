@@ -81,7 +81,7 @@ export interface SealedValue {
 }
 
 /** What a value is for: its AAD's last part, so a transcript never opens as a model key. */
-export type SealPurpose = "transcript" | "summary" | "result" | "model-key" | "trigger" | "question" | "answer" | "connection-credential" | "record" | "hand-over";
+export type SealPurpose = "transcript" | "summary" | "result" | "model-key" | "trigger" | "question" | "answer" | "connection-credential" | "record" | "hand-over" | "memory" | "memory-proposal";
 
 /** A sealed value that does not open: another team's or purpose's, changed, or its key unavailable. Never says which. */
 export class SealError extends Error {

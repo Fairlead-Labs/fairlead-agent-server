@@ -7,7 +7,7 @@ import type { Work } from "./work.js";
  * sign-in service at `POST /users/deleted`: the user's directory row is
  * marked (`deleted_at`, kept from the first time; the email cleared), then
  * everything of the server's in their personal space goes (agents, its
- * coordinator with its records and hand-overs, profiles, connections, sessions with their activity, runs, questions,
+ * coordinator with its records and hand-overs, its memory and proposals, profiles, connections, sessions with their activity, runs, questions,
  * triggers, usage, the space's session settings and its key), their personal agents in teams are removed (their
  * open sessions closed, their credentials deleted), and they leave every session's and agent's owners.
  *
@@ -18,7 +18,7 @@ import type { Work } from "./work.js";
  */
 
 /** The personal space's tables, children first (foreign keys). */
-const SPACE_TABLES = ["questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
+const SPACE_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
 
 export type DeleteUser = (identity: { issuer: string; subject: string }) => Promise<void>;
 
@@ -53,6 +53,7 @@ export function createAccountDeletion({
           `UPDATE sessions SET owner_user_ids = array_remove(owner_user_ids, $2), updated_at = $3, version = version + 1 WHERE team_id = $1 AND $2 = ANY (owner_user_ids)`,
           [teamId, userId, stamp],
         );
+        await tx.query(`UPDATE memory_proposals SET owner_user_ids = array_remove(owner_user_ids, $2) WHERE team_id = $1 AND $2 = ANY (owner_user_ids)`, [teamId, userId]);
         await tx.query(
           `UPDATE agents SET default_owner_user_ids = array_remove(default_owner_user_ids, $2), updated_at = $3, version = version + 1 WHERE team_id = $1 AND $2 = ANY (default_owner_user_ids)`,
           [teamId, userId, stamp],

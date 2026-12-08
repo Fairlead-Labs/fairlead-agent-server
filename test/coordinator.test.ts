@@ -298,8 +298,10 @@ describe("records per origin (requirement 0005)", () => {
 
 describe("asking for information (requirement 0005)", () => {
   /** Booker's finished session, its context still in the cache window: invoice 7 booked as INV-7. */
+  /** Booker's session from a person's message, which carries no source (a host trigger naming none is Booker's alone: in hand for another agent). */
   async function bookerSession(teamId: string, bookerId: string) {
-    const { sessionId } = await hostTrigger(teamId, bookerId);
+    const member = (await w.directory.members(teamId)).find((m) => m.role === "member")!.userId;
+    const { sessionId } = await w.work.receive({ teamId, agentId: bookerId, sender: "user", userId: member, event: "message", reference: randomUUID(), body: "Book invoice 7" });
     plan("Booker", say("Invoice 7 is booked as INV-7."), say("Summary: invoice 7 booked as INV-7."));
     await w.tick();
     return sessionId;
