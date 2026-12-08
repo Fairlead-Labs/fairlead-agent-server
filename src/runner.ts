@@ -90,6 +90,8 @@ export interface Transcript {
   /** With a summary made while waiting: the model sees the first message, the summary, then the messages from here on. */
   summaryAt?: number;
   language: PlaybookLanguage;
+  /** The tools its last model call declared, in order: a side question declares them again (requirement 0005, SQ1). */
+  tools?: FunctionTool[];
 }
 
 /** A slice ends with a minute to spare, so the host never refuses a call mid-step. */
@@ -159,9 +161,6 @@ export async function agentHold(agent: Agent | undefined, directory: Pick<Direct
   if (agent.ownerUserId !== null && (await directory.roleOf(agent.teamId, agent.ownerUserId)) === undefined) return "owner-left";
   return undefined;
 }
-
-/** A team agent's own tools after its service's, in the order every call of its runs declares them. */
-const ownTools = (handsOver: boolean): FunctionTool[] => (handsOver ? [ASK_PERSON_TOOL, HAND_OVER_TOOL, READ_PLAYBOOK_TOOL] : [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL]);
 
 /** What a run's next call sends (RN10, RN12): the first message, a summary made while waiting in an envelope, then the messages since. */
 function viewOf(transcript: Transcript, summaryText: string | undefined): Message[] {
@@ -363,7 +362,8 @@ export function createRunner(deps: RunnerDependencies) {
 
     private get modelTools(): FunctionTool[] {
       if (this.coordinates) return [...COORDINATOR_TOOLS];
-      return [...this.tools.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...ownTools(this.handsOver)];
+      const own = this.handsOver ? [ASK_PERSON_TOOL, HAND_OVER_TOOL, READ_PLAYBOOK_TOOL] : [ASK_PERSON_TOOL, READ_PLAYBOOK_TOOL];
+      return [...this.tools.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...own];
     }
 
     // ---- the start: the system prompt, the playbooks, the last summary and the new work (RN3)
@@ -469,6 +469,7 @@ export function createRunner(deps: RunnerDependencies) {
       let turn: ModelTurn;
       const calledAt = now();
       const request: ModelRequest = { system: this.transcript.system, messages: this.visible(), tools: this.modelTools, maxOutputTokens };
+      this.transcript.tools = [...request.tools];
       const reserved = await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, this.choice, request, calledAt);
       if (!("id" in reserved)) return this.waitForCredit(reserved);
       this.waitedOnCredit = false;
@@ -514,7 +515,7 @@ export function createRunner(deps: RunnerDependencies) {
       if (this.coordinates) {
         // The coordinator's own tools only (CO2): nothing it calls reaches a service.
         if (!COORDINATOR_TOOL_NAMES.includes(call.name)) return fail("Unknown tool: it is not in your tool list.");
-        const answered = call.name === "ask_session" ? await this.askSession(call.input) : await deps.coordination!.call(this.teamId, call.name, call.input, { consulted: this.consulted() });
+        const answered = call.name === "ask_session" ? await this.askSession(call.input) : await deps.coordination!.call(this.teamId, call.name, call.input, { consulted: this.consulted(), recordsRead: this.recordsRead(), run: { id: this.run.id, sessionId: this.session.id } });
         return { result: { type: "tool_result", callId: call.id, content: cut(answered.text, budget), ...(answered.isError ? { isError: true } : {}) } };
       }
       if (call.name === HAND_OVER && this.handsOver) {
@@ -815,6 +816,13 @@ export function createRunner(deps: RunnerDependencies) {
       return [...new Set(ids)];
     }
 
+    /** The origins whose records this coordinator's run read (`*` every open one), by its own calls. */
+    private recordsRead(): string[] {
+      return this.transcript.messages
+        .flatMap((message) => (message.role === "assistant" ? message.parts : []))
+        .flatMap((part) => (part.type === "tool_call" && part.name === "read_records" ? [typeof part.input["origin"] === "string" ? (part.input["origin"] as string) : "*"] : []));
+    }
+
     /** The coordinator's `ask_session` (SQ1): the call charged to its run, the asked session untouched. */
     private async askSession(input: JsonObject): Promise<{ text: string; isError?: boolean }> {
       const question = typeof input["question"] === "string" ? input["question"].trim() : "";
@@ -921,7 +929,7 @@ export function createRunner(deps: RunnerDependencies) {
       if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: [...last.content, instruction] };
       else messages.push({ role: "user", content: [instruction] });
       const calledAt = now();
-      const request: ModelRequest = { system: this.transcript.system, messages, tools: this.modelTools, toolChoice: "none", maxOutputTokens };
+      const request: ModelRequest = { system: this.transcript.system, messages, tools: this.modelTools, maxOutputTokens };
       // ponytail: no credit, no summary; the next run starts from the last one there is.
       const reserved = await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, this.choice, request, calledAt);
       if (!("id" in reserved)) return;
@@ -932,7 +940,9 @@ export function createRunner(deps: RunnerDependencies) {
         await bill(this.teamId, reserved.id, { agentId: this.agent.id, capUserId: this.capUser, calledAt }, this.session.startedByUserId, step);
         this.run.inputTokens += turn.usage.input;
         this.run.outputTokens += turn.usage.output;
-        await this.save({ summary: await deps.sealer.seal(this.teamId, "summary", textOf(turn.parts)), inputTokens: this.run.inputTokens, outputTokens: this.run.outputTokens });
+        // Without tool_choice (it would lose the messages cache) a turn may hold only calls: no text, no summary.
+        const said = textOf(turn.parts);
+        await this.save({ ...(said ? { summary: await deps.sealer.seal(this.teamId, "summary", said) } : {}), inputTokens: this.run.inputTokens, outputTokens: this.run.outputTokens });
       } catch (error) {
         await release(this.teamId, reserved);
         if (error instanceof RunStopped) throw error;
@@ -1004,7 +1014,8 @@ export function createRunner(deps: RunnerDependencies) {
    * without tools (its tools still declared) on that run's system, tools and
    * messages as its own next call sends them, so the cache reads them; every
    * call still open answered for this request only, the question added at
-   * the end. Nothing of it is written to the asked run: no step, no
+   * the end. No `tool_choice` (a changed one loses the messages cache); only
+   * the turn's text is the answer. Nothing of it is written to the asked run: no step, no
    * transcript, no usage; it is charged to `charge`, the coordinator's run.
    * `stale` when the session is not active, `unavailable` when its model or
    * the credit is not.
@@ -1025,13 +1036,12 @@ export function createRunner(deps: RunnerDependencies) {
     if (typeof choice !== "object") return "unavailable";
     const client = clientOf(choice, { teamId, cacheKey: run.id, ...(choice.cacheTtl ? { cacheTtl: choice.cacheTtl } : {}) });
     // Another model than the run's has no cache of it.
-    if (run.model && (run.model.format !== client.format || run.model.model !== client.model)) return "stale";
+    if (run.model && (run.model.format !== client.format || run.model.model !== client.model)) return "unavailable";
     const transcript = JSON.parse(await deps.sealer.open(teamId, "transcript", run.transcript)) as Transcript;
     const summaryText = run.summary ? await deps.sealer.open(teamId, "summary", run.summary) : undefined;
-    const handsOver = agent!.ownerUserId === null && (await deps.coordination?.on(teamId)) !== undefined;
-    const opened = await deps.tools.open(teamId, agent!.id, run.id, [ASK_PERSON, READ_PLAYBOOK, HAND_OVER, ...COORDINATOR_TOOL_NAMES]).catch(() => undefined);
-    if (!opened) return "unavailable";
-    const tools = [...opened.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...ownTools(handsOver)];
+    // The tools as its last call declared them: nothing is listed again (a host admits a run's listing only while it works).
+    const tools = transcript.tools;
+    if (!tools) return "unavailable";
     const messages = [...viewOf(transcript, summaryText)];
     const lastAssistant = messages.map((m) => m.role).lastIndexOf("assistant");
     const answered = new Set(messages.slice(lastAssistant + 1).flatMap((m) => (m.role === "user" ? m.content : [])).flatMap((p) => (p.type === "tool_result" ? [p.callId] : [])));
@@ -1042,7 +1052,7 @@ export function createRunner(deps: RunnerDependencies) {
     const last = messages.at(-1);
     if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: [...last.content, ...added] };
     else messages.push({ role: "user", content: added });
-    const request: ModelRequest = { system: transcript.system, messages, tools, toolChoice: "none", maxOutputTokens };
+    const request: ModelRequest = { system: transcript.system, messages, tools, maxOutputTokens };
     const calledAt = now();
     const reserved = await reserveCall(teamId, charge.runId, charge.agent, charge.capUserId, choice, request, calledAt);
     if (!("id" in reserved)) return "unavailable";
@@ -1055,7 +1065,7 @@ export function createRunner(deps: RunnerDependencies) {
     }
     const step = await metered(choice, turn.usage, calledAt);
     await bill(teamId, reserved.id, { agentId: charge.agent.id, capUserId: charge.capUserId, calledAt }, charge.userId, step);
-    return { text: textOf(turn.parts), step };
+    return { text: textOf(turn.parts) || "(no answer)", step };
   }
 
   /**
@@ -1088,7 +1098,7 @@ export function createRunner(deps: RunnerDependencies) {
       last?.role === "user" ? [...transcript.messages.slice(0, -1), { role: "user", content: [...last.content, waiting, instruction] }] : [...transcript.messages, { role: "user", content: [waiting, instruction] }];
     const calledAt = now();
     const session = await runs.findSession(run.sessionId);
-    const request: ModelRequest = { system: transcript.system, messages, tools, toolChoice: "none", maxOutputTokens };
+    const request: ModelRequest = { system: transcript.system, messages, tools, maxOutputTokens };
     if (!session) return false;
     const capUserId = capUserOf(agent!, session);
     const reserved = await reserveCall(teamId, run.id, agent!, capUserId, choice, request, calledAt);
@@ -1104,9 +1114,11 @@ export function createRunner(deps: RunnerDependencies) {
     const step = await metered(choice, turn.usage, calledAt);
     await runs.insertStep({ ...step, id: randomUUID(), runId: run.id, n: steps.length + 1, kind: "summary", at: now().toISOString(), tool: null, toolCallId: null });
     await bill(teamId, reserved.id, { agentId: run.agentId, capUserId, calledAt }, session.startedByUserId, step);
+    const said = textOf(turn.parts);
+    if (!said) return false;
     transcript.summaryAt = transcript.messages.map((m) => m.role).lastIndexOf("assistant");
     const updated = await runs.updateRun(run.id, run.version, {
-      summary: await deps.sealer.seal(teamId, "summary", textOf(turn.parts)),
+      summary: await deps.sealer.seal(teamId, "summary", said),
       transcript: await deps.sealer.seal(teamId, "transcript", JSON.stringify(transcript)),
       inputTokens: run.inputTokens + turn.usage.input,
       outputTokens: run.outputTokens + turn.usage.output,

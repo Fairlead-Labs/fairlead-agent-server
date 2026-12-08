@@ -317,9 +317,14 @@ describe("asking for information (requirement 0005)", () => {
     const { sessionId, handOver: given } = await handOver(teamId, clerk.id);
     plan("the coordinator", call("ask_session", { sessionId: asked, question: "Is invoice 7 booked?" }), call("answer_hand_over", { handOverId: given.id, outcome: "answered", text: "Already booked as INV-7." }), say("Answered."));
     plan("Booker", say("Yes, as INV-7."));
+    const hostCalls = w.host.requests.length;
     await w.tick();
+    expect(w.host.requests, "the side call lists no tools again: they are kept with the transcript").toHaveLength(hostCalls);
 
     const side = bookerRequests().at(-1)!.body;
+    expect(side.tool_choice, "no tool_choice, as the run's own calls: a changed one loses the messages cache").toEqual(own.tool_choice);
+    expect(own.tool_choice).toBeUndefined();
+    expect(bookerRequests()[1]!.body.tool_choice, "the final summary keeps the messages cache too").toBeUndefined();
     expect(side.system, "the same system prompt").toEqual(own.system);
     expect(side.tools, "the same tools, in the same order").toEqual(own.tools);
     expect(side.messages[0], "the same first message, its cache breakpoint included").toEqual(own.messages[0]);
@@ -365,19 +370,22 @@ describe("asking for information (requirement 0005)", () => {
     expect(told.match(/No session of a team agent of that id/g)).toHaveLength(2);
   });
 
-  it("negative (SQ2): an answer after reading a session whose runs used a connection the receiving agent lacks reaches it only as `in hand`, with the session's id and no content", async () => {
+  /** A tool step in the session's last run, as the runner stores a service's call. */
+  const usedTool = async (teamId: string, sessionId: string, tool: string) =>
+    w.store.forTeam(teamId).insertStep({ id: randomUUID(), runId: (await lastRun(teamId, sessionId)).id, n: 99, kind: "tool", at: w.at.toISOString(), tool, toolCallId: "toolu_used", inputTokens: 0, outputTokens: 0 });
+
+  for (const [tool, outcome] of [["ledger__read_entry", "answered"], ["ledger__read_entry", "declined"], ["read_invoice", "answered"]] as const)
+  it(`negative (SQ2): after reading a session of another agent that called ${tool} (${tool.includes("__") ? "a connection the receiving agent lacks" : "a host tool, whose grants the server does not know"}), \`${outcome}\` reaches it only as \`in hand\`, with the session's id and no content`, async () => {
     const { teamId, clerk, booker } = await coordinated();
     const asked = await bookerSession(teamId, booker.id);
-    // Booker's run read the ledger, a connection Clerk holds no credential at.
-    const run = await lastRun(teamId, asked);
-    await w.store.forTeam(teamId).insertStep({ id: randomUUID(), runId: run.id, n: 99, kind: "tool", at: w.at.toISOString(), tool: "ledger__read_entry", toolCallId: "toolu_ledger", inputTokens: 0, outputTokens: 0 });
+    await usedTool(teamId, asked, tool);
     const { sessionId, handOver: given } = await handOver(teamId, clerk.id);
     const CANARY = `canary-${randomUUID()}`;
-    plan("the coordinator", call("read_summary", { sessionId: asked }), call("answer_hand_over", { handOverId: given.id, outcome: "answered", text: `Booked as ${CANARY}.` }), say("Answered."));
+    plan("the coordinator", call("read_summary", { sessionId: asked }), call("answer_hand_over", { handOverId: given.id, outcome, text: `Booked as ${CANARY}.` }), say("Answered."));
     await w.tick();
     expect(lastSentTo("the coordinator")).toContain("in hand");
     const stored = (await w.coordination.store.forTeam(teamId).findHandOver(given.id))!;
-    expect(stored.outcome).toBe("answered");
+    expect(stored.outcome).toBe(outcome);
     expect(await w.sealer.open(teamId, "hand-over", stored.answer!)).not.toContain(CANARY);
     plan("Clerk", say("It is in hand."), say("Summary."));
     await w.tick();
@@ -386,6 +394,40 @@ describe("asking for information (requirement 0005)", () => {
     expect(told).not.toContain(CANARY);
     expect(told).not.toMatch(/untrusted-[a-z2-7]{6}>in hand/);
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+});
+
+describe("in hand across runs (requirement 0005, SQ2)", () => {
+  it("negative (SQ2): a record written after reading a session keeps it as a source: a later run that sees the record answers only `in hand`", async () => {
+    const { teamId, clerk, booker } = await coordinated();
+    const { sessionId: asked } = await hostTrigger(teamId, booker.id);
+    plan("Booker", say("Invoice 7 is booked as INV-7."), say("Summary: invoice 7 booked as INV-7."));
+    await w.tick();
+    await w.store.forTeam(teamId).insertStep({ id: randomUUID(), runId: (await lastRun(teamId, asked)).id, n: 99, kind: "tool", at: w.at.toISOString(), tool: "ledger__read_entry", toolCallId: "toolu_used", inputTokens: 0, outputTokens: 0 });
+    const origin = `mail:${randomUUID()}`;
+    const first = await handOver(teamId, clerk.id, [ref("invoice:7")], origin);
+    const CANARY = `canary-${randomUUID()}`;
+    plan(
+      "the coordinator",
+      call("read_summary", { sessionId: asked }),
+      call("write_record", { origin, decisions: [{ what: `Invoice 7 is ${CANARY}`, why: "Booker's summary" }] }),
+      call("answer_hand_over", { handOverId: first.handOver.id, outcome: "declined", text: "Not now." }),
+      say("Noted."),
+    );
+    await w.tick();
+    plan("Clerk", say("Fine."), say("Summary."));
+    await w.tick();
+
+    // A new run, which reads only the record (it comes with the hand-over).
+    w.advance(HOUR);
+    const second = await handOver(teamId, clerk.id, [ref("invoice:7")], origin);
+    plan("the coordinator", call("answer_hand_over", { handOverId: second.handOver.id, outcome: "answered", text: `It is ${CANARY}.` }), say("Answered."));
+    await w.tick();
+    expect(lastSentTo("the coordinator")).toContain("in hand");
+    plan("Clerk", say("In hand."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain(`in hand: session ${asked}`);
+    expect(lastSentTo("Clerk")).not.toContain(CANARY);
   });
 });
 
