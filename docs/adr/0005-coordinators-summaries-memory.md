@@ -3,8 +3,9 @@
 - Status: **accepted**. Built: the coordinator, its records and
   hand-overs (1–3; waking at a session's end and a daily review not yet),
   the loop and cost bounds (5), the server's own summaries (6; owners
-  correcting them is not built yet) and progress in the API (7). Side
-  questions (4) and the memory (8–10) are not built yet.
+  correcting them is not built yet), progress in the API (7) and
+  information cheapest first (4: side questions and summaries read). The
+  memory (8–10) is not built yet.
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 

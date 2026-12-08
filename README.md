@@ -13,7 +13,8 @@ Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
 work. A space may switch on a coordinator that takes the agents'
-hand-overs. Side questions, the memory and usage limits are next (see
+hand-overs and may ask active sessions a side question. The memory and
+usage limits are next (see
 *Not built yet*).
 
 ## What is here
@@ -57,7 +58,7 @@ runtime and Postgres, no particular cloud.
 
 - **The rest of the coordinators** ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)):
   waking at a session's end and a daily review, closing and purging
-  records, side questions, hand-overs from and to personal agents, and a
+  records, hand-overs from and to personal agents, and a
   space's memory.
 - **Private sources** in team sessions, and a team's task service.
 - **Trigger senders and webhooks per team**, beside the one host; an
