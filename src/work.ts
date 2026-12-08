@@ -136,11 +136,23 @@ export function createWork({
     throw new WorkError("conflict");
   }
 
+  let coordinatorRunEnded: ((teamId: string, run: Run) => Promise<void>) | undefined;
+  /** A run ended here (stopped, its session closed): the host told; the coordinator's, which the host knows nothing of, handed to the coordination (requirement 0005, HO5). */
+  async function ended(teamId: string, run: Run, stopReason: string) {
+    if ((await agents.forTeam(teamId).findAgent(run.agentId))?.kind === "coordinator") return coordinatorRunEnded?.(teamId, run);
+    notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason });
+  }
+
   async function withdrawQuestions(runs: TeamRunStore, runId: string) {
     for (const question of await runs.listQuestions({ state: "open" })) if (question.runId === runId) await runs.updateQuestion(question.id, question.version, { state: "withdrawn" });
   }
 
   return {
+    /** The coordination's handler for a coordinator's run ended here (requirement 0005, HO5); set once, by the coordination. */
+    onCoordinatorRunEnded(handler: (teamId: string, run: Run) => Promise<void>) {
+      coordinatorRunEnded = handler;
+    },
+
     /**
      * A trigger in: the session it started or continued, whether its sender
      * had sent this reference before (then nothing new is queued), and
@@ -261,7 +273,7 @@ export function createWork({
             : { state: "queued", queuedAt: at() }
           : undefined,
       );
-      if (run && stop) notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason: "stopped-by-owner" });
+      if (run && stop) await ended(teamId, run, "stopped-by-owner");
       await record(runs, session.id, userId, "answered", answered.answeredAt!);
       if (question.kind === "loop" && session.state === "open")
         await this.receive({ teamId, agentId: session.agentId, sender: "user", userId, event: "message", reference: randomUUID(), body: text, sessionId: session.id });
@@ -276,7 +288,7 @@ export function createWork({
       if (!run) throw new WorkError((await runs.findRun(runId)) ? "closed" : "not-found");
       await withdrawQuestions(runs, run.id);
       if (by !== undefined) await record(runs, run.sessionId, by, "stopped", run.endedAt!);
-      notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason: "stopped" });
+      await ended(teamId, run, "stopped");
       return run;
     },
 

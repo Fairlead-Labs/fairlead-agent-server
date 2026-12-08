@@ -2,7 +2,7 @@
 
 - Status: **partly built.** Built: the coordinator's setting, records per
   origin, `hand_over` with its four outcomes, the loop window, the run cap
-  and the coordinator's credit (CO1–CO4, HO1–HO4, LP1–LP3), and summaries
+  and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), and summaries
   and progress ([requirement 0001](0001-runs.md)). Not built: waking the
   coordinator at a session's end and for a daily review, closing and
   purging records, side questions (SQ1–SQ2), hand-overs from and to
@@ -21,8 +21,12 @@
   and agents work as they do without one.
 - **No power of its own.** The coordinator holds no credential at any
   service and calls no service's tools. Its tools are the server's own
-  (below). It appears in the space's agent list as the coordinator, with
-  its sessions, and is neither paused, granted nor removed like an agent.
+  (below). It appears in the space's agent list as the coordinator, and is
+  neither paused, granted nor removed like an agent.
+- **Its work is read in its records.** Its sessions and runs are in no
+  session or run route, for anyone: not listed, counted, read, written to,
+  assigned, closed or stopped, each answering as an unknown id. Its records
+  (below) show what it did; switching it off is the way to stop it.
 - **What wakes it:** a hand-over, a session of its space ending, a
   hand-over refused by the loop rule, and a daily review at the space's
   morning. Each run starts fresh from the records it needs and what woke
@@ -87,8 +91,8 @@
 
 ## Loops and cost
 
-- **No hand-back.** An item (by its references, else its origin) is never
-  delegated to an agent that held it within the window (default 24 hours,
+- **No hand-back.** An item (by its references; hand-overs without
+  references are never the same item) is never delegated to an agent that held it within the window (default 24 hours,
   an installation setting): the hand-over is `declined`, the run that
   handed over is stopped, its owners are told by a question of kind
   `loop`, and the host webhook gets `coordinator.loop` with the space, the
@@ -105,8 +109,12 @@
 ## How it is built
 
 - **The coordinator is an agent row of kind `coordinator`**, one per
-  space (a unique index), made when its setting is first saved, named
-  "Coordinator", with at most one active session. Its setting
+  space (a unique index), made with its setting in one write when its
+  setting is first saved (two first settings at once: one makes it, the
+  other is applied to it as a change), named "Coordinator", with at most
+  one active session. Its model profile is deleted only while it is off,
+  which leaves it without one; while it is on the delete is 409 naming
+  the coordinator. Its setting
   (`coordinators`), records (`coordination_records`, one per origin) and
   hand-overs (`hand_overs`) carry `team_id` under row-level security
   (migration `0014-coordinator`). A record's document and a hand-over's
@@ -120,18 +128,31 @@
   offered.
 - **A hand-over wakes it** as a trigger from the sender `coordinator`
   into its open session (or a new one), the hand-over and the origin's
-  record as the body. A hand-over its run ends without answering is
-  `declined`.
+  record as the body.
+- **However its run ends** (finished, at its limit, failed, stopped, its
+  session closed, switched off), the hand-overs delivered to that run and
+  not answered are `declined` and the runs that handed them over resume.
+  A hand-over that came in meanwhile goes to its next run, queued at once
+  after a finished, limited or failed run; after a stop, a closed session,
+  or a run that failed before it took any (no profile, a retired model),
+  it is `declined` too. None is left undelivered, and none of this
+  reaches the host.
 - **`delegate`** joins when `sessionId` is given or an open item holds
   the same references in an open session (never the handing session);
   otherwise it starts or continues a session of the named team agent for
-  the record's origin, with the trigger body `{ need, references }`, the
+  the record's origin (joined by the server while another agent was named,
+  its answer says so), with the trigger body `{ need, references }`, the
   owners those of the handing session. An agent lacking a referenced
   connection is a tool error for the coordinator. Starting work and
   continuing it this way counts against no allowance a host keeps.
 - **The loop rule** looks at the item's hand-overs in the window (shared
-  references, else the same record); a start of an agent that handed one
-  of them over or was given one is refused. Joining is never refused.
+  references; a hand-over without references has none); a start of an
+  agent that handed one of them over or was given one is refused. Joining
+  is never refused.
+- **The coordinator's words come enveloped.** A waiting run gets
+  `answered` and `declined` texts in the untrusted envelope, except the
+  server's own fixed texts (the cap, switched off, ended without an
+  answer, the loop rule), compared whole.
 - **The cap** counts the coordinator's runs made this month (UTC). A
   hand-over at the cap is recorded `declined` and resumes its run at once;
   `coordinator.capped` is sent once a month.
@@ -140,8 +161,8 @@
 - **The answer to a `loop` question** goes to the session as a person's
   message.
 - **The host** sees none of the coordinator's runs: neither in
-  `host_runs` nor `host_agents`, nor as `run.*` events; triggers to it are
-  404.
+  `host_runs` nor `host_agents`, nor as `run.*` events, however its run
+  ends; triggers to it are 404.
 
 ## The API
 
@@ -153,7 +174,10 @@
 | `GET /teams/{team}/coordinator/records/{record}` | members | one record: `{ id, origin, state, items: [{ what, agentId?, sessionId?, status, sessionStatus? }], decisions: [{ what, why }], waiting: [{ what, on }], sent: [{ what }], handOvers: [{ id, agentId, sessionId, need, why, references, outcome, answer, toAgentId, toSessionId, createdAt, answeredAt }], createdAt, updatedAt, closedAt }`; 404 when the reader may not read it |
 
 A session's read names its record as `recordId` when the reader may read
-it. `GET /teams/{team}/agents?include=coordinator` lists the coordinator
+it. Every session and run route answers 404 for the coordinator's sessions
+and runs, and the sessions list leaves them out. `DELETE
+/teams/{team}/profiles/{profile}` of the coordinator's profile while it is
+on is 409 `The coordinator uses this profile: switch it off first`. `GET /teams/{team}/agents?include=coordinator` lists the coordinator
 first, `kind: "coordinator"`; every other agent route answers 404 for it.
 Usage rows carry `coordinator: true` for its calls. The webhook's events:
 `coordinator.loop { teamId, at, handOvers }` and `coordinator.capped {
@@ -203,17 +227,19 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 
 | Id | Criterion | Test |
 |----|-----------|------|
-| CO1 | A space's admins switch its coordinator on with one of the space's profiles and off; a personal space's user does for theirs. Negative: a member 403; another space's profile 400; a second coordinator in a space impossible; while off no run is offered `hand_over` | `test/server/coordinator-api.test.ts` |
+| CO1 | A space's admins switch its coordinator on with one of the space's profiles and off; a personal space's user does for theirs; two first settings at once both succeed and make one; its profile is deleted while it is off, leaving it without one. Negative: a member 403; another space's profile 400; a second coordinator in a space impossible; while off no run is offered `hand_over`; its profile's delete while it is on 409 naming the coordinator | `test/server/coordinator-api.test.ts`, `test/coordinator.test.ts` |
 | CO2 | The coordinator's runs have only the server's own tools. Negative: no service's tool is listed or callable, the host's included; it holds no credential | `test/coordinator.test.ts` |
 | CO3 | A trigger with an `origin` continues that origin's record; without one the session is the origin. Negative: an `origin` empty, over 200 characters or not printable is 400 and starts nothing; another space's origin is never continued | `test/coordinator.test.ts`, `test/server/api.test.ts` |
 | CO4 | Records are sealed and written only by the coordinator; admins read all, a member those whose sessions they may read. Negative: no agent tool writes a record; a member reads no record of a session hidden from them (`personalSessions: owner` included); another space's records 404 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
-| HO1 | `hand_over` parks the run and resumes it with `joined`, `started`, `answered` or `declined`. Negative: a `need` or `why` over 2,000 characters or more than 20 references is a tool error and parks nothing | `test/coordinator.test.ts` |
+| CO5 | Negative: the coordinator's sessions and runs are in no session or run route for a member or an admin (read, history, message, assign, close, stop: 404 as an unknown id) and never listed or counted | `test/server/coordinator-api.test.ts` |
+| HO1 | `hand_over` parks the run and resumes it with `joined`, `started`, `answered` or `declined`. Negative: a `need` or `why` over 2,000 characters or more than 20 references is a tool error and parks nothing; a coordinator's reason that starts like a server text still comes enveloped | `test/coordinator.test.ts` |
 | HO2 | `started` goes only to an agent holding the connections the references need, and carries references, not content. Negative: an agent without them is never started; no object's content appears in the trigger body | `test/coordinator.test.ts` |
-| HO3 | An open item for the same references is `joined`, not started again | `test/coordinator.test.ts` |
+| HO3 | An open item for the same references is `joined`, not started again, and the answer says so when another agent was named | `test/coordinator.test.ts` |
 | HO4 | Negative: no agent has `delegate`; a session the coordinator started cannot delegate | `test/coordinator.test.ts` |
+| HO5 | However the coordinator's run ends, what was delivered to it and not answered is declined and the handing runs resume; a hand-over that came meanwhile gets its next run after a failed or limited run. Negative: after a stop or a closed session nothing is left waiting; a run failing before it took any queues no run again; the host is told nothing | `test/coordinator.test.ts` |
 | SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts`, `test/adapters/conformance.test.ts` |
 | SQ2 | Negative: an answer drawn from a connection the receiving agent lacks is passed on only as `in hand`, with no content | `test/coordinator.test.ts` |
-| LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only | `test/coordinator.test.ts`, `test/notify.test.ts` |
+| LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item | `test/coordinator.test.ts`, `test/notify.test.ts` |
 | LP2 | At the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent; the next month starts at 0. Negative: a cap below 1, above 10,000 or not an integer 400; a member 403 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
 | LP3 | The coordinator's model calls are charged to the space's credit, marked `coordinator` in usage | `test/credit.test.ts` |
 | ME1 | A session's end makes one proposal (add, change, drop, each with sources and origin); its owners apply it line by line. Negative: a non-owner 403; nothing is written before it is applied; a proposal older than 7 days is dropped and writes nothing | `test/memory.test.ts`, `test/server/memory-api.test.ts` |

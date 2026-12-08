@@ -45,7 +45,9 @@
 - **A space's coordinator** ([requirement 0005](0005-coordinators-and-memory.md))
   is an agent of kind `coordinator`: left out of the agents list unless
   asked with `?include=coordinator`, and every other agent route answers
-  404 for it. Every agent in the list carries its `kind`.
+  404 for it, as every session and run route does for its sessions and
+  runs, which the sessions list leaves out. Every agent in the list carries
+  its `kind`.
 - **Its owner leaving the team** disables it at once: it starts no run, and
   a working run is stopped at its next save. It stays in the team, and
   works again if its owner is invited back. Whether it is disabled is read

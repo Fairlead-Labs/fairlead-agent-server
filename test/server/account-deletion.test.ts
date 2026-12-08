@@ -37,6 +37,7 @@ beforeAll(async () => {
       connections: w.connections,
       sealer: w.sealer,
       work: w.work,
+      coordination: w.coordination,
       sessionSettings: w.sessionSettings,
       senders: hostTokenSender(HOST_TOKEN),
       accountDeletion: {
@@ -139,6 +140,26 @@ describe("deleted accounts (requirement 0003)", () => {
     w.advance(3_600_000);
     expect((await deletion(ada.who.subject)).status).toBe(204);
     expect(await userRow(ada.who.subject)).toMatchObject({ deleted_at: first });
+  });
+
+  it("DL2: a personal space with a coordinator, its records and hand-overs goes too", async () => {
+    const who = await person();
+    const space = (await request(who.token, "POST", "/me/personal-space")).body.id as string;
+    const profileId = (await request(who.token, "POST", `/teams/${space}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" })).body.id as string;
+    expect((await request(who.token, "PUT", `/teams/${space}/coordinator`, { enabled: true, profileId })).status).toBe(200);
+    const agentId = (await request(who.token, "POST", `/teams/${space}/agents`, { name: "Mine", personal: true, profileId })).body.id as string;
+    const sessionId = (await request(who.token, "POST", `/teams/${space}/agents/${agentId}/sessions`, { message: "Sort my mail." })).body.sessionId as string;
+    const [run] = await w.store.forTeam(space).listRuns({ sessionId });
+    const records = w.coordination.store.forTeam(space);
+    const record = await records.recordFor(sessionId, w.at.toISOString());
+    await records.insertHandOver({
+      id: randomUUID(), teamId: space, recordId: record.id, runId: run!.id, sessionId, agentId, references: [], body: await w.sealer.seal(space, "hand-over", "{}"),
+      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null,
+    });
+
+    expect((await deletion(who.subject)).status).toBe(204);
+    for (const table of ["hand_overs", "coordination_records", "coordinators", "agents", "sessions", "profiles"])
+      expect(await rowsIn(space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
   });
 
   it("DL1: a person the server never saw is marked too, so a product sharing the directory learns of it", async () => {

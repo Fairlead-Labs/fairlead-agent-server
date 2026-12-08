@@ -39,6 +39,7 @@ export const REFERENCES_MAX = 20;
 export const CAP_TEXT = "the coordinator's limit is reached: do the work yourself or ask your owners";
 const OFF_TEXT = "the coordinator was switched off: do the work yourself or ask your owners";
 const UNANSWERED_TEXT = "the coordinator ended its run without an answer: do the work yourself or ask your owners";
+const loopText = (hours: number) => `declined by the loop rule: the item went back to an agent that held it within the last ${hours} hours`;
 const ANSWER_MAX = 4_000;
 const RECORD_MAX = 64 * 1024;
 const PRINTABLE = /^[\x21-\x7e]{1,200}$/;
@@ -178,7 +179,8 @@ export interface HandOver {
 
 export interface TeamCoordinationStore {
   settings(): Promise<CoordinatorSettings | undefined>;
-  insertSettings(agentId: string, enabled: boolean, runsPerMonth: number, at: string): Promise<void>;
+  /** The coordinator's agent row and its setting, in one write; false when the space has one already (made meanwhile). */
+  create(agentId: string, profileId: string | null, enabled: boolean, runsPerMonth: number, at: string): Promise<boolean>;
   /** Compare-and-set on `version`. */
   updateSettings(version: number, changes: Partial<Pick<CoordinatorSettings, "enabled" | "runsPerMonth">>, at: string): Promise<CoordinatorSettings | undefined>;
   /** True the first time for the month. */
@@ -259,8 +261,18 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
     return rows[0] && settingsOf(rows[0]);
   }
 
-  async insertSettings(agentId: string, enabled: boolean, runsPerMonth: number, at: string) {
-    await this.tx((tx) => tx.query("INSERT INTO coordinators (team_id, agent_id, enabled, runs_per_month, updated_at, version) VALUES ($1, $2, $3, $4, $5, 1)", [this.teamId, agentId, enabled, runsPerMonth, at]));
+  async create(agentId: string, profileId: string | null, enabled: boolean, runsPerMonth: number, at: string) {
+    return this.tx(async (tx) => {
+      const { rows } = await tx.query(
+        `INSERT INTO agents (id, team_id, kind, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version)
+         VALUES ($1, $2, 'coordinator', 'Coordinator', '', NULL, $3, '{}', NULL, '{}', 'UTC', 'en', false, 1, $4, $4, NULL, 1)
+         ON CONFLICT (team_id) WHERE kind = 'coordinator' DO NOTHING RETURNING id`,
+        [agentId, this.teamId, profileId, at],
+      );
+      if (rows.length === 0) return false;
+      await tx.query("INSERT INTO coordinators (team_id, agent_id, enabled, runs_per_month, updated_at, version) VALUES ($1, $2, $3, $4, $5, 1)", [this.teamId, agentId, enabled, runsPerMonth, at]);
+      return true;
+    });
   }
 
   async updateSettings(version: number, changes: Partial<Pick<CoordinatorSettings, "enabled" | "runsPerMonth">>, at: string) {
@@ -506,11 +518,12 @@ export function createCoordination(deps: CoordinationDependencies) {
     return [...new Set(references.map((r) => r.connection))].filter((name) => name !== "host" && !own.has(name));
   }
 
-  /** The item's hand-overs in the loop window: by its references, else by its record. */
+  /** The item's hand-overs in the loop window, by its references; one without references is no earlier one's item. */
   async function sameItem(teamId: string, handOver: HandOver): Promise<HandOver[]> {
+    if (handOver.references.length === 0) return [];
     const since = new Date(now().getTime() - loopHours * 3_600_000).toISOString();
     const recent = await store.forTeam(teamId).listHandOvers({ since });
-    return recent.filter((h) => (handOver.references.length > 0 ? overlap(h.references, handOver.references) : h.recordId === handOver.recordId));
+    return recent.filter((h) => overlap(h.references, handOver.references));
   }
 
   /**
@@ -519,8 +532,7 @@ export function createCoordination(deps: CoordinationDependencies) {
    * the time and the count.
    */
   async function loop(teamId: string, handOver: HandOver, count: number) {
-    const reason = `declined by the loop rule: the item went back to an agent that held it within the last ${loopHours} hours`;
-    if (!(await decline(teamId, handOver, reason))) return;
+    if (!(await decline(teamId, handOver, loopText(loopHours)))) return;
     const team = runs.forTeam(teamId);
     const stopped = await changeRun(teamId, handOver.runId, (run) =>
       OPEN_RUN_STATES.includes(run.state) ? { state: "cancelled", endedAt: at(), stopReason: "loop", sliceStartedAt: null, waitingOn: null } : undefined,
@@ -573,6 +585,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       if (!join || join.state !== "open" || join.id === handOver.sessionId || !(await teamAgent(teamId, join.agentId))) return fail("No open session of a team agent of that id (the handing session excluded).");
     } else if (handOver.references.length > 0) {
       // HO3: an open item holding the same references is joined, never started again.
+      // ponytail: every hand-over of the space read per call; a lookup by references (an index on `refs`) when spaces hand over thousands.
       for (const item of await coordination.listHandOvers({ since: "1970-01-01T00:00:00.000Z" })) {
         if ((item.outcome !== "started" && item.outcome !== "joined") || item.toSessionId === null || item.toSessionId === handOver.sessionId || !sameSet(item.references, handOver.references)) continue;
         const session = await team.findSession(item.toSessionId);
@@ -612,6 +625,11 @@ export function createCoordination(deps: CoordinationDependencies) {
     const outcome = join ? "joined" : "started";
     const answered = await coordination.answerHandOver(handOver.id, { outcome, answer: null, toAgentId: agent.id, toSessionId: received.sessionId, answeredAt: at() });
     if (answered) await resume(teamId, answered);
+    // Joined by the server to the open item while another agent was named: said, so the coordinator's records stay true.
+    if (join && typeof input["sessionId"] !== "string" && typeof input["agentId"] === "string" && input["agentId"] !== agent.id) {
+      const named = await teamAgent(teamId, input["agentId"]);
+      return { text: `joined: ${agent.name} in session ${received.sessionId} (the open item holding the same references), not ${named?.name ?? "the agent"} as named.` };
+    }
     return { text: `${outcome}: ${agent.name} in session ${received.sessionId}.` };
   }
 
@@ -646,6 +664,23 @@ export function createCoordination(deps: CoordinationDependencies) {
     return { id: record.id, origin: record.origin, state: record.state, items, decisions: doc.decisions, waiting: doc.waiting, sent: doc.sent, handOvers, createdAt: record.createdAt, updatedAt: record.updatedAt, closedAt: record.closedAt };
   }
 
+  /**
+   * A coordinator's run ended, however it ended (HO5): in the runner, stopped,
+   * its session closed or the coordinator switched off. The one place each of
+   * those comes through: the hand-overs delivered to the run and left
+   * unanswered are declined and the runs that handed them over resume; with
+   * `declineWaiting`, those still waiting in its session too, since no run of
+   * the coordinator will take them. Nothing of it reaches the host.
+   */
+  async function runEnded(teamId: string, run: Pick<Run, "id" | "sessionId">, { declineWaiting }: { declineWaiting: boolean }): Promise<void> {
+    for (const trigger of await runs.forTeam(teamId).listTriggers(run.sessionId)) {
+      if (!trigger.reference.startsWith("hand-over:") || (trigger.runId !== run.id && !(declineWaiting && trigger.runId === null))) continue;
+      const handOver = await store.forTeam(teamId).findHandOver(trigger.reference.slice("hand-over:".length));
+      if (handOver && handOver.outcome === null) await decline(teamId, handOver, UNANSWERED_TEXT);
+    }
+  }
+  work.onCoordinatorRunEnded((teamId, run) => runEnded(teamId, run, { declineWaiting: true }));
+
   return {
     store,
     loopHours,
@@ -667,30 +702,14 @@ export function createCoordination(deps: CoordinationDependencies) {
       let settings = await coordination.settings();
       if (given.enabled === true && (given.profileId ?? settings?.profileId ?? null) === null) throw new CoordinationError("invalid");
       if (!settings) {
-        const stamp = at();
-        const id = randomUUID();
-        await team.insertAgent({
-          id,
-          teamId,
-          kind: "coordinator",
-          name: "Coordinator",
-          description: "",
-          ownerUserId: null,
-          profileId: given.profileId ?? null,
-          limits: {},
-          playbook: null,
-          defaultOwnerUserIds: [],
-          timeZone: "UTC",
-          language: "en",
-          paused: false,
-          maxActiveSessions: 1,
-          createdAt: stamp,
-          updatedAt: stamp,
-          removedAt: null,
-          version: 1,
+        // The first setting makes it: agent row and setting in one write; one made meanwhile by another first setting takes this one as a change.
+        const made = await coordination.create(randomUUID(), given.profileId ?? null, given.enabled ?? false, given.runsPerMonth ?? DEFAULT_RUNS_PER_MONTH, at()).catch((error: unknown) => {
+          if ((error as { code?: unknown }).code === "23503") throw new UnknownProfileError();
+          throw error;
         });
-        await coordination.insertSettings(id, given.enabled ?? false, given.runsPerMonth ?? DEFAULT_RUNS_PER_MONTH, stamp);
-        return (await coordination.settings())!;
+        settings = (await coordination.settings())!;
+        if (made) return settings;
+        if (given.enabled === true && (given.profileId ?? settings.profileId) === null) throw new CoordinationError("invalid");
       }
       for (let attempt = 0; given.profileId !== undefined && attempt < 5; attempt += 1) {
         const agent = (await team.findAgent(settings.agentId))!;
@@ -781,7 +800,8 @@ export function createCoordination(deps: CoordinationDependencies) {
         case "answered":
           return { text: `answered: the coordinator's answer:\n${envelope(said)}` };
         default:
-          return { text: [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT].includes(said) || said.startsWith("declined by the loop rule") ? `declined: ${said}.` : `declined: the coordinator's reason:\n${envelope(said)}` };
+          // The server's own texts, compared whole; anything else is the coordinator's words.
+          return { text: [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT, loopText(loopHours)].includes(said) ? `declined: ${said}.` : `declined: the coordinator's reason:\n${envelope(said)}` };
       }
     },
 
@@ -825,14 +845,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       return roster;
     },
 
-    /** A coordinator's run ended: the hand-overs it was given and left unanswered are declined, their runs resumed. */
-    async runEnded(teamId: string, run: Pick<Run, "id" | "sessionId">): Promise<void> {
-      for (const trigger of await runs.forTeam(teamId).listTriggers(run.sessionId)) {
-        if (trigger.runId !== run.id || !trigger.reference.startsWith("hand-over:")) continue;
-        const handOver = await store.forTeam(teamId).findHandOver(trigger.reference.slice("hand-over:".length));
-        if (handOver && handOver.outcome === null) await decline(teamId, handOver, UNANSWERED_TEXT);
-      }
-    },
+    runEnded,
   };
 }
 

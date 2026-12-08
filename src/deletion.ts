@@ -6,8 +6,8 @@ import type { Work } from "./work.js";
  * A deleted account (requirement 0003, *Deleted accounts*), told by the
  * sign-in service at `POST /users/deleted`: the user's directory row is
  * marked (`deleted_at`, kept from the first time; the email cleared), then
- * everything of the server's in their personal space goes (agents,
- * profiles, connections, sessions with their activity, runs, questions,
+ * everything of the server's in their personal space goes (agents, its
+ * coordinator with its records and hand-overs, profiles, connections, sessions with their activity, runs, questions,
  * triggers, usage, the space's session settings and its key), their personal agents in teams are removed (their
  * open sessions closed, their credentials deleted), and they leave every session's and agent's owners.
  *
@@ -18,7 +18,7 @@ import type { Work } from "./work.js";
  */
 
 /** The personal space's tables, children first (foreign keys). */
-const SPACE_TABLES = ["questions", "steps", "triggers", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
+const SPACE_TABLES = ["questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
 
 export type DeleteUser = (identity: { issuer: string; subject: string }) => Promise<void>;
 

@@ -34,7 +34,11 @@ a space shows each of them what only one agent's grants reached.
    pick its model profile. It holds no credential at any service: it reads
    the space's work and delegates, and agents act under their own grants.
    Each of its runs starts fresh from its records and what woke it, and
-   ends by writing the records back.
+   ends by writing the records back. Its records are the view of its work:
+   its sessions and runs are not shown or steered as sessions, by anyone,
+   and switching it off is the way to stop it. However one of its runs
+   ends, what was handed to it and not answered is declined, so no agent
+   waits on it for ever.
 2. **A record per origin.** An origin is what started a piece of work: an
    object at a service that a trigger names (a mail thread, a task), or a
    session a person started. The coordinator keeps one record per origin:
