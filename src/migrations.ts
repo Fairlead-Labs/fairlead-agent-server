@@ -498,6 +498,20 @@ const INHERITED_LIMITS = [
   `UPDATE agents SET limits = limits - 'runsPerTrigger' WHERE limits->'runsPerTrigger' = '10'::jsonb`,
 ];
 
+/**
+ * What started a piece of work (requirement 0005, CO3): a trigger's
+ * `origin` as it named it; a session's, the one its first trigger named,
+ * else its own id. A session made before is its own origin; a session's
+ * is always set.
+ */
+const SESSION_ORIGIN = [
+  `ALTER TABLE triggers ADD COLUMN origin text CHECK (char_length(origin) BETWEEN 1 AND 200)`,
+  `ALTER TABLE sessions ADD COLUMN origin text CHECK (char_length(origin) BETWEEN 1 AND 200)`,
+  `UPDATE sessions SET origin = id::text`,
+  `ALTER TABLE sessions ALTER COLUMN origin SET NOT NULL`,
+  `CREATE INDEX sessions_origin ON sessions (team_id, origin)`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -511,6 +525,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0010-no-ask-owners", statements: NO_ASK_OWNERS },
   { name: "0011-recommended-models", statements: RECOMMENDED },
   { name: "0012-inherited-limits", statements: INHERITED_LIMITS },
+  { name: "0013-session-origin", statements: SESSION_ORIGIN },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

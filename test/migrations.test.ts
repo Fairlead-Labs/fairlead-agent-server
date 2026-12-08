@@ -56,7 +56,7 @@ describe("migrations (requirement 0002)", () => {
          ($1, $3, 'Clerk', NULL, $5, now(), now(), NULL, 1), ($2, $4, 'Helper', $6, $5, now(), now(), '2026-11-22T10:00:00Z', 1)`,
       [agentA, agentB, teamA, teamB, limits, owner],
     );
-    await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1)`, [session, teamA, agentA]);
+    await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, $4)`, [session, teamA, agentA, session]);
     await db.query(
       `INSERT INTO ${SERVER_SCHEMA}.runs (id, team_id, session_id, agent_id, state, cause, queued_at, claimed_at, slice_started_at, ended_at, transcript, version) VALUES
          ($1, $3, $4, $5, 'working', 'trigger', now(), now(), '2026-11-23T09:00:00Z', NULL, '{"secret": true}', 1),
@@ -114,11 +114,30 @@ describe("migrations (requirement 0002)", () => {
          ($2, $3, 'Changed', '{"steps":50,"inputTokens":null,"runsPerTrigger":10}', 5, now(), now(), 1)`,
       [plain, changed, team],
     );
-    expect(await migrateDatabase(db)).toEqual(["0012-inherited-limits"]);
+    expect(await migrateDatabase(db)).toEqual(["0012-inherited-limits", "0013-session-origin"]);
     expect((await db.query(`SELECT name, limits, max_active_sessions FROM ${s}.agents ORDER BY name DESC`)).rows).toEqual([
       { name: "Plain", limits: {}, max_active_sessions: null },
       { name: "Changed", limits: { steps: 50, inputTokens: null }, max_active_sessions: 5 },
     ]);
+    await db.close();
+  });
+
+  it("CO3: a session made before is its own origin; a trigger made before names none. Negative: a session without an origin refused", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0013"), SERVER_SCHEMA);
+    const [team, agent, session] = [randomUUID(), randomUUID(), randomUUID()];
+    const s = SERVER_SCHEMA;
+    await db.query(`INSERT INTO ${s}.agents (id, team_id, name, limits, created_at, updated_at, version) VALUES ($1, $2, 'Clerk', '{}', now(), now(), 1)`, [agent, team]);
+    await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', '{}', now(), now(), now(), 1)`, [session, team, agent]);
+    await db.query(`INSERT INTO ${s}.triggers (id, team_id, session_id, agent_id, sender, event, reference, received_at) VALUES ($1, $2, $3, $4, 'host', 'e', 'r1', now())`, [randomUUID(), team, session, agent]);
+    expect(await migrateDatabase(db)).toEqual(["0013-session-origin"]);
+    expect((await db.query(`SELECT origin FROM ${s}.sessions`)).rows).toEqual([{ origin: session }]);
+    expect((await db.query(`SELECT origin FROM ${s}.triggers`)).rows).toEqual([{ origin: null }]);
+    // Negative: from now on every session names its origin.
+    await expect(
+      db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', '{}', now(), now(), now(), 1)`, [randomUUID(), team, agent]),
+    ).rejects.toThrow(/not-null|null value/);
     await db.close();
   });
 
@@ -143,7 +162,7 @@ describe("migrations (requirement 0002)", () => {
       [run, team, mine, personal],
     );
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models", "0012-inherited-limits"]);
+    expect(await migrateDatabase(db)).toEqual(["0009-sessions-page", "0010-no-ask-owners", "0011-recommended-models", "0012-inherited-limits", "0013-session-origin"]);
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents' AND column_name = 'ask_owners'", [s])).rows).toEqual([]);
     expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
     expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([

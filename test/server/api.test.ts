@@ -469,6 +469,43 @@ describe("the host's triggers (requirement 0002)", () => {
     expect((await request(HOST_TOKEN, "POST", "/triggers", { ...trigger(), sessionId: second.body.sessionId, close: true })).status).toBe(409);
   });
 
+  it("CO3: a trigger's `origin` is kept on the trigger and on the session it starts; a session without one is its own origin; both read and listed", async () => {
+    const { teamId, admin } = await team();
+    const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const trigger = (extra: Record<string, unknown> = {}) => ({ teamId, agentId: agent.id, event: "mail.received", reference: randomUUID(), ...extra });
+    const origin = `mail:${randomUUID()}:<thread-7@example.test>`;
+    const named = await request(HOST_TOKEN, "POST", "/triggers", trigger({ origin }));
+    expect(named.status).toBe(202);
+    const plain = await request(HOST_TOKEN, "POST", "/triggers", trigger());
+    const runs = w.store.forTeam(teamId);
+    expect((await runs.listTriggers(named.body.sessionId)).map((t) => t.origin)).toEqual([origin]);
+    expect((await runs.listTriggers(plain.body.sessionId)).map((t) => t.origin)).toEqual([null]);
+    expect((await request(admin, "GET", `/teams/${teamId}/sessions/${named.body.sessionId}`)).body).toMatchObject({ origin });
+    expect((await request(admin, "GET", `/teams/${teamId}/sessions/${plain.body.sessionId}`)).body).toMatchObject({ origin: plain.body.sessionId });
+    const listed = (await request(admin, "GET", `/teams/${teamId}/sessions`)).body.sessions as { id: string; origin: string }[];
+    expect(Object.fromEntries(listed.map((s) => [s.id, s.origin]))).toEqual({ [named.body.sessionId]: origin, [plain.body.sessionId]: plain.body.sessionId });
+    // A trigger continuing a session keeps its own origin; the session keeps the one it started with.
+    const other = `task:${randomUUID()}`;
+    expect((await request(HOST_TOKEN, "POST", "/triggers", trigger({ sessionId: named.body.sessionId, origin: other }))).status).toBe(202);
+    expect((await runs.listTriggers(named.body.sessionId)).map((t) => t.origin)).toEqual([origin, other]);
+    expect((await request(admin, "GET", `/teams/${teamId}/sessions/${named.body.sessionId}`)).body).toMatchObject({ origin });
+    expect((await request(HOST_TOKEN, "POST", "/triggers", trigger({ origin: "x".repeat(200) }))).status).toBe(202);
+  });
+
+  it("negative (CO3): an `origin` empty, over 200 characters, not printable or not a string is 400 and starts nothing", async () => {
+    const { teamId, admin } = await team();
+    const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const started = await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference: randomUUID() });
+    for (const origin of ["", "x".repeat(201), "thread\u00007", "thread\n7", "two words", "fünf", 7, null, ["a"]]) {
+      const reference = randomUUID();
+      expect((await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference, origin })).status, JSON.stringify(origin)).toBe(400);
+      expect((await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference, origin, sessionId: started.body.sessionId })).status, JSON.stringify(origin)).toBe(400);
+      expect(await w.store.forTeam(teamId).findTriggerByReference(agent.id, "host", reference)).toBeUndefined();
+    }
+    expect((await w.store.forTeam(teamId).listSessions()).map((s) => s.id)).toEqual([started.body.sessionId]);
+    expect(await w.store.forTeam(teamId).listTriggers(started.body.sessionId)).toHaveLength(1);
+  });
+
   it("HK5: by identity, a token of the configured issuer for the audience naming the host's subject; another subject or audience is 401", async () => {
     const byIdentity = appWith(hostIdentitySender({ issuer: issuer.url, audience: AUDIENCE, subject: "host@example.test" }));
     const { teamId, admin } = await team();

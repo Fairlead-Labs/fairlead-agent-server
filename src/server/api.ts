@@ -293,6 +293,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (given["dueOn"] !== undefined && typeof given["dueOn"] !== "string") return c.json({ error: "Invalid request" }, 400);
     if (given["close"] !== undefined && typeof given["close"] !== "boolean") return c.json({ error: "Invalid request" }, 400);
     if (given["actorUserId"] !== undefined && typeof given["actorUserId"] !== "string") return c.json({ error: "Invalid request" }, 400);
+    if (given["origin"] !== undefined && typeof given["origin"] !== "string") return c.json({ error: "Invalid request" }, 400);
     const labels: Record<string, string | null> = {};
     for (const key of ["title", "projectId", "projectName", "taskId"]) {
       const value = given[key];
@@ -314,6 +315,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       ...(typeof given["dueOn"] === "string" ? { dueOn: given["dueOn"] } : {}),
       ...(given["close"] === true ? { close: true } : {}),
       ...(typeof given["actorUserId"] === "string" ? { actorUserId: given["actorUserId"] } : {}),
+      ...(typeof given["origin"] === "string" ? { origin: given["origin"] } : {}),
       ...labels,
     });
     return c.json(result, result.duplicate ? 200 : 202);

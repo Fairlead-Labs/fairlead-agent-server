@@ -30,8 +30,9 @@ async function teamWithSession(sessionOverrides: Partial<Session> = {}) {
   const teamId = randomUUID();
   const agent = newAgent(teamId);
   await agents.forTeam(teamId).insertAgent(agent);
+  const id = randomUUID();
   const session: Session = {
-    id: randomUUID(),
+    id,
     teamId,
     agentId: agent.id,
     state: "open",
@@ -47,6 +48,7 @@ async function teamWithSession(sessionOverrides: Partial<Session> = {}) {
     projectId: null,
     projectName: null,
     taskId: null,
+    origin: id,
     version: 1,
     ...sessionOverrides,
   };
@@ -178,7 +180,7 @@ describe("the runs store (requirement 0001)", () => {
 
   it("AS10: a reference starts work once per agent and sender; triggers are delivered to one run, in order", async () => {
     const { team, session, teamId, agent } = await teamWithSession();
-    const trigger = (reference: string, at = T0) => ({ id: randomUUID(), teamId, sessionId: session.id, agentId: agent.id, sender: "host" as const, userId: null, event: "task.assigned", reference, body: sealed, receivedAt: at, runId: null });
+    const trigger = (reference: string, at = T0) => ({ id: randomUUID(), teamId, sessionId: session.id, agentId: agent.id, sender: "host" as const, userId: null, event: "task.assigned", reference, body: sealed, receivedAt: at, runId: null, origin: null });
     const first = trigger("r1");
     expect(await team.insertTrigger(first)).toEqual({ stored: "ok" });
     expect(await team.insertTrigger(trigger("r1"))).toMatchObject({ stored: "exists", trigger: { id: first.id } });
@@ -213,7 +215,7 @@ describe("the runs store (requirement 0001)", () => {
     await team.insertRun(run);
     expect(await team.closeFinishedSessions(new Date(T0)), "its run open").toBe(0);
     await team.updateRun(run.id, 1, { state: "completed", endedAt: T0 });
-    const trigger = { id: randomUUID(), teamId: session.teamId, sessionId: session.id, agentId: session.agentId, sender: "host" as const, userId: null, event: "e", reference: randomUUID(), body: sealed, receivedAt: T0, runId: null };
+    const trigger = { id: randomUUID(), teamId: session.teamId, sessionId: session.id, agentId: session.agentId, sender: "host" as const, userId: null, event: "e", reference: randomUUID(), body: sealed, receivedAt: T0, runId: null, origin: null };
     await team.insertTrigger(trigger);
     expect(await team.closeFinishedSessions(new Date(T0)), "a trigger waiting").toBe(0);
     await team.deliverTriggers([trigger.id], run.id);
@@ -228,7 +230,7 @@ describe("the runs store (requirement 0001)", () => {
     const { team, session, teamId, agent } = await teamWithSession();
     const old = runOf(session, { state: "completed", endedAt: later(-31 * 24 * 60), transcript: sealed, summary: sealed, result: sealed, steps: 4 });
     await team.insertRun(old);
-    await team.insertTrigger({ id: randomUUID(), teamId, sessionId: session.id, agentId: agent.id, sender: "host", userId: null, event: "e", reference: "old", body: sealed, receivedAt: T0, runId: null });
+    await team.insertTrigger({ id: randomUUID(), teamId, sessionId: session.id, agentId: agent.id, sender: "host", userId: null, event: "e", reference: "old", body: sealed, receivedAt: T0, runId: null, origin: null });
     const [t] = await team.listTriggers(session.id);
     await team.deliverTriggers([t!.id], old.id);
     const recent = runOf(session, { state: "completed", endedAt: later(-1), transcript: sealed });
@@ -297,6 +299,21 @@ describe("a team's sessions as one page (requirement 0004)", () => {
     const run = runOf(session, { queuedAt: later(30), createdAt: T0 });
     await team.insertRun(run);
     expect((await team.findRun(run.id))!.createdAt).toBe(T0);
+  });
+
+  it("CO3: a session's and a trigger's origin kept and read, in the list too. Negative: over 200 characters refused by the database; another team never reads its triggers", async () => {
+    const { team, session, teamId, agent } = await teamWithSession({ origin: "mail:m1:<thread-7@example.test>" });
+    const own = await teamWithSession();
+    expect(await team.findSession(session.id)).toMatchObject({ origin: "mail:m1:<thread-7@example.test>" });
+    expect((await own.team.findSession(own.session.id))!.origin).toBe(own.session.id);
+    const page = await team.listSessionPage({ viewer: "u-ada", hidePersonal: false, state: "all", limit: 100 });
+    expect(page.sessions.map(({ session: s }) => s.origin)).toEqual(["mail:m1:<thread-7@example.test>"]);
+    const trigger = { id: randomUUID(), teamId, sessionId: session.id, agentId: agent.id, sender: "host" as const, userId: null, event: "e", reference: randomUUID(), body: sealed, receivedAt: T0, runId: null };
+    await team.insertTrigger({ ...trigger, origin: "task:t-7" });
+    await team.insertTrigger({ ...trigger, id: randomUUID(), reference: randomUUID(), origin: null });
+    expect((await team.listTriggers(session.id)).map((t) => t.origin)).toEqual(["task:t-7", null]);
+    expect(await own.team.listTriggers(session.id)).toEqual([]);
+    await expect(team.insertSession({ ...session, id: randomUUID(), origin: "x".repeat(201) }), "the length checked by the database too").rejects.toThrow();
   });
 
   it("negative (AS17, AS21–AS23): another team's activity, labels, sessions and session settings are never listed, read or changed", async () => {

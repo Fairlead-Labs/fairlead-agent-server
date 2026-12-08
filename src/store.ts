@@ -50,6 +50,8 @@ export interface Session {
   projectId: string | null;
   projectName: string | null;
   taskId: string | null;
+  /** What started its work (requirement 0005, CO3): the origin its first trigger named, else its own id. */
+  origin: string;
   version: number;
 }
 
@@ -125,6 +127,8 @@ export interface Trigger {
   receivedAt: string;
   /** The run it was handed to; null until then. */
   runId: string | null;
+  /** What the work is about, as its sender named it (requirement 0005, CO3); null when it named none. */
+  origin: string | null;
 }
 
 /** What a run in `input_required` or `auth_required` waits for. `connection` null is the host connection. */
@@ -414,11 +418,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const json = (v: unknown) => (v === null || v === undefined ? null : JSON.stringify(v));
 
 const SESSION_COLUMNS =
-  "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version, title, project_id, project_name, task_id";
+  "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version, title, project_id, project_name, task_id, origin";
 const RUN_COLUMNS = `id, team_id, session_id, agent_id, state, cause, priority, due_on, queued_at, claimed_at, slice_started_at, ended_at, stop_reason, model,
   steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at`;
 const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros";
-const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id";
+const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin";
 const QUESTION_COLUMNS = "id, team_id, session_id, run_id, kind, cause, body, state, answer, answered_by, created_at, answered_at, version";
 
 const sessionOf = (row: Row): Session => ({
@@ -438,6 +442,7 @@ const sessionOf = (row: Row): Session => ({
   projectId: (row["project_id"] as string | null) ?? null,
   projectName: (row["project_name"] as string | null) ?? null,
   taskId: (row["task_id"] as string | null) ?? null,
+  origin: row["origin"] as string,
   version: Number(row["version"]),
 });
 
@@ -516,6 +521,7 @@ const triggerOf = (row: Row): Trigger => ({
   body: (row["body"] as SealedValue | null) ?? null,
   receivedAt: iso(row["received_at"])!,
   runId: (row["run_id"] as string | null) ?? null,
+  origin: (row["origin"] as string | null) ?? null,
 });
 
 const questionOf = (row: Row): Question => ({
@@ -631,7 +637,7 @@ class PostgresTeamRunStore implements TeamRunStore {
 
   async insertSession(value: Session) {
     await this.tx((tx) =>
-      tx.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, [
+      tx.query(`INSERT INTO sessions (${SESSION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
         value.id,
         this.teamId,
         value.agentId,
@@ -649,6 +655,7 @@ class PostgresTeamRunStore implements TeamRunStore {
         value.projectId,
         value.projectName,
         value.taskId,
+        value.origin,
       ]),
     );
   }
@@ -835,9 +842,9 @@ class PostgresTeamRunStore implements TeamRunStore {
   async insertTrigger(value: Trigger): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }> {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<Row>(
-        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (team_id, agent_id, sender, reference) DO NOTHING RETURNING id`,
-        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId],
+        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin],
       );
       if (rows.length === 1) return { stored: "ok" as const };
       const before = await tx.query<Row>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE team_id = $1 AND agent_id = $2 AND sender = $3 AND reference = $4`, [
