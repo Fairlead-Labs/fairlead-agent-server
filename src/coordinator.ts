@@ -101,7 +101,7 @@ export const COORDINATOR_TOOLS: readonly FunctionTool[] = [
     name: "delegate",
     description:
       "Pass a hand-over on: to a team agent by `agentId` (its open session for the same origin continued, else a new one), or into an open session by `sessionId`. " +
-      "The agent must hold the connections the references name. The server joins an open item with the same references by itself, and refuses a hand-back to an agent that held the item within the loop window.",
+      "The agent must hold the connections the references name. The server joins an open item with the same references by itself, and refuses the agent that handed it over, and a hand-back to an agent that held the item within the loop window.",
     inputSchema: { type: "object", properties: { handOverId: { type: "string" }, agentId: { type: "string" }, sessionId: { type: "string" } }, required: ["handOverId"], additionalProperties: false },
   },
   {
@@ -594,6 +594,8 @@ export function createCoordination(deps: CoordinationDependencies) {
     }
     const agent = join ? await teamAgent(teamId, join.agentId) : typeof input["agentId"] === "string" ? await teamAgent(teamId, input["agentId"]) : undefined;
     if (!agent) return fail(typeof input["agentId"] === "string" ? "No team agent of that id." : "Name an agentId or a sessionId.");
+    // LP1: never back to the agent that handed it over, references or not (without them no loop is ever seen).
+    if (agent.id === handOver.agentId) return fail(`${agent.name} handed this over: choose another agent, or decline.`);
     const missing = await lacks(teamId, agent.id, handOver.references);
     if (missing.length > 0) return fail(`${agent.name} does not hold the connections the references need (${missing.join(", ")}): choose another agent, or decline.`);
     if (!join) {
@@ -858,7 +860,7 @@ export function coordinatorPrompt({ teamName, now, roster, loopHours }: { teamNa
       teamName === null ? "You are the coordinator of a personal space." : `You are the coordinator of the team ${teamName}.`,
       `Now is ${now.toISOString()}.`,
       "You hold no grant at any service and act at none. The space's agents hand work over to you with hand_over: what they need, why, and references (a connection and an object's id) to what they read. Answer each hand-over exactly once, by its handOverId:",
-      "- delegate: to a team agent holding the connections its references name (agentId), or into an open session (sessionId). The server joins an open item with the same references by itself and refuses a hand-back to an agent that held the item within the last " +
+      "- delegate: to a team agent holding the connections its references name (agentId), or into an open session (sessionId). The server joins an open item with the same references by itself, refuses the agent that handed it over, and refuses a hand-back to an agent that held the item within the last " +
         `${loopHours} hours.`,
       "- answer_hand_over `answered`: when your records already hold the answer.",
       "- answer_hand_over `declined`: with the reason, when no agent can take it.",

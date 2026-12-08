@@ -97,6 +97,10 @@
   handed over is stopped, its owners are told by a question of kind
   `loop`, and the host webhook gets `coordinator.loop` with the space, the
   time and the number of hand-overs, nothing else.
+- **Never back to the agent that handed it over.** A `delegate` naming
+  the agent that handed the work over, with references or without, is a
+  tool error ("choose another agent, or decline"); nothing is started and
+  no loop is declared, so the coordinator can still delegate or decline.
 - **A run cap per month.** The space's admins set the coordinator's runs
   per month (default 300, 1 to 10,000). At the cap every hand-over is
   `declined` with "the coordinator's limit is reached: do the work
@@ -239,7 +243,7 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 | HO5 | However the coordinator's run ends, what was delivered to it and not answered is declined and the handing runs resume; a hand-over that came meanwhile gets its next run after a failed or limited run. Negative: after a stop or a closed session nothing is left waiting; a run failing before it took any queues no run again; the host is told nothing | `test/coordinator.test.ts` |
 | SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts`, `test/adapters/conformance.test.ts` |
 | SQ2 | Negative: an answer drawn from a connection the receiving agent lacks is passed on only as `in hand`, with no content | `test/coordinator.test.ts` |
-| LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item | `test/coordinator.test.ts`, `test/notify.test.ts` |
+| LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item; never delegated back to the agent that handed it over, a tool error, with references or without | `test/coordinator.test.ts`, `test/notify.test.ts` |
 | LP2 | At the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent; the next month starts at 0. Negative: a cap below 1, above 10,000 or not an integer 400; a member 403 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
 | LP3 | The coordinator's model calls are charged to the space's credit, marked `coordinator` in usage | `test/credit.test.ts` |
 | ME1 | A session's end makes one proposal (add, change, drop, each with sources and origin); its owners apply it line by line. Negative: a non-owner 403; nothing is written before it is applied; a proposal older than 7 days is dropped and writes nothing | `test/memory.test.ts`, `test/server/memory-api.test.ts` |
