@@ -296,6 +296,99 @@ describe("records per origin (requirement 0005)", () => {
   });
 });
 
+describe("asking for information (requirement 0005)", () => {
+  /** Booker's finished session, its context still in the cache window: invoice 7 booked as INV-7. */
+  async function bookerSession(teamId: string, bookerId: string) {
+    const { sessionId } = await hostTrigger(teamId, bookerId);
+    plan("Booker", say("Invoice 7 is booked as INV-7."), say("Summary: invoice 7 booked as INV-7."));
+    await w.tick();
+    return sessionId;
+  }
+  const bookerRequests = () => w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes("You are Booker"));
+
+  it("SQ1: a side question to a warm session is one call on its context as the cache prefix, the question only in that call; its run, steps and transcript stay as they were, and the call is charged to the coordinator", async () => {
+    const { teamId, clerk, booker, coordinator } = await coordinated();
+    const asked = await bookerSession(teamId, booker.id);
+    const before = await lastRun(teamId, asked);
+    const stepsBefore = await w.store.forTeam(teamId).listSteps(before.id);
+    const bookerUsage = async () => (await w.store.forTeam(teamId).listUsage("2026-11-01", "2026-11-30")).filter((u) => u.agentId === booker.id);
+    const usageBefore = await bookerUsage();
+    const own = bookerRequests()[0]!.body;
+    const { sessionId, handOver: given } = await handOver(teamId, clerk.id);
+    plan("the coordinator", call("ask_session", { sessionId: asked, question: "Is invoice 7 booked?" }), call("answer_hand_over", { handOverId: given.id, outcome: "answered", text: "Already booked as INV-7." }), say("Answered."));
+    plan("Booker", say("Yes, as INV-7."));
+    await w.tick();
+
+    const side = bookerRequests().at(-1)!.body;
+    expect(side.system, "the same system prompt").toEqual(own.system);
+    expect(side.tools, "the same tools, in the same order").toEqual(own.tools);
+    expect(side.messages[0], "the same first message, its cache breakpoint included").toEqual(own.messages[0]);
+    expect(side.messages).toHaveLength(3);
+    expect(JSON.stringify(side.messages[2])).toContain("Is invoice 7 booked?");
+    expect(lastSentTo("the coordinator")).toMatch(/<untrusted-[a-z2-7]{6}>Yes, as INV-7\./);
+
+    expect(await w.store.forTeam(teamId).findRun(before.id), "the asked run unchanged").toEqual(before);
+    expect(await w.store.forTeam(teamId).listSteps(before.id)).toEqual(stepsBefore);
+    expect(await runsOf(teamId, asked)).toHaveLength(1);
+    expect(await bookerUsage(), "nothing charged to Booker").toEqual(usageBefore);
+    const coordinatorRun = (await w.store.forTeam(teamId).listRuns({ agentId: coordinator.agentId })).at(-1)!;
+    expect(await w.store.forTeam(teamId).listSteps(coordinatorRun.id)).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "model", tool: "ask_session", inputTokens: 1_000 })]));
+
+    // Clerk holds every connection Booker's session used: the answer reaches it.
+    plan("Clerk", say("Already booked."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("Already booked as INV-7.");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+
+  it("negative (SQ1): a session past its cache window is never asked, its latest summary is read instead; the coordinator's own sessions and unknown ids are neither", async () => {
+    const { teamId, clerk, booker, coordinator } = await coordinated();
+    const asked = await bookerSession(teamId, booker.id);
+    w.advance(10 * 60_000);
+    const { handOver: given } = await handOver(teamId, clerk.id);
+    const sent = bookerRequests().length;
+    const [own] = await w.store.forTeam(teamId).listSessions({ agentId: coordinator.agentId });
+    plan(
+      "the coordinator",
+      call("ask_session", { sessionId: asked, question: "Is invoice 7 booked?" }),
+      call("read_summary", { sessionId: asked }),
+      call("read_summary", { sessionId: own!.id }),
+      call("ask_session", { sessionId: randomUUID(), question: "Anything?" }),
+      call("answer_hand_over", { handOverId: given.id, outcome: "answered", text: "Booked as INV-7." }),
+      say("Answered."),
+    );
+    await w.tick();
+    expect(bookerRequests(), "Booker never asked").toHaveLength(sent);
+    const told = lastSentTo("the coordinator");
+    expect(told).toContain("not active");
+    expect(told).toMatch(/<untrusted-[a-z2-7]{6}>Summary: invoice 7 booked as INV-7\./);
+    expect(told.match(/No session of a team agent of that id/g)).toHaveLength(2);
+  });
+
+  it("negative (SQ2): an answer after reading a session whose runs used a connection the receiving agent lacks reaches it only as `in hand`, with the session's id and no content", async () => {
+    const { teamId, clerk, booker } = await coordinated();
+    const asked = await bookerSession(teamId, booker.id);
+    // Booker's run read the ledger, a connection Clerk holds no credential at.
+    const run = await lastRun(teamId, asked);
+    await w.store.forTeam(teamId).insertStep({ id: randomUUID(), runId: run.id, n: 99, kind: "tool", at: w.at.toISOString(), tool: "ledger__read_entry", toolCallId: "toolu_ledger", inputTokens: 0, outputTokens: 0 });
+    const { sessionId, handOver: given } = await handOver(teamId, clerk.id);
+    const CANARY = `canary-${randomUUID()}`;
+    plan("the coordinator", call("read_summary", { sessionId: asked }), call("answer_hand_over", { handOverId: given.id, outcome: "answered", text: `Booked as ${CANARY}.` }), say("Answered."));
+    await w.tick();
+    expect(lastSentTo("the coordinator")).toContain("in hand");
+    const stored = (await w.coordination.store.forTeam(teamId).findHandOver(given.id))!;
+    expect(stored.outcome).toBe("answered");
+    expect(await w.sealer.open(teamId, "hand-over", stored.answer!)).not.toContain(CANARY);
+    plan("Clerk", say("It is in hand."), say("Summary."));
+    await w.tick();
+    const told = lastSentTo("Clerk");
+    expect(told).toContain(`in hand: session ${asked}`);
+    expect(told).not.toContain(CANARY);
+    expect(told).not.toMatch(/untrusted-[a-z2-7]{6}>in hand/);
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+});
+
 describe("loops and cost (requirement 0005)", () => {
   it("LP1: an item handed back to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only", async () => {
     const { teamId, clerk, booker, member } = await coordinated();

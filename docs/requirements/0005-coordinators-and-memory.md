@@ -2,11 +2,11 @@
 
 - Status: **partly built.** Built: the coordinator's setting, records per
   origin, `hand_over` with its four outcomes, the loop window, the run cap
-  and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), and summaries
-  and progress ([requirement 0001](0001-runs.md)). Not built: waking the
-  coordinator at a session's end and for a daily review, closing and
-  purging records, side questions (SQ1–SQ2), hand-overs from and to
-  personal agents, and the memory (ME1–ME5).
+  and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), side
+  questions and summaries read (SQ1–SQ2), and summaries and progress
+  ([requirement 0001](0001-runs.md)). Not built: waking the coordinator at
+  a session's end and for a daily review, closing and purging records,
+  hand-overs from and to personal agents, and the memory (ME1–ME5).
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md).
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,
@@ -124,7 +124,8 @@
   (migration `0014-coordinator`). A record's document and a hand-over's
   need, reason and answer are sealed with the team's key.
 - **Its tools** are `read_records { origin? }`, `write_record { origin,
-  items?, decisions?, waiting?, sent? }`, `delegate { handOverId,
+  items?, decisions?, waiting?, sent? }`, `ask_session { sessionId,
+  question }`, `read_summary { sessionId }`, `delegate { handOverId,
   agentId?, sessionId? }` and `answer_hand_over { handOverId, outcome:
   answered | declined, text }`, and nothing else: no host tool, no
   connection, no `ask_person`. Its run starts from its prompt and what woke
@@ -162,6 +163,31 @@
   `coordinator.capped` is sent once a month.
 - **Switching it off** declines every open hand-over, resuming those runs,
   and stops the coordinator's runs.
+- **`ask_session`** asks a team agent's session (never the
+  coordinator's own or a personal agent's) whose newest run is `working`
+  or whose `cache_until` is still ahead, on that run's model. The call
+  sends the run's system prompt, its tools (the service's, then
+  `ask_person`, `hand_over` while the coordinator is on, `read_playbook`)
+  and its messages exactly as its own next call would, so the provider's
+  cache reads them; every call still open gets a "not answered yet" result
+  in this request only, and the question (in an envelope) comes last, with
+  no tool allowed. Nothing is written to the asked run: no step, no
+  transcript, no usage. The call is a step of the coordinator's run (kind
+  `model`, tool `ask_session`) and is billed to the coordinator's agent;
+  the answer comes back enveloped. A session that is not active, on
+  another model than its run's, or whose model or credit is not available
+  is not asked: the tool error points to `read_summary`.
+- **`read_summary`** answers the newest summary any run of the session
+  left, enveloped, or says there is none yet.
+- **In hand (SQ2).** The connections a session used are those its runs'
+  tool steps name (`<connection>__<tool>`). When the coordinator answers a
+  hand-over `answered` in a run that asked or read a session that used a
+  connection the handing agent holds no active credential at, the server
+  stores and sends only "in hand: session {id} has this; its content is
+  not passed on, …" (a fixed text, not enveloped) and tells the
+  coordinator its text was not passed on. The check counts every session
+  the run asked or read, whether or not the answer drew on it: it errs
+  towards `in hand`.
 - **The answer to a `loop` question** goes to the session as a person's
   message.
 - **The host** sees none of the coordinator's runs: neither in
@@ -241,7 +267,7 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 | HO3 | An open item for the same references is `joined`, not started again, and the answer says so when another agent was named | `test/coordinator.test.ts` |
 | HO4 | Negative: no agent has `delegate`; a session the coordinator started cannot delegate | `test/coordinator.test.ts` |
 | HO5 | However the coordinator's run ends, what was delivered to it and not answered is declined and the handing runs resume; a hand-over that came meanwhile gets its next run after a failed or limited run. Negative: after a stop or a closed session nothing is left waiting; a run failing before it took any queues no run again; the host is told nothing | `test/coordinator.test.ts` |
-| SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts`, `test/adapters/conformance.test.ts` |
+| SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts` (the adapters unchanged: the request's system, tools and first message are compared with the session's own) |
 | SQ2 | Negative: an answer drawn from a connection the receiving agent lacks is passed on only as `in hand`, with no content | `test/coordinator.test.ts` |
 | LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item; never delegated back to the agent that handed it over, a tool error, with references or without | `test/coordinator.test.ts`, `test/notify.test.ts` |
 | LP2 | At the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent; the next month starts at 0. Negative: a cap below 1, above 10,000 or not an integer 400; a member 403 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
