@@ -3,6 +3,7 @@ import { ACTIVE_SESSIONS_SQL } from "./agents.js";
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { SealedValue } from "./keys.js";
 import type { AgentRunReader, RunAdmission } from "./runs.js";
+import type { Source } from "./memory.js";
 
 /**
  * The work store (requirements 0001 and 0004): sessions, the triggers they
@@ -130,6 +131,8 @@ export interface Trigger {
   runId: string | null;
   /** What the work is about, as its sender named it (requirement 0005, CO3); null when it named none. */
   origin: string | null;
+  /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects as it named them, a hand-over's record's; null when none. */
+  sources: Source[] | null;
 }
 
 /** What a run in `input_required` or `auth_required` waits for. `connection` null is the host connection. */
@@ -216,9 +219,11 @@ export interface Step {
   /** An instance model's call (requirement 0006): its model and cost in micro-euros; null on a team's own account. */
   instanceModelId: string | null;
   costMicros: number | null;
+  /** A tool step's sources (requirement 0005, *The memory*): what its answer named, the team connection bound to the agent, a recall's entries'; null when unknown. */
+  sources: Source[] | null;
 }
-/** A step as stored: the cache tokens, model and cost only for a model call. */
-export type NewStep = Omit<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros"> & Partial<Pick<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros">>;
+/** A step as stored: the cache tokens, model and cost only for a model call; its sources set once its answer came. */
+export type NewStep = Omit<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros" | "sources"> & Partial<Pick<Step, "cachedRead" | "cacheWrite" | "instanceModelId" | "costMicros" | "sources">>;
 
 export interface Question {
   id: string;
@@ -324,12 +329,17 @@ export interface TeamRunStore {
   /** In the order they were made. */
   listRuns(query?: { states?: readonly RunState[]; sessionId?: string; agentId?: string }): Promise<Run[]>;
   /** Compare-and-set on `version`; undefined when it changed meanwhile, or would be a second open run of its session. */
-  updateRun(id: string, version: number, changes: RunChanges): Promise<Run | undefined>;
+  /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction. */
+  updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[]): Promise<Run | undefined>;
   /** Queued → working at `now`, its slice starting; undefined when another claim won or its agent's working runs are at its cap of active sessions (requirement 0004). */
   claim(id: string, now: Date): Promise<Run | undefined>;
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
+  /** A step's sources, once its answer came (requirement 0005, *The memory*). */
+  setStepSources(stepId: string, sources: Source[] | null): Promise<void>;
+  /** A call's sources on every tool step of the run that made it (a retry, a task's polls) whose sources are still unknown. */
+  setCallSources(runId: string, toolCallId: string, sources: Source[]): Promise<void>;
   listSteps(runId: string): Promise<Step[]>;
   /** Every run's steps of a session, by run and number. */
   listSessionSteps(sessionId: string): Promise<Step[]>;
@@ -344,8 +354,16 @@ export interface TeamRunStore {
   listUsage(from: string, to: string): Promise<UsageRow[]>;
   listInstanceUsage(from: string, to: string): Promise<InstanceUsageRow[]>;
 
-  /** Drops transcripts, summaries, results and delivered triggers' bodies of runs ended before `before`; answers how many runs. */
-  purgeTranscripts(before: Date): Promise<number>;
+  /**
+   * Drops transcripts, summaries, results and delivered triggers' bodies of
+   * runs ended before `before`, and the lines of memory proposals made
+   * before it (an open one dropped, stamped `at`); answers how many runs.
+   * The summaries of `keepSummaries`' runs stay (a memory's: those a
+   * proposal still to be made will read).
+   */
+  purgeTranscripts(before: Date, options?: { at?: Date; keepSummaries?: readonly string[] }): Promise<number>;
+  /** Agents' sessions still awaiting their proposal (open, or closed since `since`, none made, applied or dropped) that hold a summary of a run ended before `endedBefore`. */
+  awaitingProposal(since: Date, endedBefore: Date): Promise<string[]>;
 }
 
 export type RunStore = TeamScoped<TeamRunStore> & AgentRunReader;
@@ -429,8 +447,8 @@ const SESSION_COLUMNS =
   "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version, title, project_id, project_name, task_id, origin";
 const RUN_COLUMNS = `id, team_id, session_id, agent_id, state, cause, priority, due_on, queued_at, claimed_at, slice_started_at, ended_at, stop_reason, model,
   steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at`;
-const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros";
-const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin";
+const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros, sources";
+const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin, sources";
 const QUESTION_COLUMNS = "id, team_id, session_id, run_id, kind, cause, body, state, answer, answered_by, created_at, answered_at, version";
 
 const sessionOf = (row: Row): Session => ({
@@ -497,6 +515,7 @@ const stepOf = (row: Row): Step => ({
   cacheWrite: Number(row["cache_write"]),
   instanceModelId: (row["instance_model_id"] as string | null) ?? null,
   costMicros: row["cost_micros"] === null ? null : Number(row["cost_micros"]),
+  sources: (row["sources"] as Source[] | null) ?? null,
 });
 
 const activityOf = (row: Row): Activity => ({
@@ -530,6 +549,7 @@ const triggerOf = (row: Row): Trigger => ({
   receivedAt: iso(row["received_at"])!,
   runId: (row["run_id"] as string | null) ?? null,
   origin: (row["origin"] as string | null) ?? null,
+  sources: (row["sources"] as Source[] | null) ?? null,
 });
 
 const questionOf = (row: Row): Question => ({
@@ -631,11 +651,16 @@ class PostgresTeamRunStore implements TeamRunStore {
     return inTeam(this.db, this.teamId, work);
   }
 
-  private async update<T>(table: string, columns: string, fields: Record<string, [string, (value: unknown) => unknown]>, of: (row: Row) => T, id: string, version: number, changes: object) {
+  /** Compare-and-set on `version`; `also` runs in the same transaction once the row was changed. */
+  private async update<T>(table: string, columns: string, fields: Record<string, [string, (value: unknown) => unknown]>, of: (row: Row) => T, id: string, version: number, changes: object, also?: (tx: SqlDatabase) => Promise<void>) {
     if (!UUID.test(id)) return undefined;
     const { sets, values } = assignments(changes, fields);
     try {
-      const { rows } = await this.tx((tx) => tx.query<Row>(`UPDATE ${table} SET ${sets} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING ${columns}`, [this.teamId, id, version, ...values]));
+      const rows = await this.tx(async (tx) => {
+        const { rows } = await tx.query<Row>(`UPDATE ${table} SET ${sets} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING ${columns}`, [this.teamId, id, version, ...values]);
+        if (rows[0] && also) await also(tx);
+        return rows;
+      });
       return rows[0] && of(rows[0]);
     } catch (error) {
       if (isUniqueViolation(error)) return undefined;
@@ -850,9 +875,9 @@ class PostgresTeamRunStore implements TeamRunStore {
   async insertTrigger(value: Trigger): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }> {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<Row>(
-        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (team_id, agent_id, sender, reference) DO NOTHING RETURNING id`,
-        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin],
+        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin, json(value.sources)],
       );
       if (rows.length === 1) return { stored: "ok" as const };
       const before = await tx.query<Row>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE team_id = $1 AND agent_id = $2 AND sender = $3 AND reference = $4`, [
@@ -945,8 +970,10 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.map(runOf);
   }
 
-  updateRun(id: string, version: number, changes: RunChanges) {
-    return this.update("runs", RUN_COLUMNS, RUN_FIELDS, runOf, id, version, changes);
+  updateRun(id: string, version: number, changes: RunChanges, deliver: readonly string[] = []) {
+    return this.update("runs", RUN_COLUMNS, RUN_FIELDS, runOf, id, version, changes, async (tx) => {
+      if (deliver.length > 0) await tx.query("UPDATE triggers SET run_id = $3 WHERE team_id = $1 AND id = ANY($2::uuid[]) AND run_id IS NULL", [this.teamId, [...deliver], id]);
+    });
   }
 
   async claim(id: string, now: Date) {
@@ -971,10 +998,20 @@ class PostgresTeamRunStore implements TeamRunStore {
   async insertStep(step: NewStep) {
     await this.tx((tx) =>
       tx.query(
-        `INSERT INTO steps (id, team_id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-        [step.id, this.teamId, step.runId, step.n, step.kind, step.at, step.tool, step.toolCallId, step.inputTokens, step.outputTokens, step.cachedRead ?? 0, step.cacheWrite ?? 0, step.instanceModelId ?? null, step.costMicros ?? null],
+        `INSERT INTO steps (id, team_id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros, sources)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+        [step.id, this.teamId, step.runId, step.n, step.kind, step.at, step.tool, step.toolCallId, step.inputTokens, step.outputTokens, step.cachedRead ?? 0, step.cacheWrite ?? 0, step.instanceModelId ?? null, step.costMicros ?? null, step.sources ? JSON.stringify(step.sources) : null],
       ),
+    );
+  }
+
+  async setStepSources(stepId: string, sources: Source[] | null) {
+    await this.tx((tx) => tx.query("UPDATE steps SET sources = $3 WHERE team_id = $1 AND id = $2", [this.teamId, stepId, sources ? JSON.stringify(sources) : null]));
+  }
+
+  async setCallSources(runId: string, toolCallId: string, sources: Source[]) {
+    await this.tx((tx) =>
+      tx.query("UPDATE steps SET sources = $4 WHERE team_id = $1 AND run_id = $2 AND tool_call_id = $3 AND kind = 'tool' AND sources IS NULL", [this.teamId, runId, toolCallId, JSON.stringify(sources)]),
     );
   }
 
@@ -1062,13 +1099,32 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string, coordinator: row["coordinator"] as boolean }));
   }
 
-  async purgeTranscripts(before: Date) {
+  async awaitingProposal(since: Date, endedBefore: Date) {
+    const { rows } = await this.tx((tx) =>
+      tx.query<{ id: string }>(
+        `SELECT s.id FROM sessions s JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
+          WHERE s.team_id = $1 AND a.kind = 'agent' AND (s.state = 'open' OR s.closed_at >= $2)
+            AND NOT EXISTS (SELECT 1 FROM memory_proposals p WHERE p.team_id = s.team_id AND p.session_id = s.id AND (p.lines IS NOT NULL OR p.applied_at IS NOT NULL OR p.dropped_at IS NOT NULL))
+            AND EXISTS (SELECT 1 FROM runs r WHERE r.team_id = s.team_id AND r.session_id = s.id AND r.summary IS NOT NULL AND r.ended_at < $3)
+          ORDER BY s.id`,
+        [this.teamId, since.toISOString(), endedBefore.toISOString()],
+      ),
+    );
+    return rows.map((row) => row.id);
+  }
+
+  async purgeTranscripts(before: Date, { at = new Date(), keepSummaries = [] }: { at?: Date; keepSummaries?: readonly string[] } = {}) {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<{ id: string }>(
-        `UPDATE runs SET transcript = NULL, summary = NULL, result = NULL, version = version + 1
-         WHERE team_id = $1 AND state IN ('completed', 'cancelled', 'failed') AND ended_at < $2 AND (transcript IS NOT NULL OR summary IS NOT NULL OR result IS NOT NULL)
+        `UPDATE runs SET transcript = NULL, summary = CASE WHEN id = ANY($3::uuid[]) THEN summary END, result = NULL, version = version + 1
+         WHERE team_id = $1 AND state IN ('completed', 'cancelled', 'failed') AND ended_at < $2 AND (transcript IS NOT NULL OR result IS NOT NULL OR (summary IS NOT NULL AND NOT id = ANY($3::uuid[])))
          RETURNING id`,
-        [this.teamId, before.toISOString()],
+        [this.teamId, before.toISOString(), keepSummaries],
+      );
+      await tx.query(
+        `UPDATE memory_proposals SET lines = NULL, dropped_at = CASE WHEN applied_at IS NULL THEN COALESCE(dropped_at, $3) ELSE dropped_at END
+         WHERE team_id = $1 AND created_at < $2 AND (lines IS NOT NULL OR (applied_at IS NULL AND dropped_at IS NULL))`,
+        [this.teamId, before.toISOString(), at.toISOString()],
       );
       await tx.query(
         `UPDATE triggers t SET body = NULL FROM runs r

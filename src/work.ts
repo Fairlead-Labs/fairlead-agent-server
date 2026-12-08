@@ -4,6 +4,7 @@ import type { Directory } from "./directory/index.js";
 import type { TeamSealer } from "./keys.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { agentHold } from "./runner.js";
+import type { Source } from "./memory.js";
 import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, type Run, type RunStore, type Session, type SessionLabels, type TeamRunStore, type Trigger } from "./store.js";
 
 /**
@@ -48,6 +49,8 @@ export interface TriggerInput {
   taskId?: string | null;
   /** What the work is about (requirement 0005, CO3): opaque, 1–200 printable characters; kept on the trigger and on a session it starts. */
   origin?: string;
+  /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects (checked as `hostSourcesOf` checks them), a hand-over's record's. */
+  sources?: Source[];
 }
 
 const EVENT = /^[\x21-\x7e]{1,200}$/;
@@ -226,6 +229,7 @@ export function createWork({
         receivedAt: at(),
         runId: null,
         origin: input.origin ?? null,
+        sources: input.sources && input.sources.length > 0 ? input.sources : null,
       };
       const stored = await runs.insertTrigger(trigger);
       if (stored.stored === "exists")

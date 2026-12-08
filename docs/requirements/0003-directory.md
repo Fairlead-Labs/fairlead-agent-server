@@ -63,11 +63,12 @@ Only the sign-in service's own identity is admitted: a token of
   product sharing the directory learns of the deletion from it. A deleted
   user is never signed in again.
 - Everything of the server's in their personal space goes: agents, its
-  coordinator with its records and hand-overs, profiles, connections, sessions with their activity, runs, questions,
+  coordinator with its records and hand-overs, its memory (entries and
+  proposals), profiles, connections, sessions with their activity, runs, questions,
   triggers, usage, the space's session settings and its key.
 - Their personal agents in teams are removed (open sessions closed as
-  `agent-removed`, credentials deleted); the team's profiles stay; they leave every session's owners and every agent's default
-  owners. What they did in team sessions stays as facts (requirement 0004,
+  `agent-removed`, credentials deleted); the team's profiles stay; they leave every session's owners, every memory proposal's
+  owners and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
   *Who acted*), naming a deleted user.
 - The directory's rows stay: the personal space, its membership and the
   person's memberships in teams. A product sharing the directory removes

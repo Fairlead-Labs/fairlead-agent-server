@@ -29,7 +29,10 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   its triggers admitted by HOST_TOKEN or a token of HOST_ISSUER for
  *   HOST_AUDIENCE naming HOST_SUBJECT; HOST_WEBHOOK_URL, told of
  *   the work, signed with HOST_WEBHOOK_SECRET (`whsec_…`) or
- *   HOST_WEBHOOK_AUDIENCE (a Google identity token).
+ *   HOST_WEBHOOK_AUDIENCE (a Google identity token); HOST_SOURCE_CHECK_URL,
+ *   the host's source check for the memory, signed in to with
+ *   HOST_SOURCE_CHECK_TOKEN or HOST_SOURCE_CHECK_AUDIENCE (a Google
+ *   identity token).
  * - Deleted accounts (optional, all three or none): ACCOUNT_DELETION_ISSUER,
  *   ACCOUNT_DELETION_AUDIENCE and ACCOUNT_DELETION_SUBJECT, the sign-in
  *   service's identity admitted at `POST /users/deleted`.
@@ -93,6 +96,9 @@ if (hostMcp && "google" in hostMcp.way) secureUrl("HOST_MCP_AUDIENCE");
 const hostWebhook = optionalOneOf("HOST_WEBHOOK_URL", "HOST_WEBHOOK_AUDIENCE", "HOST_WEBHOOK_SECRET");
 if (hostWebhook && "portable" in hostWebhook.way && !WEBHOOK_SECRET.test(hostWebhook.way.portable)) fail("HOST_WEBHOOK_SECRET must be a whsec_ secret (24 or more bytes in base64)");
 if (hostWebhook && "google" in hostWebhook.way) secureUrl("HOST_WEBHOOK_AUDIENCE");
+const hostSourceCheck = optionalOneOf("HOST_SOURCE_CHECK_URL", "HOST_SOURCE_CHECK_AUDIENCE", "HOST_SOURCE_CHECK_TOKEN");
+if (hostSourceCheck && "portable" in hostSourceCheck.way) sharedToken("HOST_SOURCE_CHECK_TOKEN", hostSourceCheck.way.portable);
+if (hostSourceCheck && "google" in hostSourceCheck.way) secureUrl("HOST_SOURCE_CHECK_AUDIENCE");
 const hostToken = env["HOST_TOKEN"] || undefined;
 const hostIssuer = env["HOST_ISSUER"] || undefined;
 if (hostToken !== undefined && hostIssuer !== undefined) fail("Set either HOST_ISSUER or HOST_TOKEN, not both");
@@ -167,6 +173,7 @@ const { app, scheduler } = createServer({
   teamCreation,
   corsOrigins,
   ...(hostMcp ? { hostMcp: { url: hostMcp.url, token: tokenFor(hostMcp.way) } } : {}),
+  ...(hostSourceCheck ? { hostSourceCheck: { url: hostSourceCheck.url, token: tokenFor(hostSourceCheck.way) } } : {}),
   senders: hostToken !== undefined ? hostTokenSender(hostToken) : hostIssuer !== undefined ? hostIdentitySender({ issuer: hostIssuer, audience: word("HOST_AUDIENCE"), subject: word("HOST_SUBJECT") }) : noSenders,
   ...(deletion.length === 3
     ? { accountDeletionCallers: hostIdentitySender({ issuer: secureUrl("ACCOUNT_DELETION_ISSUER"), audience: word("ACCOUNT_DELETION_AUDIENCE"), subject: word("ACCOUNT_DELETION_SUBJECT") }) }
@@ -183,6 +190,7 @@ const { app, scheduler } = createServer({
 await migrateDatabase(db).catch((error: unknown) => fail(`the database could not be migrated (${error instanceof Error ? error.name : "error"})`));
 console.log(`fairlead-agent-server: users sign in at ${oidcIssuer}; teams are created by ${teamCreation}; teams' keys wrapped by ${localKey ? "a local key" : "Cloud KMS"}`);
 console.log(`fairlead-agent-server: host tools ${hostMcp ? `at ${hostMcp.url}` : "none"}; host triggers ${hostToken ? "by a bearer token" : hostIssuer ? `by tokens of ${hostIssuer}` : "none"}; host webhook ${hostWebhook ? hostWebhook.url : "none"}`);
+console.log(`fairlead-agent-server: host source check ${hostSourceCheck ? hostSourceCheck.url : "none (entries holding the host's sources are not recalled)"}`);
 console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `told by tokens of ${env["ACCOUNT_DELETION_ISSUER"]}` : "not taken"}`);
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);
 console.log(identityProject === undefined ? "fairlead-agent-server: no team identities (no TEAM_IDENTITY_PROJECT): API-key profiles only" : `fairlead-agent-server: team identities in ${identityProject}`);

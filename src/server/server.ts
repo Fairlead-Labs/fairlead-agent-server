@@ -16,6 +16,7 @@ import type { TeamIdentity } from "../model/index.js";
 import { PostgresInstanceModelStore, type InstanceIdentity } from "../instance-models.js";
 import { PostgresCreditStore } from "../credit.js";
 import { PostgresSessionSettingsStore } from "../session-settings.js";
+import { createHostSourceCheck, createMemory, PostgresMemoryStore } from "../memory.js";
 import { createApiApp } from "./api.js";
 import { createDirectoryApp } from "./directory-api.js";
 import { createOidcVerifier } from "./oidc.js";
@@ -46,6 +47,8 @@ export interface ServerOptions {
   corsOrigins?: readonly string[];
   /** The host connection: its MCP address and the server's token there. */
   hostMcp?: { url: string; token: () => Promise<string> };
+  /** The host's source check (requirement 0005, *The memory*): its address and the server's token there; without it no host source is readable. */
+  hostSourceCheck?: { url: string; token: () => Promise<string> };
   /** Who may send triggers; nobody by default. */
   senders?: TriggerSenders;
   /** Who may tell of a deleted account at `POST /users/deleted`: the sign-in service's identity (`hostIdentitySender`); nobody by default. */
@@ -96,12 +99,14 @@ export function createServer(options: ServerOptions): AgentServer {
   const credit = new PostgresCreditStore(db);
   const instance = { models: instanceModels, credit, keys: instanceKeys, ...(options.instanceIdentity ? { identity: options.instanceIdentity } : {}) };
   const work = createWork({ store, agents, directory, sealer, notifier, now });
+  const sourceCheck = options.hostSourceCheck ? createHostSourceCheck(options.hostSourceCheck) : undefined;
+  const memory = createMemory({ store: new PostgresMemoryStore(db), runs: store, connections, sealer, now, ...(sourceCheck ? { check: sourceCheck } : {}) });
   const coordination = createCoordination({
-    store: new PostgresCoordinationStore(db), runs: store, agents, connections, sealer, work, notifier, now,
+    store: new PostgresCoordinationStore(db), runs: store, agents, connections, sealer, work, notifier, now, ...(sourceCheck ? { sourceCheck } : {}),
     ...(options.coordinatorLoopHours !== undefined ? { loopHours: options.coordinatorLoopHours } : {}),
   });
-  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, now, ...(options.client ? { client: options.client } : {}) });
-  const scheduler = createScheduler({ store, agents, directory, runner, credit, now });
+  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, now, ...(options.client ? { client: options.client } : {}) });
+  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
   const app = new Hono();
@@ -109,7 +114,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),

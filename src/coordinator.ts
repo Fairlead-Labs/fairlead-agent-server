@@ -8,6 +8,7 @@ import type { SealedValue, TeamSealer } from "./keys.js";
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { envelope } from "./prompt.js";
+import { carriedSources, heldConnections, HOST_BOUND, isAgentOnly, isHostSource, noSourceCheck, RECALL, sourcesOfSession, TRIGGER_BOUND, triggerSources, uniqueSources, type BoundSource, type HostSource, type Source, type SourceCheck } from "./memory.js";
 import { OPEN_RUN_STATES, sessionStatus, type Question, type Run, type RunStore, type Session } from "./store.js";
 import { WorkError, type Work } from "./work.js";
 
@@ -192,6 +193,8 @@ export interface HandOver {
   toSessionId: string | null;
   createdAt: string;
   answeredAt: string | null;
+  /** What the coordinator's own answer (`answered` or `declined`) drew on, for the memory (requirement 0005, *Sources per trigger*); null for the server's texts. */
+  sources: Source[] | null;
 }
 
 export interface TeamCoordinationStore {
@@ -216,14 +219,14 @@ export interface TeamCoordinationStore {
   /** In the order they came. */
   listHandOvers(query?: { open?: boolean; recordId?: string; since?: string }): Promise<HandOver[]>;
   /** Sets the outcome once; undefined when it was answered before. */
-  answerHandOver(id: string, answer: Pick<HandOver, "outcome" | "answer" | "toAgentId" | "toSessionId" | "answeredAt">): Promise<HandOver | undefined>;
+  answerHandOver(id: string, answer: Pick<HandOver, "outcome" | "answer" | "toAgentId" | "toSessionId" | "answeredAt"> & Partial<Pick<HandOver, "sources">>): Promise<HandOver | undefined>;
 }
 
 export type CoordinationStore = TeamScoped<TeamCoordinationStore>;
 
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
-const HAND_OVER_COLUMNS = "id, team_id, record_id, run_id, session_id, agent_id, refs, body, outcome, answer, to_agent_id, to_session_id, created_at, answered_at";
+const HAND_OVER_COLUMNS = "id, team_id, record_id, run_id, session_id, agent_id, refs, body, outcome, answer, to_agent_id, to_session_id, created_at, answered_at, sources";
 const RECORD_COLUMNS = "id, team_id, origin, state, doc, created_at, updated_at, closed_at";
 
 const recordOf = (row: Row): CoordinationRecord => ({
@@ -251,6 +254,7 @@ const handOverOf = (row: Row): HandOver => ({
   toSessionId: (row["to_session_id"] as string | null) ?? null,
   createdAt: iso(row["created_at"])!,
   answeredAt: iso(row["answered_at"]),
+  sources: (row["sources"] as Source[] | null) ?? null,
 });
 const settingsOf = (row: Row): CoordinatorSettings => ({
   agentId: row["agent_id"] as string,
@@ -344,7 +348,7 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
 
   async insertHandOver(h: HandOver) {
     await this.tx((tx) =>
-      tx.query(`INSERT INTO hand_overs (${HAND_OVER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`, [
+      tx.query(`INSERT INTO hand_overs (${HAND_OVER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`, [
         h.id,
         this.teamId,
         h.recordId,
@@ -359,6 +363,7 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
         h.toSessionId,
         h.createdAt,
         h.answeredAt,
+        h.sources === null ? null : JSON.stringify(h.sources),
       ]),
     );
     await this.tx((tx) => tx.query("UPDATE coordination_records SET updated_at = $3 WHERE team_id = $1 AND id = $2", [this.teamId, h.recordId, h.createdAt]));
@@ -380,11 +385,11 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
     return rows.map(handOverOf);
   }
 
-  async answerHandOver(id: string, a: Pick<HandOver, "outcome" | "answer" | "toAgentId" | "toSessionId" | "answeredAt">) {
+  async answerHandOver(id: string, a: Pick<HandOver, "outcome" | "answer" | "toAgentId" | "toSessionId" | "answeredAt"> & Partial<Pick<HandOver, "sources">>) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        `UPDATE hand_overs SET outcome = $3, answer = $4, to_agent_id = $5, to_session_id = $6, answered_at = $7 WHERE team_id = $1 AND id = $2 AND outcome IS NULL RETURNING ${HAND_OVER_COLUMNS}`,
-        [this.teamId, id, a.outcome, a.answer === null ? null : JSON.stringify(a.answer), a.toAgentId, a.toSessionId, a.answeredAt],
+        `UPDATE hand_overs SET outcome = $3, answer = $4, to_agent_id = $5, to_session_id = $6, answered_at = $7, sources = $8 WHERE team_id = $1 AND id = $2 AND outcome IS NULL RETURNING ${HAND_OVER_COLUMNS}`,
+        [this.teamId, id, a.outcome, a.answer === null ? null : JSON.stringify(a.answer), a.toAgentId, a.toSessionId, a.answeredAt, a.sources ? JSON.stringify(a.sources) : null],
       ),
     );
     return rows[0] && handOverOf(rows[0]);
@@ -475,6 +480,8 @@ export interface CoordinationDependencies {
   now?: () => Date;
   /** The installation's loop window (`COORDINATOR_LOOP_HOURS`), default 24 hours. */
   loopHours?: number;
+  /** The host's source check (SQ2's host steps); without one a host step is always in hand. */
+  sourceCheck?: SourceCheck;
 }
 
 export function createCoordination(deps: CoordinationDependencies) {
@@ -482,6 +489,7 @@ export function createCoordination(deps: CoordinationDependencies) {
   const now = deps.now ?? (() => new Date());
   const notifier = deps.notifier ?? noNotifier;
   const loopHours = deps.loopHours ?? DEFAULT_LOOP_HOURS;
+  const sourceCheck = deps.sourceCheck ?? noSourceCheck;
   const at = () => now().toISOString();
   const monthStart = () => `${monthOf(now())}-01T00:00:00.000Z`;
 
@@ -530,11 +538,7 @@ export function createCoordination(deps: CoordinationDependencies) {
   }
 
   /** The team connections an agent holds an active credential at, by name. */
-  async function held(teamId: string, agentId: string): Promise<Set<string>> {
-    const team = connections.forTeam(teamId);
-    const names = new Map((await team.listConnections()).map((c) => [c.id, c.name]));
-    return new Set((await team.listCredentials(agentId)).filter((c) => c.state === "active" && names.has(c.connectionId)).map((c) => names.get(c.connectionId)!));
-  }
+  const held = (teamId: string, agentId: string) => heldConnections(connections, teamId, agentId);
 
   /** The references' connections the agent lacks (`host` every agent has). */
   async function lacks(teamId: string, agentId: string, references: readonly Reference[]): Promise<string[]> {
@@ -597,7 +601,7 @@ export function createCoordination(deps: CoordinationDependencies) {
   }
 
   /** Passes a hand-over to work: joined to an open session, or started in one of the agent's. */
-  async function delegate(teamId: string, input: JsonObject): Promise<ToolAnswer> {
+  async function delegate(teamId: string, input: JsonObject, context: CallContext): Promise<ToolAnswer> {
     const coordination = store.forTeam(teamId);
     const handOver = typeof input["handOverId"] === "string" ? await coordination.findHandOver(input["handOverId"]) : undefined;
     if (!handOver || handOver.outcome !== null) return fail("No open hand-over of that id.");
@@ -630,6 +634,9 @@ export function createCoordination(deps: CoordinationDependencies) {
       }
     }
     const { need } = JSON.parse(await sealer.open(teamId, "hand-over", handOver.body)) as { need: string };
+    // For the memory (requirement 0005, *Sources per trigger*): what the handing session and the sessions behind the record and this run read, their host sources as they are, the rest one binding of the receiving agent.
+    const recordSources = record.doc ? ((JSON.parse(await sealer.open(teamId, "record", record.doc)) as RecordDoc).sources ?? []) : [];
+    const sources = await sessionsRead(teamId, [handOver.sessionId, ...recordSources, ...(await sourcesOf(teamId, context))], TRIGGER_BOUND, agent.id);
     const continued = join ?? (await team.listSessions({ agentId: agent.id, state: "open", origin: record.origin }))[0];
     const from = await team.findSession(handOver.sessionId);
     const received = await work.receive({
@@ -642,6 +649,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       // References, never content: the agent reads the objects under its own grants.
       body: JSON.stringify({ need, references: handOver.references }),
       origin: record.origin,
+      ...(sources.length > 0 ? { sources } : {}),
       ...(continued ? { sessionId: continued.id } : from && from.ownerUserIds.length > 0 ? { ownerUserIds: from.ownerUserIds } : {}),
     }).catch((error: unknown) => {
       if (error instanceof WorkError) return undefined;
@@ -660,33 +668,61 @@ export function createCoordination(deps: CoordinationDependencies) {
   }
 
   /**
-   * What a session's runs called tools at: a team connection by its name
-   * (`<connection>__<tool>`), the host as `host`.
-   * ponytail: by the step's tool name; a host tool whose own name holds `__` counts as a connection, which errs towards `in hand` too.
+   * What these sessions read (their triggers, tool steps and recalls),
+   * carried to `agent` (`carriedSources`): the host's objects, and one
+   * `{ connection: binding, agent }` for every other source, or for a
+   * session not found or none named (nothing known).
    */
-  async function used(teamId: string, sessionId: string): Promise<Set<string>> {
-    const team = runs.forTeam(teamId);
-    const names = new Set<string>();
-    for (const run of await team.listRuns({ sessionId }))
-      for (const step of await team.listSteps(run.id)) {
-        if (step.kind !== "tool" || !step.tool) continue;
-        const at = step.tool.indexOf("__");
-        names.add(at > 0 ? step.tool.slice(0, at) : "host");
-      }
-    return names;
+  async function sessionsRead(teamId: string, sessionIds: readonly string[], binding: string, agent: string): Promise<Source[]> {
+    const read: Source[] = [];
+    let known = sessionIds.length > 0;
+    for (const id of new Set(sessionIds)) {
+      const session = await runs.forTeam(teamId).findSession(id);
+      if (!session) known = false;
+      else for (const part of Object.values(await sourcesOfSession(runs, teamId, session))) read.push(...part);
+    }
+    return carriedSources(read, binding, agent, known);
   }
 
   /**
-   * SQ2: the first source session of another agent that called the host
-   * (whose grants per agent the server does not know) or a connection the
-   * agent holds no active credential at.
+   * SQ2: the first source session of another agent whose work the
+   * receiving agent may not see, judged by what each tool step stored, never
+   * by its tool's name: a step whose sources are unknown or an empty list;
+   * a team connection's step (its stored `{ connection, agent }`) at a
+   * connection the agent holds no active credential at; a recall's entry
+   * bound to another agent, or to the agent at a connection it no longer
+   * holds; any other binding (`@host`, `@trigger`); or a host source the host's
+   * source check does not confirm for the agent (a failed check, or none
+   * configured, included). What the session's triggers carried counts too
+   * (`triggerSources`): their host sources through the check, a binding
+   * only when it is the agent's own (at a connection while it holds it); a
+   * person's message carries none.
    */
   async function withheldBy(teamId: string, agentId: string, sources: readonly string[]): Promise<string | undefined> {
     const own = await held(teamId, agentId);
+    const bound = (source: BoundSource, recalled: boolean) =>
+      !isAgentOnly(source) && own.has(source.connection) && (!recalled || source.agent === agentId);
+    const ownBinding = (source: BoundSource) => source.agent === agentId && (isAgentOnly(source) || own.has(source.connection));
     for (const sessionId of sources) {
       const session = await runs.forTeam(teamId).findSession(sessionId);
       if (!session || session.agentId === agentId) continue;
-      for (const name of await used(teamId, sessionId)) if (name === "host" || !own.has(name)) return sessionId;
+      const host: HostSource[] = [];
+      for (const trigger of await runs.forTeam(teamId).listTriggers(sessionId))
+        for (const source of triggerSources(trigger, session.agentId)) {
+          if (isHostSource(source)) host.push(source);
+          else if (!ownBinding(source)) return sessionId;
+        }
+      for (const step of await runs.forTeam(teamId).listSessionSteps(sessionId)) {
+        if (step.kind !== "tool" || !step.tool) continue;
+        // A recall of entries without sources only (what people told the team) used nothing of anyone's.
+        if (!step.sources || (step.sources.length === 0 && step.tool !== RECALL)) return sessionId;
+        for (const source of step.sources) {
+          if (isHostSource(source)) host.push(source);
+          else if (!bound(source, step.tool === RECALL)) return sessionId;
+        }
+      }
+      const checked = uniqueSources(host) as HostSource[];
+      if (checked.length > 0 && !(await sourceCheck.readable(teamId, agentId, checked)).every((ok) => ok === true)) return sessionId;
     }
     return undefined;
   }
@@ -739,9 +775,12 @@ export function createCoordination(deps: CoordinationDependencies) {
     const said = typeof input["text"] === "string" ? input["text"].trim() : "";
     if ((outcome !== "answered" && outcome !== "declined") || said.length < 1 || said.length > ANSWER_MAX) return fail("Not answered: `outcome` is answered or declined, `text` 1 to 4,000 characters.");
     // SQ2: after reading a session that used what the handing agent may not, only that it is in hand, whatever the outcome.
-    const withheld = await withheldBy(teamId, handOver.agentId, await sourcesOf(teamId, context));
+    const consulted = await sourcesOf(teamId, context);
+    const withheld = await withheldBy(teamId, handOver.agentId, consulted);
     const answer = withheld ? inHandText(withheld) : said;
-    const answered = await coordination.answerHandOver(handOver.id, { outcome, answer: await sealer.seal(teamId, "hand-over", answer), toAgentId: null, toSessionId: null, answeredAt: at() });
+    // The coordinator's own words carry what its run drew on to the handing session (nothing known: bound to the handing agent).
+    const sources = withheld ? null : await sessionsRead(teamId, consulted, HOST_BOUND, handOver.agentId);
+    const answered = await coordination.answerHandOver(handOver.id, { outcome, answer: await sealer.seal(teamId, "hand-over", answer), toAgentId: null, toSessionId: null, answeredAt: at(), sources });
     if (answered) await resume(teamId, answered);
     return { text: withheld ? `${outcome} as in hand only: your text was not passed on, since session ${withheld} used what the handing agent may not read.` : `${outcome}.` };
   }
@@ -780,6 +819,23 @@ export function createCoordination(deps: CoordinationDependencies) {
       if (handOver && handOver.outcome === null) await decline(teamId, handOver, UNANSWERED_TEXT);
     }
   }
+  /** The outcome as the waiting run reads it; the coordinator's own words in an envelope. */
+  async function outcomeWords(teamId: string, handOver: HandOver): Promise<ToolAnswer> {
+    const said = handOver.answer ? await sealer.open(teamId, "hand-over", handOver.answer) : "";
+    const agent = handOver.toAgentId ? await agents.forTeam(teamId).findAgent(handOver.toAgentId) : undefined;
+    switch (handOver.outcome) {
+      case "joined":
+        return { text: `joined: this is already under way in session ${handOver.toSessionId} (${agent?.name ?? "an agent"}), which was told.` };
+      case "started":
+        return { text: `started: ${agent?.name ?? "an agent"} took it on in session ${handOver.toSessionId}.` };
+      case "answered":
+        return { text: IN_HAND.test(said) ? `answered: ${said}.` : `answered: the coordinator's answer:\n${envelope(said)}` };
+      default:
+        // The server's own texts, compared whole; anything else is the coordinator's words.
+        return { text: [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT, loopText(loopHours)].includes(said) || IN_HAND.test(said) ? `declined: ${said}.` : `declined: the coordinator's reason:\n${envelope(said)}` };
+    }
+  }
+
   work.onCoordinatorRunEnded((teamId, run) => runEnded(teamId, run, { declineWaiting: true }));
 
   return {
@@ -859,6 +915,7 @@ export function createCoordination(deps: CoordinationDependencies) {
         toSessionId: null,
         createdAt: at(),
         answeredAt: null,
+        sources: null,
       };
       if ((await coordination.runsSince(settings.agentId, monthStart())) >= settings.runsPerMonth) {
         await coordination.insertHandOver({ ...handOver, outcome: "declined", answer: await sealer.seal(teamId, "hand-over", CAP_TEXT), answeredAt: handOver.createdAt });
@@ -888,22 +945,11 @@ export function createCoordination(deps: CoordinationDependencies) {
     },
 
     /** What the waiting run reads when it resumes: the outcome as its call's result; the coordinator's own words in an envelope. */
-    async outcomeText(teamId: string, handOverId: string): Promise<ToolAnswer> {
+    async outcomeText(teamId: string, handOverId: string): Promise<ToolAnswer & { sources?: Source[] }> {
       const handOver = await store.forTeam(teamId).findHandOver(handOverId);
       if (!handOver || handOver.outcome === null) return fail("The coordinator has not answered.");
-      const said = handOver.answer ? await sealer.open(teamId, "hand-over", handOver.answer) : "";
-      const agent = handOver.toAgentId ? await agents.forTeam(teamId).findAgent(handOver.toAgentId) : undefined;
-      switch (handOver.outcome) {
-        case "joined":
-          return { text: `joined: this is already under way in session ${handOver.toSessionId} (${agent?.name ?? "an agent"}), which was told.` };
-        case "started":
-          return { text: `started: ${agent?.name ?? "an agent"} took it on in session ${handOver.toSessionId}.` };
-        case "answered":
-          return { text: IN_HAND.test(said) ? `answered: ${said}.` : `answered: the coordinator's answer:\n${envelope(said)}` };
-        default:
-          // The server's own texts, compared whole; anything else is the coordinator's words.
-          return { text: [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT, loopText(loopHours)].includes(said) || IN_HAND.test(said) ? `declined: ${said}.` : `declined: the coordinator's reason:\n${envelope(said)}` };
-      }
+      const words = await outcomeWords(teamId, handOver);
+      return handOver.sources ? { ...words, sources: handOver.sources } : words;
     },
 
     /** The coordinator's own tools (CO2): the space's records and its hand-overs, nothing at any service. */
@@ -931,7 +977,7 @@ export function createCoordination(deps: CoordinationDependencies) {
           return { text: "Written." };
         }
         case "delegate":
-          return delegate(teamId, input);
+          return delegate(teamId, input, context);
         case "answer_hand_over":
           return answerHandOver(teamId, input, context);
         case "read_summary":

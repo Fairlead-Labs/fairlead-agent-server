@@ -154,12 +154,38 @@ describe("deleted accounts (requirement 0003)", () => {
     const record = await records.recordFor(sessionId, w.at.toISOString());
     await records.insertHandOver({
       id: randomUUID(), teamId: space, recordId: record.id, runId: run!.id, sessionId, agentId, references: [], body: await w.sealer.seal(space, "hand-over", "{}"),
-      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null,
+      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null, sources: null,
     });
 
     expect((await deletion(who.subject)).status).toBe(204);
     for (const table of ["hand_overs", "coordination_records", "coordinators", "agents", "sessions", "profiles"])
       expect(await rowsIn(space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
+  });
+
+  it("DL2: a personal space's memory entries and proposals go; they leave every team proposal's owners, another's proposals untouched", async () => {
+    const admin = await person();
+    const teamId = (await request(admin.token, "POST", "/teams", { name: "Finance" })).body.id as string;
+    const teamAgent = await request(admin.token, "POST", `/teams/${teamId}/agents`, { name: "Clerk" });
+    const ada = await personWithEverything(admin, teamId, teamAgent.body.id);
+    const bob = await personWithEverything(admin, teamId, teamAgent.body.id);
+    const stamp = w.at.toISOString();
+    for (const who of [ada, bob]) {
+      const [spaceSession] = await rowsIn(who.space, "SELECT id FROM sessions WHERE team_id = $1");
+      await inTeam(w.db, who.space, async (tx) => {
+        await tx.query("INSERT INTO memory_entries (id, team_id, text, sources, origin, confirmed_by, created_at, updated_at) VALUES ($1, $2, '{}', '[]', 'o', $3, $4, $4)", [randomUUID(), who.space, who.who.id, stamp]);
+        await tx.query("INSERT INTO memory_proposals (id, team_id, session_id, lines, owner_user_ids, created_at, claimed_at) VALUES ($1, $2, $3, NULL, $4, $5, $5)", [randomUUID(), who.space, spaceSession!["id"], [who.who.id], stamp]);
+      });
+    }
+    await inTeam(w.db, teamId, (tx) =>
+      tx.query("INSERT INTO memory_proposals (id, team_id, session_id, lines, owner_user_ids, created_at, claimed_at) VALUES ($1, $2, $3, NULL, $4, $5, $5)", [randomUUID(), teamId, ada.teamSessionId, [admin.id, ada.who.id, bob.who.id], stamp]),
+    );
+
+    expect((await deletion(ada.who.subject)).status).toBe(204);
+    for (const table of ["memory_entries", "memory_proposals"]) {
+      expect(await rowsIn(ada.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
+      expect(await rowsIn(bob.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toHaveLength(1);
+    }
+    expect((await rowsIn(teamId, "SELECT owner_user_ids FROM memory_proposals WHERE team_id = $1"))[0]!["owner_user_ids"]).toEqual([admin.id, bob.who.id]);
   });
 
   it("DL1: a person the server never saw is marked too, so a product sharing the directory learns of it", async () => {

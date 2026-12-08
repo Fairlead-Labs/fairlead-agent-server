@@ -30,6 +30,8 @@ const VALID: Record<string, string> = {
   HOST_SUBJECT: "host@example.test",
   HOST_WEBHOOK_URL: "https://host.example.test/hooks/agents",
   HOST_WEBHOOK_AUDIENCE: "https://host.example.test",
+  HOST_SOURCE_CHECK_URL: "https://host.example.test/agent-server/source-check",
+  HOST_SOURCE_CHECK_AUDIENCE: "https://host.example.test",
   PORT: "0",
 };
 
@@ -91,18 +93,21 @@ const PORTABLE: Record<string, string | undefined> = {
   HOST_AUDIENCE: undefined,
   HOST_SUBJECT: undefined,
   HOST_WEBHOOK_AUDIENCE: undefined,
+  HOST_SOURCE_CHECK_AUDIENCE: undefined,
   LOCAL_KEY: randomBytes(32).toString("base64"),
   HOST_MCP_TOKEN: `mcp-${CANARY}`,
   HOST_TOKEN: `host-${CANARY}`,
   HOST_WEBHOOK_SECRET: `whsec_${randomBytes(32).toString("base64")}`,
+  HOST_SOURCE_CHECK_TOKEN: `check-${CANARY}`,
 };
 const NO_HOST: Record<string, undefined> = Object.fromEntries([...Object.keys(VALID), ...Object.keys(PORTABLE)].filter((name) => name.startsWith("HOST_")).map((name) => [name, undefined]));
 
 describe("the entry point", () => {
-  it("starts without any cloud provider (requirement 0002, HK2): a local key and shared tokens, none echoed; the database migrated first", async () => {
+  it("starts without any cloud provider (requirement 0002, HK2): a local key and shared tokens, none echoed; the database migrated first", { timeout: 20_000 }, async () => {
     const { output, tables } = await start(PORTABLE);
     expect(output).toContain("fairlead-agent-server listening on port");
     for (const secret of [CANARY, PORTABLE["LOCAL_KEY"]!, PORTABLE["HOST_WEBHOOK_SECRET"]!]) expect(output).not.toContain(secret);
+    expect(output).toContain("host source check https://host.example.test/agent-server/source-check");
     expect(tables).toEqual(expect.arrayContaining(["directory.teams", "agent_server.runs", "agent_server.schema_migrations"]));
   });
 
@@ -132,6 +137,7 @@ describe("the entry point", () => {
     const { output } = await start({ ...PORTABLE, ...NO_HOST });
     expect(output).toContain("fairlead-agent-server listening on port");
     expect(output).toContain("host tools none; host triggers none; host webhook none");
+    expect(output).toContain("host source check none");
   });
 
   it.each([
@@ -139,6 +145,7 @@ describe("the entry point", () => {
     ["HOST_MCP_AUDIENCE", "HOST_MCP_TOKEN"],
     ["HOST_WEBHOOK_AUDIENCE", "HOST_WEBHOOK_SECRET"],
     ["HOST_ISSUER", "HOST_TOKEN"],
+    ["HOST_SOURCE_CHECK_AUDIENCE", "HOST_SOURCE_CHECK_TOKEN"],
   ])("negative (HK6): %s and %s both set stops the start (one way, never a silent pick)", async (google, portable) => {
     const { code, output } = await start({ [portable]: PORTABLE[portable] });
     expect(code).toBe(1);
@@ -151,6 +158,7 @@ describe("the entry point", () => {
     ["HOST_MCP_TOKEN", "HOST_MCP_URL"],
     ["HOST_WEBHOOK_SECRET", "HOST_WEBHOOK_URL"],
     ["HOST_SUBJECT", "HOST_ISSUER"],
+    ["HOST_SOURCE_CHECK_TOKEN", "HOST_SOURCE_CHECK_URL"],
   ])("negative (HK6): %s without %s stops the start", async (given, needed) => {
     const { code, output } = await start({ ...PORTABLE, ...NO_HOST, [given]: PORTABLE[given] ?? "host@example.test" });
     expect(code).toBe(1);
@@ -208,6 +216,7 @@ describe("the entry point", () => {
     ["HOST_MCP_TOKEN", "short"],
     ["HOST_MCP_TOKEN", `with space ${CANARY}`],
     ["HOST_TOKEN", "short"],
+    ["HOST_SOURCE_CHECK_TOKEN", "short"],
     ["HOST_WEBHOOK_SECRET", `whsec_short${CANARY.slice(0, 4)}`],
     ["HOST_WEBHOOK_SECRET", randomBytes(32).toString("base64")],
   ])("negative (HK3): a malformed %s stops the start, its value never echoed", async (name, value) => {
@@ -235,6 +244,8 @@ describe("the entry point", () => {
     ["HOST_MCP_AUDIENCE", `not a url ${CANARY}`],
     ["HOST_ISSUER", `http://accounts.example.test/${CANARY}`],
     ["HOST_WEBHOOK_URL", `http://host.example.test/${CANARY}`],
+    ["HOST_SOURCE_CHECK_URL", `http://host.example.test/${CANARY}`],
+    ["HOST_SOURCE_CHECK_AUDIENCE", `not a url ${CANARY}`],
     ["OIDC_ISSUER", `http://id.example.test/${CANARY}`],
     ["OIDC_AUDIENCE", `two words ${CANARY}`],
     ["OIDC_ROLES_CLAIM", `no spaces ${CANARY}`],

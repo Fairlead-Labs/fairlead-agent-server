@@ -3,6 +3,7 @@ import type { Directory } from "./directory/index.js";
 import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
+import type { Memory } from "./memory.js";
 
 /**
  * The server's own scheduler (requirement 0001, *Decided*; requirement
@@ -18,7 +19,12 @@ import type { CreditStore } from "./credit.js";
  * first tick after one stops working, a fresh process's first included. Hourly,
  * transcripts of runs ended longer ago than the team's retention
  * (`directory.teams.retention_days`, 30 days when none is set) are purged
- * and sessions idle for 7 days close.
+ * and sessions idle for 7 days close. With a memory (requirement 0005,
+ * ME1), each tick a closed session without a proposal gets its one (one
+ * whose claim was interrupted or whose call failed is taken up again after
+ * 10 minutes), at most 2 at a time per team and 4 in all, the summaries it
+ * will read kept past the retention until then, and hourly proposals older
+ * than 7 days are dropped, writing nothing.
  */
 
 /** A team's retention when the directory names none. */
@@ -27,6 +33,9 @@ export const IDLE_SESSION_DAYS = 7;
 const DAY_MS = 86_400_000;
 /** A working run this long past its slice has no runner any more. */
 const LOST_AFTER_MS = RUN_SLICE_MS + 5 * 60_000;
+/** Proposals' model calls in flight at most, per team and in all; the rest wait for a later tick. */
+export const PROPOSALS_PER_TEAM = 2;
+export const PROPOSALS_IN_ALL = 4;
 
 export function createScheduler({
   store,
@@ -34,6 +43,7 @@ export function createScheduler({
   directory,
   runner,
   credit,
+  memory,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
@@ -44,11 +54,15 @@ export function createScheduler({
   runner: Runner;
   /** The teams' credit for instance models; without it no run waits on credit. */
   credit?: CreditStore;
+  /** The spaces' memory; without it no proposal is made. */
+  memory?: Memory;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
 }) {
   const working = new Set<string>();
+  const proposing = new Set<string>();
+  const proposingIn = new Map<string, number>();
   let lastHourly = 0;
 
   async function team(teamId: string, started: Promise<unknown>[]) {
@@ -63,6 +77,25 @@ export function createScheduler({
         await runner.summarize(teamId, run.id).catch(onError);
     }
     await runs.closeFinishedSessions(at);
+    // ME1: a session's end makes its one proposal (closed, idle or its agent removed: every way a session closes).
+    if (memory)
+      for (const sessionId of await memory.endedSessions(teamId)) {
+        if (proposing.size >= PROPOSALS_IN_ALL || (proposingIn.get(teamId) ?? 0) >= PROPOSALS_PER_TEAM) break;
+        if (proposing.has(sessionId)) continue;
+        proposing.add(sessionId);
+        proposingIn.set(teamId, (proposingIn.get(teamId) ?? 0) + 1);
+        started.push(
+          memory
+            .propose(teamId, sessionId, runner.proposalCall)
+            .catch(onError)
+            .finally(() => {
+              proposing.delete(sessionId);
+              const left = (proposingIn.get(teamId) ?? 1) - 1;
+              if (left > 0) proposingIn.set(teamId, left);
+              else proposingIn.delete(teamId);
+            }),
+        );
+      }
     const team = agents.forTeam(teamId);
     const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.effective.maxActiveSessions]));
     // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.
@@ -86,8 +119,11 @@ export function createScheduler({
     const at = now();
     const runs = store.forTeam(teamId);
     const days = (await directory.retentionDays(teamId)) ?? TRANSCRIPT_DAYS;
-    await runs.purgeTranscripts(new Date(at.getTime() - days * DAY_MS));
+    // With a memory, the summaries a session's proposal will read wait for it (made within 7 days of its close), whatever the retention.
+    const before = new Date(at.getTime() - days * DAY_MS);
+    await runs.purgeTranscripts(before, { at, ...(memory ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
     await runs.closeIdleSessions(new Date(at.getTime() - IDLE_SESSION_DAYS * DAY_MS), at);
+    await memory?.dropExpired(teamId);
   }
 
   /** One pass over every team; answers the runs it started, to await in tests. */

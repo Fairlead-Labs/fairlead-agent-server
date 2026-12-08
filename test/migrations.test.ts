@@ -141,6 +141,37 @@ describe("migrations (requirement 0002)", () => {
     await db.close();
   });
 
+  it("ME1: a team connection's tool step stored before is bound to its run's agent at that connection, the longest name that fits; a host's step and any other stay unknown", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0015"), SERVER_SCHEMA);
+    const [team, agent, session, run] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const s = SERVER_SCHEMA;
+    await db.query(`INSERT INTO ${s}.agents (id, team_id, name, limits, created_at, updated_at, version) VALUES ($1, $2, 'Clerk', '{}', now(), now(), 1)`, [agent, team]);
+    await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, origin, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', '{}', $4, now(), now(), now(), 1)`, [session, team, agent, session]);
+    await db.query(
+      `INSERT INTO ${s}.runs (id, team_id, session_id, agent_id, state, cause, created_at, queued_at, claimed_at, ended_at, version) VALUES ($1, $2, $3, $4, 'completed', 'trigger', now(), now(), now(), now(), 1)`,
+      [run, team, session, agent],
+    );
+    for (const name of ["crm", "crm__eu"]) {
+      await db.query(`INSERT INTO ${s}.connections (id, team_id, name, url, auth, created_at, updated_at, version) VALUES ($1, $2, $3, 'https://example.test', 'key', now(), now(), 1)`, [randomUUID(), team, name]);
+    }
+    const steps: [string, string][] = [["1", "crm__find"], ["2", "crm__eu__find"], ["3", "read_invoice"], ["4", "crmx__find"]];
+    for (const [n, tool] of steps) {
+      await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, tool, at) VALUES ($1, $2, $3, $4, 'tool', $5, now())`, [randomUUID(), team, run, Number(n), tool]);
+    }
+    await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 5, 'model', now())`, [randomUUID(), team, run]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0015").map((m) => m.name));
+    expect((await db.query(`SELECT tool, sources FROM ${s}.steps ORDER BY n`)).rows).toEqual([
+      { tool: "crm__find", sources: [{ connection: "crm", agent }] },
+      { tool: "crm__eu__find", sources: [{ connection: "crm__eu", agent }] },
+      { tool: "read_invoice", sources: null },
+      { tool: "crmx__find", sources: null },
+      { tool: null, sources: null },
+    ]);
+    await db.close();
+  });
+
   it("AS18, AS20: a run made before keeps the earliest time it has as when it was made; a personal agent's sessions get its owner as their one owner, a team agent's keep theirs", async () => {
     const db = new PGlite();
     await migrateDirectory(db);

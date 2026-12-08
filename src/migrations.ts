@@ -585,6 +585,58 @@ const COORDINATOR = [
          WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.team_id = r.team_id AND a.id = r.agent_id AND a.kind = 'coordinator')`,
 ];
 
+/**
+ * A space's memory (requirement 0005, ME1–ME4, ADR 0005 §8–10): its
+ * entries, each text sealed, its sources (the host's `{ feature, kind, id }`
+ * or `{ connection, agent }` for a source without a check) and the origin
+ * it was learned in; the proposals a session's end makes, their lines
+ * sealed, written only when an owner applies them (a claim interrupted is
+ * taken up again, three times at most). A step keeps the sources
+ * its call's answer named (null: unknown), for recall and the in-hand rule.
+ */
+const MEMORY = [
+  `ALTER TABLE steps ADD COLUMN sources jsonb`,
+  // A team connection's step stored before: bound to its run's agent at that connection (its tool named `<connection>__…`, the longest name that fits); a host's stays unknown.
+  `UPDATE steps s SET sources = jsonb_build_array(jsonb_build_object('connection', c.name, 'agent', r.agent_id::text))
+     FROM runs r, connections c
+    WHERE s.kind = 'tool' AND s.sources IS NULL AND r.team_id = s.team_id AND r.id = s.run_id
+      AND c.team_id = s.team_id AND left(s.tool, char_length(c.name) + 2) = c.name || '__'
+      AND NOT EXISTS (SELECT 1 FROM connections d WHERE d.team_id = s.team_id AND char_length(d.name) > char_length(c.name) AND left(s.tool, char_length(d.name) + 2) = d.name || '__')`,
+  `ALTER TABLE triggers ADD COLUMN sources jsonb`,
+  `ALTER TABLE hand_overs ADD COLUMN sources jsonb`,
+  `CREATE TABLE memory_entries (
+        id           uuid PRIMARY KEY,
+        team_id      text NOT NULL,
+        text         jsonb NOT NULL,
+        sources      jsonb NOT NULL,
+        origin       text NOT NULL CHECK (char_length(origin) BETWEEN 1 AND 200),
+        confirmed_by text NOT NULL,
+        created_at   timestamptz NOT NULL,
+        updated_at   timestamptz NOT NULL,
+        UNIQUE (team_id, id)
+      )`,
+  ...rls("memory_entries"),
+  `CREATE TABLE memory_proposals (
+        id             uuid PRIMARY KEY,
+        team_id        text NOT NULL,
+        session_id     uuid NOT NULL,
+        lines          jsonb,
+        owner_user_ids text[] NOT NULL,
+        created_at     timestamptz NOT NULL,
+        claimed_at     timestamptz NOT NULL,
+        attempts       smallint NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3),
+        applied_at     timestamptz,
+        dropped_at     timestamptz,
+        UNIQUE (team_id, session_id),
+        FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id),
+        CHECK (applied_at IS NULL OR dropped_at IS NULL)
+      )`,
+  ...rls("memory_proposals"),
+  // A proposal's model call belongs to no run: its reserve is kept without one until charged or released, an hour at most.
+  `ALTER TABLE credit_reserves ALTER COLUMN run_id DROP NOT NULL`,
+  `ALTER TABLE credit_reserves ADD COLUMN reserved_at timestamptz NOT NULL DEFAULT now()`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -600,6 +652,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0012-inherited-limits", statements: INHERITED_LIMITS },
   { name: "0013-session-origin", statements: SESSION_ORIGIN },
   { name: "0014-coordinator", statements: COORDINATOR },
+  { name: "0015-memory", statements: MEMORY },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */
