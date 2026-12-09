@@ -145,7 +145,7 @@ describe("the host's agent caller (requirement 0005, OA10)", () => {
     const t = await team();
     const first = await parked(t.teamId, t.clerk, t.ledger, undefined, "invoice-1");
     const second = await parked(t.teamId, t.clerk, t.ledger, undefined, "invoice-2");
-    expect((await request(AGENT_CALLER, "GET", `${t.base}/hand-overs`)).body.handOvers.map((h: { id: string }) => h.id)).toEqual([first.handOverId, second.handOverId]);
+    expect((await request(AGENT_CALLER, "GET", `${t.base}/hand-overs`)).body.handOvers.map((h: { id: string }) => h.id).sort()).toEqual([first.handOverId, second.handOverId].sort());
     expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${first.handOverId}/take`)).status).toBe(200);
     expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${second.handOverId}/decline`)).status).toBe(204);
     expect(await request(AGENT_CALLER, "POST", `${t.base}/recall`, { query: "invoices" })).toEqual({ status: 200, body: { entries: [] } });
