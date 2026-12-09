@@ -115,8 +115,6 @@ const SUMMARY_INSTRUCTION =
 export const SUMMARY_LEAD_MS = 90_000;
 /** … and only above this conversation size (where a cold resume costs about the same). */
 export const SUMMARY_MIN_TOKENS = 30_000;
-/** A proposal's output limit unless the runner's is set: 20 lines of 2,000 characters in JSON (about 40,000 characters, some 13,000 tokens) fit. */
-export const PROPOSAL_OUTPUT_TOKENS = 16_384;
 /** A proposal's call is cut off after this long, well before its claim may be taken up again (`CLAIM_RETRY_MS`). */
 export const PROPOSAL_DEADLINE_MS = 5 * 60_000;
 
@@ -1229,8 +1227,7 @@ export function createRunner(deps: RunnerDependencies) {
    * call on the session's agent's model, no tools, charged to that agent
    * (its usage and credit; a reserve of no run) and no step of any run, so
    * a run still ending keeps its own numbering; its output limit the
-   * runner's when one is set, else `PROPOSAL_OUTPUT_TOKENS` so a full
-   * answer fits; cut off after `PROPOSAL_DEADLINE_MS`. `false` (no call
+   * runner's, as its runs'; cut off after `PROPOSAL_DEADLINE_MS`. `false` (no call
    * made, tried again uncounted) while the agent is paused or its owner
    * left, and when its model or the credit is not available; undefined
    * (failed, tried again) when the call failed or its answer was refused or
@@ -1253,7 +1250,7 @@ export function createRunner(deps: RunnerDependencies) {
       system: [system],
       messages: [{ role: "user", content: [{ type: "text", text }] }],
       tools: [],
-      maxOutputTokens: deps.maxOutputTokens ?? PROPOSAL_OUTPUT_TOKENS,
+      maxOutputTokens,
       signal: AbortSignal.timeout(PROPOSAL_DEADLINE_MS),
     };
     const calledAt = now();

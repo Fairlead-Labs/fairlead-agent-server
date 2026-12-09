@@ -664,10 +664,10 @@ export function createMemory(deps: MemoryDependencies) {
    * No summary, too many sources (a recall's not counted: its entries are
    * confirmed already), no valid line, a team keeping nothing
    * (`retentionDays` 0), or a call that can never be made (`null`): the
-   * proposal is dropped as made. A summary that does not open, or a failed
-   * call (undefined), leaves the claim open, taken up again after 10
-   * minutes, 3 attempts in all; one that made no model call (`false`) gives
-   * its attempt back. Only the claim's own attempt writes its lines.
+   * proposal is dropped as made. A failed call (undefined) leaves the claim
+   * open, taken up again after 10 minutes, 3 attempts in all; a summary
+   * that does not open (a key outage) or no model call made (`false`)
+   * gives its attempt back, within the proposal's 7 days. Only the claim's own attempt writes its lines.
    */
   async function propose(teamId: string, sessionId: string, ask: ProposalCall, retentionDays?: number): Promise<MemoryProposal | undefined> {
     const team = runs.forTeam(teamId);
@@ -689,7 +689,10 @@ export function createMemory(deps: MemoryDependencies) {
     const opened = await latestSummaries(teamId, session.id);
     if (opened.length === 0) return drop();
     // A summary that does not open now (a key outage) may later: no proposal from a part of the work.
-    if (opened.some((s) => s.text === undefined)) return failed();
+    if (opened.some((s) => s.text === undefined)) {
+      await memory.releaseClaim(claimed.id, claimed.claimedAt);
+      return undefined;
+    }
     const summaries = opened.map((s) => s.text!);
     const { read, recalled } = await sessionSourceParts(teamId, session);
     // ponytail: a session that read more than 500 objects proposes nothing; per-line sources chosen by the model if such sessions matter.

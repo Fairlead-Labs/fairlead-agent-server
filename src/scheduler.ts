@@ -126,7 +126,7 @@ export function createScheduler({
     const days = (await directory.retentionDays(teamId)) ?? TRANSCRIPT_DAYS;
     // With a memory, the summaries a session's proposal will read wait for it (made within 7 days of its close), whatever the retention.
     const before = new Date(at.getTime() - days * DAY_MS);
-    await runs.purgeTranscripts(before, { at, ...(memory ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
+    await runs.purgeTranscripts(before, { at, ...(memory && days > 0 ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
     await runs.closeIdleSessions(new Date(at.getTime() - IDLE_SESSION_DAYS * DAY_MS), at);
     await memory?.dropExpired(teamId);
   }

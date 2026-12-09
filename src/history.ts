@@ -107,7 +107,8 @@ export async function sessionHistory(
       // The facts left: each call's first step, by name.
       const seen = new Set<string>();
       for (const step of stepsOf.get(run.id) ?? []) {
-        if (step.kind !== "tool" || step.toolCallId === null || seen.has(step.toolCallId)) continue;
+        // A hand-over's step is stored at its answer, and only for some: no fact of its call.
+        if (step.kind !== "tool" || step.toolCallId === null || step.tool === "hand_over" || seen.has(step.toolCallId)) continue;
         seen.add(step.toolCallId);
         add({ key: [step.at, RANK.step, i, step.n, `${run.id}:${step.toolCallId}`], make: () => ({ kind: "tool", at: step.at, runId: run.id, name: step.tool, purged: true }) });
       }
@@ -156,7 +157,7 @@ export async function sessionHistory(
     const own = stepsOf.get(run.id) ?? [];
     const models = own.filter((step) => step.kind === "model");
     const firstStep = new Map<string, string>();
-    for (const step of own) if (step.kind === "tool" && step.toolCallId !== null && !firstStep.has(step.toolCallId)) firstStep.set(step.toolCallId, step.at);
+    for (const step of own) if (step.kind === "tool" && step.toolCallId !== null && step.tool !== "hand_over" && !firstStep.has(step.toolCallId)) firstStep.set(step.toolCallId, step.at);
     const answers = new Map<string, { content: string; isError: boolean }>();
     for (const message of transcript.messages)
       if (message.role === "user")
