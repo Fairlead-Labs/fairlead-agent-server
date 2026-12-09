@@ -115,8 +115,10 @@ const SUMMARY_INSTRUCTION =
 export const SUMMARY_LEAD_MS = 90_000;
 /** … and only above this conversation size (where a cold resume costs about the same). */
 export const SUMMARY_MIN_TOKENS = 30_000;
-/** A proposal's output limit: 20 lines of 2,000 characters in JSON (about 40,000 characters, some 13,000 tokens) fit. */
+/** A proposal's output limit unless the runner's is set: 20 lines of 2,000 characters in JSON (about 40,000 characters, some 13,000 tokens) fit. */
 export const PROPOSAL_OUTPUT_TOKENS = 16_384;
+/** A proposal's call is cut off after this long, well before its claim may be taken up again (`CLAIM_RETRY_MS`). */
+export const PROPOSAL_DEADLINE_MS = 5 * 60_000;
 
 class RunStopped extends Error {}
 
@@ -631,9 +633,10 @@ export function createRunner(deps: RunnerDependencies) {
       return result;
     }
 
-    /** A team connection's step, which has no check, bound to this agent when it is stored, whatever its answer (requirement 0005, *The memory*). */
+    /** A team connection's step, which has no check, bound to this agent at the connection's id when it is stored, whatever its answer (requirement 0005, *The memory*); a connection no longer there leaves it unknown. */
     private boundTo(connection: string | null): Partial<NewStep> {
-      return connection === null ? {} : { sources: [{ connection, agent: this.agent.id }] };
+      const id = connection === null ? undefined : this.tools.connectionIds?.get(connection);
+      return id === undefined ? {} : { sources: [{ connection: id, agent: this.agent.id }] };
     }
 
     /**
@@ -777,8 +780,8 @@ export function createRunner(deps: RunnerDependencies) {
         }
       } else if (on?.kind === "coordinator") {
         const outcome: { text: string; isError?: boolean; sources?: Source[] } = deps.coordination ? await deps.coordination.outcomeText(this.teamId, on.handOverId) : { text: "The coordinator is not available.", isError: true };
-        // The coordinator's own words carry what they drew on: kept as a step, so the session's proposal and the in-hand rule count it.
-        if (outcome.sources) await this.addStep("tool", HAND_OVER, on.callId, { sources: outcome.sources });
+        // The coordinator's own words carry what they drew on: kept as a step, so the session's proposal and the in-hand rule count it; known to hold no source, nothing.
+        if (outcome.sources && outcome.sources.length > 0) await this.addStep("tool", HAND_OVER, on.callId, { sources: outcome.sources });
         results.push({ type: "tool_result", callId: on.callId, content: outcome.text, ...(outcome.isError ? { isError: true } : {}) });
       } else if (on?.kind === "question" || on?.kind === "runner-question") {
         const question = await this.runs.findQuestion(on.questionId);
@@ -1047,16 +1050,11 @@ export function createRunner(deps: RunnerDependencies) {
       this.appendResults([{ type: "text", text }]);
     }
 
-    /** Stores a step before it is taken (RN9); its id is the host call's `Fairlead-Run-Step`. */
+    /** Stores a step before it is taken (RN9); its id is the host call's `Fairlead-Run-Step`. A failed insert keeps its number (a gap): it may have been stored after all. */
     private async addStep(kind: "model" | "tool" | "summary", tool: string | null, toolCallId: string | null, call: Partial<NewStep> = {}): Promise<string> {
       this.n += 1;
       const id = randomUUID();
-      try {
-        await this.runs.insertStep({ inputTokens: 0, outputTokens: 0, ...call, id, runId: this.run.id, n: this.n, kind, at: now().toISOString(), tool, toolCallId });
-      } catch (error) {
-        this.n -= 1;
-        throw error;
-      }
+      await this.runs.insertStep({ inputTokens: 0, outputTokens: 0, ...call, id, runId: this.run.id, n: this.n, kind, at: now().toISOString(), tool, toolCallId });
       return id;
     }
 
@@ -1230,33 +1228,47 @@ export function createRunner(deps: RunnerDependencies) {
    * The model call behind a memory proposal (requirement 0005, ME1): one
    * call on the session's agent's model, no tools, charged to that agent
    * (its usage and credit; a reserve of no run) and no step of any run, so
-   * a run still ending keeps its own numbering, its output limit
-   * `PROPOSAL_OUTPUT_TOKENS` so a full answer fits. Undefined (tried
-   * again) while the agent is paused or its owner left, and when the
-   * credit or the call is not available or the answer was refused or cut
-   * off; null (never made) when the agent is gone or has no model.
+   * a run still ending keeps its own numbering; its output limit the
+   * runner's when one is set, else `PROPOSAL_OUTPUT_TOKENS` so a full
+   * answer fits; cut off after `PROPOSAL_DEADLINE_MS`. `false` (no call
+   * made, tried again uncounted) while the agent is paused or its owner
+   * left, and when its model or the credit is not available; undefined
+   * (failed, tried again) when the call failed or its answer was refused or
+   * cut off; null (never made) when the agent is gone or has no model, or
+   * the provider refused the request itself (a 4xx but 429), with one line
+   * of no content.
    */
-  async function proposalCall(teamId: string, sessionId: string, system: string, text: string): Promise<string | undefined | null> {
+  async function proposalCall(teamId: string, sessionId: string, system: string, text: string): Promise<string | false | undefined | null> {
     const runs = deps.store.forTeam(teamId);
     const session = await runs.findSession(sessionId);
     const agent = session ? await deps.agents.forTeam(teamId).findAgent(session.agentId) : undefined;
     const hold = await agentHold(agent, deps.directory);
     if (!session || hold === "removed") return null;
-    if (hold) return undefined;
+    if (hold) return false;
     const choice = await modelOf(teamId, agent!);
-    if (choice === "unavailable") return undefined;
+    if (choice === "unavailable") return false;
     if (typeof choice !== "object") return null;
     const client = clientOf(choice, { teamId, cacheKey: `memory-${sessionId}` });
-    const request: ModelRequest = { system: [system], messages: [{ role: "user", content: [{ type: "text", text }] }], tools: [], maxOutputTokens: PROPOSAL_OUTPUT_TOKENS };
+    const request: ModelRequest = {
+      system: [system],
+      messages: [{ role: "user", content: [{ type: "text", text }] }],
+      tools: [],
+      maxOutputTokens: deps.maxOutputTokens ?? PROPOSAL_OUTPUT_TOKENS,
+      signal: AbortSignal.timeout(PROPOSAL_DEADLINE_MS),
+    };
     const calledAt = now();
     const capUserId = capUserOf(agent!, session);
     const reserved = await reserveCall(teamId, null, agent!, capUserId, choice, request, calledAt);
-    if (!("id" in reserved)) return undefined;
+    if (!("id" in reserved)) return false;
     let turn: ModelTurn;
     try {
       turn = await client.complete(request);
-    } catch {
+    } catch (error) {
       await release(teamId, reserved);
+      if (error instanceof ModelHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+        log(`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (${error.status}); dropped`);
+        return null;
+      }
       return undefined;
     }
     const step = await metered(choice, turn.usage, calledAt);

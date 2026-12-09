@@ -1151,13 +1151,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const entries = await deps.memory!.opened(teamOf(c));
     if (role === "admin" || entries.length === 0) return entries;
     const seen = new Set<string>();
-    // After a failed source check nothing more is asked: the host's sources are then unreadable for the remaining agents.
-    let failed = false;
-    for (const agent of await usableAgents(c)) {
-      const checked = await deps.memory!.readable(teamOf(c), agent.id, entries, failed);
-      failed ||= checked.failed;
+    // The agents' checks at once, each under its own deadline: a failed one leaves that agent's host sources unreadable.
+    for (const checked of await Promise.all((await usableAgents(c)).map((agent) => deps.memory!.readable(teamOf(c), agent.id, entries))))
       entries.forEach((e, i) => checked.readable[i] && seen.add(e.id));
-    }
     return entries.filter((e) => seen.has(e.id));
   };
   const entryView = ({ id, text, sources, origin, entry }: Awaited<ReturnType<Memory["opened"]>>[number]) => ({ id, text, sources, origin, confirmedBy: entry.confirmedBy, createdAt: entry.createdAt, updatedAt: entry.updatedAt });
@@ -1195,8 +1191,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
    * origin (the entry's): only that it changes or drops an entry not shown.
    */
   const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number, visible: () => Promise<ReadonlySet<string>>) => {
+    let opened;
+    try {
+      opened = await deps.memory!.linesOf(teamOf(c), proposal);
+    } catch {
+      // Lines that do not open (their key gone) leave this proposal out, never the list.
+      deps.memory!.log("fairlead-agent-server: a memory proposal's lines did not open; left out");
+      return undefined;
+    }
     const lines = [];
-    for (const [i, line] of (await deps.memory!.linesOf(teamOf(c), proposal)).entries()) {
+    for (const [i, line] of opened.entries()) {
       if (line.op === "add" || (await visible()).has(line.entryId!)) lines.push({ n: i + 1, ...line });
       else lines.push({ n: i + 1, op: line.op, ...(line.text !== undefined ? { text: line.text } : {}), ...(line.op === "change" ? { origin: line.origin } : {}), entryShown: false });
     }
@@ -1218,7 +1222,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const proposals = [];
     for (const proposal of await deps.memory.store.forTeam(teamOf(c)).listOpenProposals()) {
       const found = deps.memory.isOpen(proposal, retentionDays) ? await proposalOf(c, proposal, settings, seen) : undefined;
-      if (found) proposals.push(await proposalView(c, proposal, found.session, found.owns, retentionDays, visible));
+      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays, visible));
+      if (view) proposals.push(view);
     }
     return c.json({ proposals });
   });

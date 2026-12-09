@@ -52,6 +52,8 @@ export interface RunTools {
   tools: RunTool[];
   /** Team connections whose tools could not be listed, with why. */
   unavailable: { connection: string; reason: "needs-auth" | "unavailable" }[];
+  /** The team's connections' ids by name, as listed when the run's tools were opened (what a step's binding names). */
+  connectionIds?: ReadonlyMap<string, string>;
   call(tool: RunTool, args: JsonObject, stepId: string): Promise<CallOutcome>;
   getTask(connection: string | null, taskId: string, stepId: string): Promise<TaskState>;
 }
@@ -106,7 +108,9 @@ export function createToolHub({
         }
       }
 
-      const byId = new Map((await store.listConnections()).map((c) => [c.id, c]));
+      const listed = await store.listConnections();
+      const byId = new Map(listed.map((c) => [c.id, c]));
+      const connectionIds = new Map(listed.map((c) => [c.name, c.id]));
       const signIns = new Map<string, TeamSignIn>();
       for (const credential of await store.listCredentials(agentId)) {
         const connection = byId.get(credential.connectionId);
@@ -149,6 +153,7 @@ export function createToolHub({
       return {
         tools,
         unavailable,
+        connectionIds,
         call: (tool, args, stepId) => via(tool.connection, (client) => client.callTool(tool.remote, args, tool.connection === null ? hostHeaders(stepId) : {})),
         getTask: (connection, taskId, stepId) => via(connection, (client) => client.getTask(taskId, connection === null ? hostHeaders(stepId) : {})),
       };

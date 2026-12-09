@@ -537,8 +537,13 @@ export function createCoordination(deps: CoordinationDependencies) {
     return agent && agent.kind === "agent" && agent.ownerUserId === null && agent.removedAt === null ? agent : undefined;
   }
 
-  /** The team connections an agent holds an active credential at, by name. */
-  const held = (teamId: string, agentId: string) => heldConnections(connections, teamId, agentId);
+  /** The team connections an agent holds an active credential at, by id (what a binding names). */
+  const heldIds = (teamId: string, agentId: string) => heldConnections(connections, teamId, agentId);
+  /** … and by name (what references and the roster name). */
+  async function held(teamId: string, agentId: string): Promise<Set<string>> {
+    const ids = await heldIds(teamId, agentId);
+    return new Set((await connections.forTeam(teamId).listConnections()).filter((c) => ids.has(c.id)).map((c) => c.name));
+  }
 
   /** The references' connections the agent lacks (`host` every agent has). */
   async function lacks(teamId: string, agentId: string, references: readonly Reference[]): Promise<string[]> {
@@ -649,7 +654,8 @@ export function createCoordination(deps: CoordinationDependencies) {
       // References, never content: the agent reads the objects under its own grants.
       body: JSON.stringify({ need, references: handOver.references }),
       origin: record.origin,
-      ...(sources.length > 0 ? { sources } : {}),
+      // Known to hold no source (an empty list) carries nothing; only nothing known binds the receiving agent.
+      sources,
       ...(continued ? { sessionId: continued.id } : from && from.ownerUserIds.length > 0 ? { ownerUserIds: from.ownerUserIds } : {}),
     }).catch((error: unknown) => {
       if (error instanceof WorkError) return undefined;
@@ -699,7 +705,7 @@ export function createCoordination(deps: CoordinationDependencies) {
    * person's message carries none.
    */
   async function withheldBy(teamId: string, agentId: string, sources: readonly string[]): Promise<string | undefined> {
-    const own = await held(teamId, agentId);
+    const own = await heldIds(teamId, agentId);
     const bound = (source: BoundSource, recalled: boolean) =>
       !isAgentOnly(source) && own.has(source.connection) && (!recalled || source.agent === agentId);
     const ownBinding = (source: BoundSource) => source.agent === agentId && (isAgentOnly(source) || own.has(source.connection));
@@ -744,16 +750,19 @@ export function createCoordination(deps: CoordinationDependencies) {
 
   /**
    * SQ2: the sessions what the coordinator's run knows may come from: those it
-   * asked or read, and the sources of every record it saw (those of the
-   * hand-overs delivered to it, and those it read).
+   * asked or read, the handing sessions of the hand-overs delivered to it,
+   * and of every record it saw (those of the hand-overs delivered to it, and
+   * those it read) its sources and the handing sessions of its hand-overs.
    */
   async function sourcesOf(teamId: string, { consulted = [], recordsRead = [], run }: CallContext): Promise<string[]> {
     const coordination = store.forTeam(teamId);
+    const sources = new Set(consulted);
     const seen: CoordinationRecord[] = [];
     if (run)
       for (const trigger of await runs.forTeam(teamId).listTriggers(run.sessionId)) {
         if (trigger.runId !== run.id || !trigger.reference.startsWith("hand-over:")) continue;
         const handOver = await coordination.findHandOver(trigger.reference.slice("hand-over:".length));
+        if (handOver) sources.add(handOver.sessionId);
         const record = handOver ? await coordination.findRecord(handOver.recordId) : undefined;
         if (record) seen.push(record);
       }
@@ -762,8 +771,10 @@ export function createCoordination(deps: CoordinationDependencies) {
       const record = origin === "*" ? undefined : await coordination.findRecordByOrigin(origin);
       if (record) seen.push(record);
     }
-    const sources = new Set(consulted);
-    for (const record of seen) if (record.doc) for (const id of (JSON.parse(await sealer.open(teamId, "record", record.doc)) as RecordDoc).sources ?? []) sources.add(id);
+    for (const record of new Map(seen.map((r) => [r.id, r])).values()) {
+      if (record.doc) for (const id of (JSON.parse(await sealer.open(teamId, "record", record.doc)) as RecordDoc).sources ?? []) sources.add(id);
+      for (const handOver of await coordination.listHandOvers({ recordId: record.id })) sources.add(handOver.sessionId);
+    }
     return [...sources];
   }
 
