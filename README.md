@@ -13,7 +13,9 @@ Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
 work. A space may switch on a coordinator that takes the agents'
-hand-overs and may ask active sessions a side question. A space keeps a
+hand-overs (also for agents that run at the host, parked until it takes them
+or the session's people withdraw them)
+and may ask active sessions a side question. A space keeps a
 memory its people confirm and its agents recall. Usage limits are next
 (see *Not built yet*).
 
@@ -31,7 +33,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/store.ts`, `src/runs.ts` | Sessions (their labels, status and activity, the list's page), runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
-| `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines |
+| `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents, the hand-overs parked with them, given back or withdrawn |
 | `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
@@ -40,7 +42,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams and their owner marks removed, every team's own records kept |
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
-| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers |
+| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers and its agents' routes |
 | `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |
 | `Dockerfile`, `docs/configuration.md` | The container and everything it is configured with |
 

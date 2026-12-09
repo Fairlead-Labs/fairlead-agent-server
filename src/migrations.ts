@@ -655,6 +655,38 @@ const NO_PERSONAL_SPACES: readonly string[] = [
   `ALTER TABLE directory.teams DROP COLUMN kind, DROP COLUMN personal_user_id`,
 ];
 
+/**
+ * Agents of the host (requirement 0005, *Agents of the host*): agents that
+ * run at the host, not here, as the host names them (an id, a name, a
+ * description), per team; a hand-over the coordinator passes to one is
+ * parked under it until a time, and remembers the agents that did not take
+ * it. A parked hand-over may be `withdrawn` (its handing run ended, or the
+ * session's people withdrew it), the latter recorded as the session's
+ * activity.
+ */
+const OUTSIDE_AGENTS = [
+  `CREATE TABLE outside_agents (
+        id          uuid NOT NULL,
+        team_id     text NOT NULL,
+        name        text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+        description text NOT NULL DEFAULT '' CHECK (char_length(description) <= 1000),
+        created_at  timestamptz NOT NULL,
+        updated_at  timestamptz NOT NULL,
+        removed_at  timestamptz,
+        PRIMARY KEY (team_id, id)
+      )`,
+  ...rls("outside_agents"),
+  `ALTER TABLE hand_overs ADD COLUMN parked_agent_id uuid`,
+  `ALTER TABLE hand_overs ADD COLUMN parked_until timestamptz`,
+  `ALTER TABLE hand_overs ADD COLUMN not_taken_by uuid[] NOT NULL DEFAULT '{}'`,
+  `ALTER TABLE hand_overs ADD CONSTRAINT hand_overs_parked CHECK ((parked_agent_id IS NULL) = (parked_until IS NULL) AND (parked_agent_id IS NULL OR outcome IS NULL))`,
+  `CREATE INDEX hand_overs_parked_until ON hand_overs (team_id, parked_until) WHERE parked_agent_id IS NOT NULL`,
+  `ALTER TABLE hand_overs DROP CONSTRAINT hand_overs_outcome_check`,
+  `ALTER TABLE hand_overs ADD CONSTRAINT hand_overs_outcome_check CHECK (outcome IN ('joined', 'started', 'answered', 'declined', 'withdrawn'))`,
+  `ALTER TABLE session_activity DROP CONSTRAINT session_activity_kind_check`,
+  `ALTER TABLE session_activity ADD CONSTRAINT session_activity_kind_check CHECK (kind IN ('started', 'message', 'answered', 'stopped', 'closed', 'owners', 'approval', 'host-action', 'withdrawn'))`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -672,6 +704,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0014-coordinator", statements: COORDINATOR },
   { name: "0015-memory", statements: MEMORY },
   { name: "0016-no-personal-spaces", statements: NO_PERSONAL_SPACES },
+  { name: "0017-outside-agents", statements: OUTSIDE_AGENTS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

@@ -126,7 +126,7 @@ describe("migrations (requirement 0002)", () => {
     };
     for (const teamId of [space, team, solo]) await seed(teamId);
 
-    expect(await migrateDatabase(db)).toEqual(["0016-no-personal-spaces"]);
+    expect(await migrate(db, MIGRATIONS.filter((m) => m.name < "0017"), SERVER_SCHEMA)).toEqual(["0016-no-personal-spaces"]);
     const tables = ["profiles", "agents", "sessions", "runs", "steps", "memory_entries"];
     for (const table of tables) {
       expect((await db.query(`SELECT 1 FROM ${s}.${table} WHERE team_id = $1`, [space])).rows, table).toEqual([]);

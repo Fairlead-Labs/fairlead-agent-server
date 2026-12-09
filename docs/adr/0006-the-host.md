@@ -18,7 +18,7 @@ installation already knows.
 ## Decision
 
 1. **An installation may name one host** in its configuration. The host
-   is trusted for every team of the installation, and only for four
+   is trusted for every team of the installation, and only for five
    things:
    - **sending triggers** for any team, admitted by the host's own
      credential: a token of a configured OIDC issuer for a configured
@@ -35,7 +35,15 @@ installation already knows.
    - **a team's credit** for instance models: its monthly budget and
      prepaid grants ([ADR 0007](0007-instance-models-and-credit.md)),
      never an override or a correction, which are an installation
-     admin's.
+     admin's;
+   - **speaking for its own agents**, those that run at the host and not
+     here ([ADR 0005](0005-coordinators-summaries-memory.md) §3), by the
+     same credential as its triggers: naming them per team, taking or
+     declining the hand-overs the coordinator parked with them, and
+     recalling as them. The host already decides what any agent may read
+     (its source check), so it learns through these only what the
+     in-hand rule and recall pass to the agent it names; it never names an
+     agent run here.
 2. **Every trigger still names its team and agent,** and the server checks
    both: the agent is in that team and working there, a session it names
    is that agent's, owners it names are members. The host chooses which
@@ -72,12 +80,19 @@ installation already knows.
 - **A host that may also manage teams or answer questions:** it would be a
   credential that manages every team. People manage and answer with their
   own sign-in.
+- **A team's admins naming the host's agents with their own sign-in:**
+  every agent the host lets in would need a person to repeat it here, and
+  one removed at the host would linger until someone did; the host knows
+  them already and speaks for them on every call.
 
 ## Consequences
 
 - A leaked host credential sends work to every team. A workload identity
   keeps that window under an hour; a bearer token lasts until it is
   changed, so the configuration reference recommends the identity.
+- The host reads a parked hand-over's need, after the in-hand rule, and
+  memory entries, as the agent it names: a leaked host credential reads
+  them for every team's agents of the host.
 - The host webhook learns that a team's question was asked or answered,
   and by which agent in which session, never what was asked: a host shows
   the questions to people by reading the API as them, so only the

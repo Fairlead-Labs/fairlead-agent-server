@@ -213,7 +213,10 @@
 - **What people did** in a session is kept as facts, with no content: who,
   what and when. The kinds: `started` (a person started it through the
   API), `message` (a person's message), `answered` (a question), `stopped`
-  (a run), `closed`, `owners` (changed), `approval` and `host-action`.
+  (a run), `closed`, `owners` (changed), `approval`, `host-action` and
+  `withdrawn` (a hand-over parked with an agent of the host,
+  [requirement 0005](0005-coordinators-and-memory.md), *Agents of the
+  host*).
 - **At the host.** A host trigger may name `actorUserId`, the member who
   acted there (another value is `400`). A trigger whose reference is the
   task the session's run waits on records `approval`; any other records
