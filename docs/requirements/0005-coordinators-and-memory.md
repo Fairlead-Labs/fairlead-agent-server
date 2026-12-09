@@ -3,7 +3,7 @@
 - Status: **partly built.** Built: the coordinator's setting, records per
   origin, `hand_over` with its four outcomes, the loop window, the run cap
   and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), side
-  questions and summaries read (SQ1–SQ2), agents of the host (OA1–OA9),
+  questions and summaries read (SQ1–SQ2), agents of the host (OA1–OA10),
   summaries and progress
   ([requirement 0001](0001-runs.md)), and the server's own memory
   (ME1–ME4). Not built: waking the coordinator at a session's end and for
@@ -343,9 +343,14 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 
 ### The host's routes for its agents
 
-Admitted by the host's credential alone, the one `POST /triggers` takes
-([requirement 0002](0002-hosting-and-keys.md)); anything else, a person's
-token included, is `401 Invalid credential`. A space that is not a team,
+Admitted by the host's credential, the one `POST /triggers` takes
+([requirement 0002](0002-hosting-and-keys.md)). The last four routes also
+admit the host's agent caller, when one is configured
+(`HOST_AGENT_CALLER_TOKEN` or `HOST_AGENT_CALLER_SUBJECT`): the part of the
+host that serves its agents' tool calls, which may act for them on their
+parked hand-overs and recall but never names, changes or removes an agent
+and never sends a trigger. Anything else, a person's token included, is
+`401 Invalid credential`. A space that is not a team,
 or an unknown one, is `404`; on the routes below the first, so is an agent
 the host has not named in that team, or removed.
 
@@ -538,6 +543,7 @@ the host has not named in that team, or removed.
 | OA7 | Stopping the handing run, or closing its session (through the API too), withdraws what it parked: `withdrawn`, the agent of the host neither lists nor takes nor declines it, and the record shows it. Negative: nothing goes back to the coordinator; a handing run ended any other way is never listed or taken from that moment, and the scheduler's pass withdraws it, nothing back | `test/coordinator.test.ts`, `test/server/outside-agents-api.test.ts` |
 | OA8 | One who may close the session (an owner, or an admin) withdraws a parked hand-over: `withdrawn`, recorded as their activity, the handing run resumed with "withdrawn: a person withdrew this hand-over; go on without it.", gone from the session's read and the host's list. Negative: a member who may not close the session 403; the host's credential or none 401; a person of another team 404; another team's session or hand-over, another session's, an unknown, taken, declined, withdrawn or past-its-wait one 404; the agent of the host never takes it; nothing back to the coordinator | `test/server/outside-agents-api.test.ts`, `test/coordinator.test.ts` |
 | OA9 | A session's read lists its parked hand-overs: id, the agent of the host's id and name, the need as stored, `createdAt`, `until`. Negative: one taken or past its wait is not listed | `test/server/outside-agents-api.test.ts` |
+| OA10 | The host's agent caller lists, takes and declines an agent's parked hand-overs and recalls as it. Negative: it names, changes or removes no agent and sends no trigger (`401`); `HOST_AGENT_CALLER_TOKEN` without `HOST_TOKEN` or `HOST_AGENT_CALLER_SUBJECT` without `HOST_ISSUER` stops the start, and the token is never echoed | `test/server/outside-agents-api.test.ts`, `test/server/startup-config.test.ts` |
 | SQ1 | A side question to a working or warm session uses its context as the cache prefix, leaves its transcript and run unchanged, and is charged to the coordinator. Negative: a session outside its cache window is never asked, its summary read instead | `test/coordinator.test.ts` (the request's system, tools, first message and `tool_choice` compared with the session's own) |
 | SQ2 | Negative: an answer drawn from a connection the receiving agent lacks, or from another agent's host tools whose sources the host's check does not confirm for the receiving agent, is passed on only as `in hand`, with no content, `answered` or `declined`, in the run that read it or a later one that sees its record, or after another agent's hand-over delivered to the same run whose session used such a source; host steps whose every source is confirmed pass, whatever their tool's name; a step that named an empty list of sources is `in hand` | `test/coordinator.test.ts`, `test/memory.test.ts` |
 | LP1 | Negative: an item handed to an agent that held it within the window is declined, the handing run stopped, its owners asked (`loop`), and `coordinator.loop` sent with space, time and count only; hand-overs without references are never the same item; never delegated back to the agent that handed it over, a tool error, with references or without | `test/coordinator.test.ts`, `test/notify.test.ts` |
