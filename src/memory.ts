@@ -16,9 +16,10 @@ import type { RunStore, Session, Trigger } from "./store.js";
  * as the host's answers and triggers named them (`{ feature, kind, id }`,
  * asked of the host's source check at every recall), and for a source
  * without a check (a team connection, a host answer or trigger that named
- * none) the agent whose session read it (`{ connection, agent }`): only that
- * agent recalls it, at a team connection only while it still holds an
- * active credential there. A person's message is no source.
+ * none) the agent whose session read it (`{ connection, agent }`, a team
+ * connection named by its id): only that agent recalls it, at a team
+ * connection only while it still holds an active credential there, so a
+ * connection deleted and made again under its name revives nothing. A person's message is no source.
  * An entry is recalled only when the agent may read every one of its
  * sources; it comes back in the untrusted envelope with them.
  */
@@ -31,33 +32,35 @@ export interface HostSource {
 }
 /** A source without a check: readable only by the agent that read it (at a team connection, while it holds a credential there). */
 export interface BoundSource {
-  /** `@host` (an answer that named no sources), `@trigger` (a trigger that named none), or a team connection's name. */
+  /** `@host` (an answer that named no sources), `@trigger` (a trigger that named none), or a team connection's id. */
   connection: string;
   agent: string;
 }
-/** The server's own bindings: no team connection's name (`CONNECTION_NAME`, a lower-case letter first) starts with `@`, so none is taken for one. Readable by their agent alone, no credential asked. */
+/** The server's own bindings: no team connection's id (a UUID) starts with `@`, so none is taken for one. Readable by their agent alone, no credential asked. */
 export const HOST_BOUND = "@host";
 export const TRIGGER_BOUND = "@trigger";
 const AGENT_ONLY = new Set([HOST_BOUND, TRIGGER_BOUND]);
 export const isAgentOnly = (source: BoundSource) => AGENT_ONLY.has(source.connection);
 
-/** The team connections the agent holds an active credential at, by name. */
+/** The team connections the agent holds an active credential at, by id (what a binding names). */
 export async function heldConnections(connections: ConnectionStore, teamId: string, agentId: string): Promise<Set<string>> {
   const team = connections.forTeam(teamId);
-  const names = new Map((await team.listConnections()).map((c) => [c.id, c.name]));
-  return new Set((await team.listCredentials(agentId)).filter((c) => c.state === "active" && names.has(c.connectionId)).map((c) => names.get(c.connectionId)!));
+  const ids = new Set((await team.listConnections()).map((c) => c.id));
+  return new Set((await team.listCredentials(agentId)).filter((c) => c.state === "active" && ids.has(c.connectionId)).map((c) => c.connectionId));
 }
 
 /**
- * What a trigger contributes to its session's sources. A host's or a
- * hand-over's trigger: the sources it carries (the host names them on
- * `POST /triggers`, a hand-over carries its record's), else it is bound to
- * the agent as `@trigger`.
+ * What a trigger contributes to its session's sources. A host's trigger:
+ * the sources it names on `POST /triggers`, else (none, or an empty list)
+ * it is bound to the agent as `@trigger`. A hand-over's: what it carries,
+ * an empty list included (what it came from is known to hold no source);
+ * none known, `@trigger`.
  */
 export function triggerSources(trigger: Pick<Trigger, "sender" | "sources">, agentId: string): Source[] {
   // A choice that may change, kept to this one branch: what a person tells a team's agent is the team's, so a person's message is no source; an entry from it alone has none and is readable by every agent of the space.
   if (trigger.sender === "user") return [];
-  return trigger.sources && trigger.sources.length > 0 ? trigger.sources : [{ connection: TRIGGER_BOUND, agent: agentId }];
+  if (trigger.sources && (trigger.sources.length > 0 || trigger.sender === "coordinator")) return trigger.sources;
+  return [{ connection: TRIGGER_BOUND, agent: agentId }];
 }
 export type Source = HostSource | BoundSource;
 
@@ -153,7 +156,10 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
         redirect: "error",
         signal,
       });
-      if (!response.ok) return undefined;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return undefined;
+      }
       const answer = (await response.json()) as { readable?: unknown };
       const readable = answer?.readable;
       return Array.isArray(readable) && readable.length === sources.length && readable.every((r) => typeof r === "boolean") ? (readable as boolean[]) : undefined;
@@ -212,6 +218,9 @@ export interface MemoryProposal {
   /** The session's owners when it ended; none: every member of the space. */
   ownerUserIds: string[];
   createdAt: string;
+  /** When the current attempt claimed it, and the attempts counted so far (one that made no model call is not). */
+  claimedAt: string;
+  attempts: number;
   appliedAt: string | null;
   droppedAt: string | null;
 }
@@ -235,11 +244,15 @@ export interface TeamMemoryStore {
   /**
    * The session's proposal row, made now with no lines; undefined when it
    * has one, unless that one was claimed more than 10 minutes ago and never
-   * made (an interrupted call), which is claimed again, 3 times in all.
+   * made (an interrupted call), which is claimed again, 3 attempts in all.
    */
   claimProposal(sessionId: string, ownerUserIds: string[], at: string): Promise<MemoryProposal | undefined>;
-  setLines(id: string, lines: SealedValue): Promise<void>;
-  dropProposal(id: string, at: string): Promise<void>;
+  /** The lines, written only while the claim made at `claimedAt` is still the row's and no lines were written: false otherwise (a later attempt took it). */
+  setLines(id: string, lines: SealedValue, claimedAt: string): Promise<boolean>;
+  /** Dropped as made, only while the claim made at `claimedAt` is still the row's. */
+  dropProposal(id: string, at: string, claimedAt: string): Promise<void>;
+  /** The claim made at `claimedAt` gives its attempt back (no model call was made): taken up again after 10 minutes, uncounted. */
+  releaseClaim(id: string, claimedAt: string): Promise<void>;
   findProposal(id: string): Promise<MemoryProposal | undefined>;
   /** Open proposals (lines made, neither applied nor dropped), newest first. */
   listOpenProposals(): Promise<MemoryProposal[]>;
@@ -247,7 +260,7 @@ export interface TeamMemoryStore {
   apply(id: string, at: string, writes: MemoryWrites): Promise<{ stale: string[] } | false>;
   /** Proposals made before `before` and still open, dropped with their lines; answers how many. */
   dropBefore(before: string, at: string): Promise<number>;
-  /** Closed sessions since `since` of the space's agents (never the coordinator's, none of a paused agent, which wait for its resume) without a proposal, or whose claim was interrupted (claimed before `staleBefore`, under 3 times), oldest first. */
+  /** Closed sessions since `since` of the space's agents (never the coordinator's, none of a paused agent or of a personal agent whose owner left the space, which wait until it may run again) without a proposal, or whose claim was interrupted (claimed before `staleBefore`, under 3 attempts), oldest first. */
   endedWithoutProposal(since: string, staleBefore: string, limit: number): Promise<string[]>;
 }
 
@@ -257,10 +270,10 @@ type Row = Record<string, unknown>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
 const ENTRY_COLUMNS = "id, team_id, text, sources, origin, confirmed_by, created_at, updated_at";
-const PROPOSAL_COLUMNS = "id, team_id, session_id, lines, owner_user_ids, created_at, applied_at, dropped_at";
+const PROPOSAL_COLUMNS = "id, team_id, session_id, lines, owner_user_ids, created_at, claimed_at, attempts, applied_at, dropped_at";
 /** A claim is taken up again this long after it was made and not finished. */
 export const CLAIM_RETRY_MS = 10 * 60_000;
-const CLAIM_ATTEMPTS = 3;
+export const CLAIM_ATTEMPTS = 3;
 const staleBefore = (at: string) => new Date(Date.parse(at) - CLAIM_RETRY_MS).toISOString();
 /** A proposal row whose claim was interrupted: no lines, neither applied nor dropped, claimed before `$before`, attempts left. */
 const INTERRUPTED = (p: string, before: string) =>
@@ -282,6 +295,8 @@ const proposalOf = (row: Row): MemoryProposal => ({
   lines: (row["lines"] as SealedValue | null) ?? null,
   ownerUserIds: [...(row["owner_user_ids"] as string[])],
   createdAt: iso(row["created_at"])!,
+  claimedAt: iso(row["claimed_at"])!,
+  attempts: Number(row["attempts"]),
   appliedAt: iso(row["applied_at"]),
   droppedAt: iso(row["dropped_at"]),
 });
@@ -326,12 +341,23 @@ class PostgresTeamMemory implements TeamMemoryStore {
     return rows[0] && proposalOf(rows[0]);
   }
 
-  async setLines(id: string, lines: SealedValue) {
-    await this.tx((tx) => tx.query("UPDATE memory_proposals SET lines = $3 WHERE team_id = $1 AND id = $2 AND applied_at IS NULL AND dropped_at IS NULL", [this.teamId, id, JSON.stringify(lines)]));
+  async setLines(id: string, lines: SealedValue, claimedAt: string) {
+    const { rows } = await this.tx((tx) =>
+      tx.query("UPDATE memory_proposals SET lines = $3 WHERE team_id = $1 AND id = $2 AND claimed_at = $4 AND lines IS NULL AND applied_at IS NULL AND dropped_at IS NULL RETURNING id", [this.teamId, id, JSON.stringify(lines), claimedAt]),
+    );
+    return rows.length === 1;
   }
 
-  async dropProposal(id: string, at: string) {
-    await this.tx((tx) => tx.query("UPDATE memory_proposals SET dropped_at = $3, lines = NULL WHERE team_id = $1 AND id = $2 AND applied_at IS NULL AND dropped_at IS NULL", [this.teamId, id, at]));
+  async dropProposal(id: string, at: string, claimedAt: string) {
+    await this.tx((tx) =>
+      tx.query("UPDATE memory_proposals SET dropped_at = $3, lines = NULL WHERE team_id = $1 AND id = $2 AND claimed_at = $4 AND applied_at IS NULL AND dropped_at IS NULL", [this.teamId, id, at, claimedAt]),
+    );
+  }
+
+  async releaseClaim(id: string, claimedAt: string) {
+    await this.tx((tx) =>
+      tx.query("UPDATE memory_proposals SET attempts = attempts - 1 WHERE team_id = $1 AND id = $2 AND claimed_at = $3 AND attempts > 0 AND lines IS NULL AND applied_at IS NULL AND dropped_at IS NULL", [this.teamId, id, claimedAt]),
+    );
   }
 
   async findProposal(id: string) {
@@ -377,6 +403,7 @@ class PostgresTeamMemory implements TeamMemoryStore {
       tx.query<{ id: string }>(
         `SELECT s.id FROM sessions s JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
           WHERE s.team_id = $1 AND s.state = 'closed' AND s.closed_at >= $2 AND a.kind = 'agent' AND NOT a.paused
+            AND (a.owner_user_id IS NULL OR EXISTS (SELECT 1 FROM directory.members m WHERE m.team_id::text = a.team_id AND m.user_id::text = a.owner_user_id))
             AND NOT EXISTS (SELECT 1 FROM memory_proposals p WHERE p.team_id = s.team_id AND p.session_id = s.id AND NOT ${INTERRUPTED("p", "$4")})
           ORDER BY s.closed_at, s.id LIMIT $3`,
         [this.teamId, since, limit, staleBefore],
@@ -498,8 +525,15 @@ export function parseProposal(answer: string, shown: ReadonlySet<string>): { op:
   return out;
 }
 
-/** One model call for a proposal, charged as the session's agent's: the answer's text; undefined when it could not be made now (tried again), null when it never can be (the agent gone or without a model). */
-export type ProposalCall = (teamId: string, sessionId: string, system: string, text: string) => Promise<string | undefined | null>;
+/**
+ * One model call for a proposal, charged as the session's agent's: the
+ * answer's text; `false` when no call was made now (the agent may not run,
+ * its model or credit is not available): tried again, the attempt not
+ * counted; undefined when the call failed (an outage, a refused or cut-off
+ * answer): tried again, counted; null when it never can be made (the agent
+ * gone or without a model, a request the provider refused as such).
+ */
+export type ProposalCall = (teamId: string, sessionId: string, system: string, text: string) => Promise<string | false | undefined | null>;
 
 export interface MemoryDependencies {
   store: MemoryStore;
@@ -628,12 +662,14 @@ export function createMemory(deps: MemoryDependencies) {
    * own) and the session's origin; a drop line carries the entry's own
    * sources and origin only. Nothing is written to the memory here.
    * No summary, too many sources (a recall's not counted: its entries are
-   * confirmed already), no valid line, or a call that can never be made
-   * (the agent gone or without a model; `null`): the proposal is dropped
-   * as made. A failed call (undefined) leaves the claim open, taken up
-   * again after 10 minutes (3 attempts in all).
+   * confirmed already), no valid line, a team keeping nothing
+   * (`retentionDays` 0), or a call that can never be made (`null`): the
+   * proposal is dropped as made. A summary that does not open, or a failed
+   * call (undefined), leaves the claim open, taken up again after 10
+   * minutes, 3 attempts in all; one that made no model call (`false`) gives
+   * its attempt back. Only the claim's own attempt writes its lines.
    */
-  async function propose(teamId: string, sessionId: string, ask: ProposalCall): Promise<MemoryProposal | undefined> {
+  async function propose(teamId: string, sessionId: string, ask: ProposalCall, retentionDays?: number): Promise<MemoryProposal | undefined> {
     const team = runs.forTeam(teamId);
     const session = await team.findSession(sessionId);
     if (!session || session.state !== "closed") return undefined;
@@ -641,11 +677,20 @@ export function createMemory(deps: MemoryDependencies) {
     const claimed = await memory.claimProposal(session.id, session.ownerUserIds, at());
     if (!claimed) return undefined;
     const drop = async () => {
-      await memory.dropProposal(claimed.id, at());
+      await memory.dropProposal(claimed.id, at(), claimed.claimedAt);
       return undefined;
     };
-    const summaries = (await latestSummaries(teamId, session.id)).flatMap((s) => (s.text === undefined ? [] : [s.text]));
-    if (summaries.length === 0) return drop();
+    const failed = () => {
+      if (claimed.attempts >= CLAIM_ATTEMPTS) log(`fairlead-agent-server: memory proposal for session ${session.id} not made after ${CLAIM_ATTEMPTS} attempts`);
+      return undefined;
+    };
+    // A team that keeps no transcript keeps nothing learned from one either.
+    if (retentionDays === 0) return drop();
+    const opened = await latestSummaries(teamId, session.id);
+    if (opened.length === 0) return drop();
+    // A summary that does not open now (a key outage) may later: no proposal from a part of the work.
+    if (opened.some((s) => s.text === undefined)) return failed();
+    const summaries = opened.map((s) => s.text!);
     const { read, recalled } = await sessionSourceParts(teamId, session);
     // ponytail: a session that read more than 500 objects proposes nothing; per-line sources chosen by the model if such sessions matter.
     if (read.length > SESSION_SOURCES_MAX) return drop();
@@ -656,8 +701,13 @@ export function createMemory(deps: MemoryDependencies) {
       shown.length > 0 ? `Entries the memory holds that may concern it (id and text):\n${envelope(JSON.stringify(shown.map(({ id, text: t }) => ({ id, text: t }))))}` : "The memory holds no entry that concerns it.",
     ].join("\n\n");
     const answer = await ask(teamId, session.id, PROPOSAL_SYSTEM, text);
-    // A failed call (a refused or short credit, an outage, a paused agent): the claim stays open for the retry.
-    if (answer === undefined) return undefined;
+    // No call made (a hold, the credit refused or short, the model unavailable): the attempt is given back.
+    if (answer === false) {
+      await memory.releaseClaim(claimed.id, claimed.claimedAt);
+      return undefined;
+    }
+    // A failed call (an outage, a refused or cut-off answer): the claim stays open for the retry.
+    if (answer === undefined) return failed();
     if (answer === null) return drop();
     const parsed = parseProposal(answer, new Set(shown.map((e) => e.id)));
     if (!parsed || parsed.length === 0) return drop();
@@ -670,7 +720,8 @@ export function createMemory(deps: MemoryDependencies) {
       return { op: "drop", entryId: old!.id, old: old!.text, sources: old!.sources, origin: old!.origin };
     });
     const sealed = await sealer.seal(teamId, "memory-proposal", JSON.stringify(lines));
-    await memory.setLines(claimed.id, sealed);
+    // A slow attempt whose claim was taken up again meanwhile writes nothing.
+    if (!(await memory.setLines(claimed.id, sealed, claimed.claimedAt))) return undefined;
     return { ...claimed, lines: sealed };
   }
 
@@ -741,6 +792,7 @@ export function createMemory(deps: MemoryDependencies) {
   return {
     store,
     check,
+    log,
     readable,
     opened,
     recall,

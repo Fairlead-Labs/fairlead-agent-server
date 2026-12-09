@@ -21,8 +21,9 @@ import type { Memory } from "./memory.js";
  * (`directory.teams.retention_days`, 30 days when none is set) are purged
  * and sessions idle for 7 days close. With a memory (requirement 0005,
  * ME1), each tick a closed session without a proposal gets its one (one
- * whose claim was interrupted or whose call failed is taken up again after
- * 10 minutes), at most 2 at a time per team and 4 in all, the summaries it
+ * whose claim was interrupted or whose call failed or was not made is taken
+ * up again after 10 minutes; none for a team whose retention is 0 days), at
+ * most 2 at a time per team and 4 in all, the summaries it
  * will read kept past the retention until then, and hourly proposals older
  * than 7 days are dropped, writing nothing.
  */
@@ -78,15 +79,18 @@ export function createScheduler({
     }
     await runs.closeFinishedSessions(at);
     // ME1: a session's end makes its one proposal (closed, idle or its agent removed: every way a session closes).
-    if (memory)
+    if (memory) {
+      let retention: Promise<number | undefined> | undefined;
       for (const sessionId of await memory.endedSessions(teamId)) {
         if (proposing.size >= PROPOSALS_IN_ALL || (proposingIn.get(teamId) ?? 0) >= PROPOSALS_PER_TEAM) break;
         if (proposing.has(sessionId)) continue;
         proposing.add(sessionId);
         proposingIn.set(teamId, (proposingIn.get(teamId) ?? 0) + 1);
+        retention ??= directory.retentionDays(teamId).then((days) => days ?? undefined);
+        const days = retention;
         started.push(
-          memory
-            .propose(teamId, sessionId, runner.proposalCall)
+          days
+            .then((retentionDays) => memory.propose(teamId, sessionId, runner.proposalCall, retentionDays))
             .catch(onError)
             .finally(() => {
               proposing.delete(sessionId);
@@ -96,6 +100,7 @@ export function createScheduler({
             }),
         );
       }
+    }
     const team = agents.forTeam(teamId);
     const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.effective.maxActiveSessions]));
     // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.

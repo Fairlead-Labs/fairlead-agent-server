@@ -103,7 +103,7 @@ async function proposal(teamId: string, agentId: string, owners: string[], lines
   const { sessionId } = await w.work.receive({ teamId, agentId, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "{}", ownerUserIds: owners, origin: "task:p1:t9" });
   await w.work.closeSession(teamId, sessionId);
   const made = (await w.memory.store.forTeam(teamId).claimProposal(sessionId, owners, w.at.toISOString()))!;
-  await w.memory.store.forTeam(teamId).setLines(made.id, await w.sealer.seal(teamId, "memory-proposal", JSON.stringify(lines)));
+  await w.memory.store.forTeam(teamId).setLines(made.id, await w.sealer.seal(teamId, "memory-proposal", JSON.stringify(lines)), made.claimedAt);
   return { sessionId, id: made.id };
 }
 const texts = async (who: Person, teamId: string) => ((await request(who, "GET", `/teams/${teamId}/memory`)).body.entries as { text: string }[]).map((e) => e.text).sort();
@@ -216,6 +216,26 @@ describe("proposals through the API (requirement 0005, ME1)", () => {
   });
 });
 
+describe("proposals that do not open (requirement 0005, ME1)", () => {
+  it("negative (ME1): a proposal whose lines do not open (sealed under a key not at hand) is left out of the list with one line of no content; the others are listed", async () => {
+    const t = await team();
+    const other = await team();
+    const line: ProposalLine = { op: "add", text: "ACME pays by transfer", sources: [S("dGFzaw")], origin: "task:p1:t9" };
+    const listed = await proposal(t.teamId, t.clerk, [t.member.id], [line]);
+    const { sessionId } = await w.work.receive({ teamId: t.teamId, agentId: t.clerk, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "{}", ownerUserIds: [t.member.id], origin: "task:p1:t9" });
+    await w.work.closeSession(t.teamId, sessionId);
+    const made = (await w.memory.store.forTeam(t.teamId).claimProposal(sessionId, [t.member.id], w.at.toISOString()))!;
+    const CANARY = `canary-${randomUUID()}`;
+    await w.memory.store.forTeam(t.teamId).setLines(made.id, await w.sealer.seal(other.teamId, "memory-proposal", JSON.stringify([{ ...line, text: CANARY }])), made.claimedAt);
+    w.logs.splice(0);
+    const answer = await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`);
+    expect(answer.status).toBe(200);
+    expect((answer.body.proposals as { id: string }[]).map((p) => p.id)).toEqual([listed.id]);
+    expect(w.logs).toEqual(["fairlead-agent-server: a memory proposal's lines did not open; left out"]);
+    expect(JSON.stringify(answer.body) + w.logs.join("\n")).not.toContain(CANARY);
+  });
+});
+
 describe("a host trigger's sources (requirement 0005, *Sources per trigger*)", () => {
   const host = { token: HOST_TOKEN, id: "" };
   const trigger = (teamId: string, agentId: string, sources: unknown) => ({ teamId, agentId, event: "task.assigned", reference: randomUUID(), body: { task: "Book invoice 7" }, sources });
@@ -240,7 +260,7 @@ describe("a host trigger's sources (requirement 0005, *Sources per trigger*)", (
 });
 
 describe("entries through the API (requirement 0005, ME4)", () => {
-  it("ME4: the space's admins list every entry; a member those an agent they may use would recall (a team agent's, their own personal agent's), never another's personal agent's or one no agent may read", async () => {
+  it("ME4: the space's admins list every entry; a member those an agent they may use would recall (a team agent's, their own personal agent's), never another's personal agent's or one no agent may read; the agents' checks run at once, each under its deadline", async () => {
     const t = await team();
     const s = { clerk: S("Y2xlcms"), nobody: S("bm9ib2R5"), mine: S("bWluZQ") };
     allowed.add(`${t.clerk}:${s.clerk.id}`);
@@ -263,8 +283,10 @@ describe("entries through the API (requirement 0005, ME4)", () => {
     expect(await texts(t.member, t.teamId), "a failing check hides every host source").toEqual(["Bound to my agent"]);
     w.sourceCheck.mode = "hang";
     w.sourceCheck.calls.splice(0);
+    const started = Date.now();
     expect(await texts(t.member, t.teamId), "a check that does not answer is waited on once").toEqual(["Bound to my agent"]);
-    expect(w.sourceCheck.calls, "never once per agent").toHaveLength(1);
+    expect(w.sourceCheck.calls, "the agents' checks at once, one each").toHaveLength(2);
+    expect(Date.now() - started, "under one deadline (500 ms here), not one after another").toBeLessThan(950);
   });
 
   it("ME4: an admin deletes any entry and its confirmer theirs; a deleted entry is never recalled again. Negative: a member 403 on another's entry they see, 404 on one they cannot see; another space's 404", async () => {

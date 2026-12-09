@@ -98,10 +98,12 @@ a space shows each of them what only one agent's grants reached.
    `recall` again; an entry is recalled only by an agent that may still
    reach its sources, checked at the source's service: the host through
    a source check it serves; a connection, which has none, by the agent
-   whose session read it alone, while it still holds a credential there.
+   whose session read it alone, while it still holds a credential at that
+   same connection (one made again under its name is another).
    What passes from one agent's sessions to another through the
    coordinator (an answer, delegated work) keeps the host's objects as
-   sources and is otherwise bound to the agent receiving it; another
+   sources and is otherwise bound to the agent receiving it; known to hold
+   no source (people's messages only), it carries none; another
    agent's binding is never carried over. People read and delete entries. A
    personal space's memory is its user's alone.
 9. **A default memory in the server, replaceable behind a small contract**
