@@ -5,7 +5,7 @@ import { inTeam } from "../src/db/sql-database.js";
 import { CONNECTION_NAME } from "../src/connections.js";
 import { CLAIM_RETRY_MS, createHostSourceCheck, HOST_BOUND, hostSourcesOf, parseProposal, RECALL, TRIGGER_BOUND, type HostSource, type Source } from "../src/memory.js";
 import { createScheduler, PROPOSALS_IN_ALL, PROPOSALS_PER_TEAM } from "../src/scheduler.js";
-import { createRunner, PROPOSAL_DEADLINE_MS, PROPOSAL_OUTPUT_TOKENS } from "../src/runner.js";
+import { createRunner, PROPOSAL_DEADLINE_MS } from "../src/runner.js";
 import { createModelClient } from "../src/model/index.js";
 import { startFakeMcp, type FakeMcp } from "../src/testing/index.js";
 import type { RecordedRequest, Reply } from "../src/testing/fake-http.js";
@@ -1277,15 +1277,14 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect((await w.store.forTeam(teamId).findRun(unopened))!.summary).not.toBeNull();
   });
 
-  it("negative (ME1): a proposal answer refused or cut off is no proposal: the claim stays open and is taken up again; the call's output limit fits 20 lines of 2,000 characters", async () => {
+  it("negative (ME1): a proposal answer refused or cut off is no proposal: the claim stays open and is taken up again; the call asks for its runs' output limit", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });
     const sessionId = await closedWithSummary(teamId, agent.id);
     const lines = JSON.stringify({ lines: [{ op: "add", text: "ACME's invoices are booked weekly" }] });
     plan("memory", { ...say(lines), stop_reason: "max_tokens" });
     await w.tick();
     expect(requestsOf("memory")).toHaveLength(1);
-    expect(requestsOf("memory")[0]!.body.max_tokens).toBe(PROPOSAL_OUTPUT_TOKENS);
-    expect(PROPOSAL_OUTPUT_TOKENS * 3, "about 3 characters a token").toBeGreaterThan(20 * (2_000 + 40));
+    expect(requestsOf("memory")[0]!.body.max_tokens, "the server's runner, built with no limit: its runs' 8,192").toBe(8_192);
     expect(await proposalOf(teamId, sessionId), "a cut-off answer is not parsed").toBeUndefined();
     expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: null });
     w.advance(11 * 60_000);
@@ -1300,7 +1299,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(await proposalOf(teamId, sessionId)).toBeDefined();
   });
 
-  it("negative (ME1): a closed session whose summary does not open (a key outage) keeps its claim open as a failed attempt, never dropped; with the key back a later tick makes the proposal; one of two summaries unopened proposes nothing from the part", async () => {
+  it("negative (ME1): a closed session whose summary does not open (a key outage) keeps its claim open, its attempt given back however long the outage, never dropped; with the key back a later tick makes the proposal; one of two summaries unopened proposes nothing from the part", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });
     const other = await w.team({ name: "Other" });
     const { sessionId } = await hostTrigger(teamId, agent.id);
@@ -1316,8 +1315,15 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     await w.work.closeSession(teamId, sessionId);
     await w.tick();
     expect(requestsOf("memory"), "no proposal from a part").toHaveLength(0);
-    expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: null, attempts: 1 });
+    expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: null, attempts: 0 });
     expect(kept).toBeDefined();
+    // An outage longer than 3 attempts' half hour uses nothing up.
+    for (let i = 0; i < 4; i += 1) {
+      w.advance(CLAIM_RETRY_MS + 60_000);
+      await w.tick();
+    }
+    expect(requestsOf("memory")).toHaveLength(0);
+    expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: null, attempts: 0 });
 
     // The key back: the summary opens at the next attempt.
     const opened = await w.sealer.seal(teamId, "summary", "Summary: ACME pays by transfer.");
@@ -1330,7 +1336,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(await proposalOf(teamId, sessionId)).toBeDefined();
   });
 
-  it("ME1: the proposal's output limit is the runner's when one is set, else enough for 20 full lines; its call has a deadline well before its claim may be taken up again", async () => {
+  it("ME1: the proposal's output limit is its runs': the runner's when one is set, else its default; its call has a deadline well before its claim may be taken up again", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });
     const sessionId = await closedWithSummary(teamId, agent.id);
     const runner = createRunner({
@@ -1349,7 +1355,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(requestsOf("memory").at(-1)!.body.max_tokens).toBe(2_000);
     plan("memory", say('{"lines":[]}'));
     await w.runner.proposalCall(teamId, sessionId, "You keep a team's memory", "x");
-    expect(requestsOf("memory").at(-1)!.body.max_tokens, "the runner's default").toBe(PROPOSAL_OUTPUT_TOKENS);
+    expect(requestsOf("memory").at(-1)!.body.max_tokens, "the runner's default, as its runs'").toBe(8_192);
     expect(PROPOSAL_DEADLINE_MS).toBeLessThan(CLAIM_RETRY_MS);
   });
 
@@ -1496,6 +1502,23 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     w.advance(CLAIM_RETRY_MS + 60_000);
     await w.tick();
     expect(requestsOf("memory"), "never retried").toHaveLength(0);
+  });
+
+  it("negative (ME1): a team whose retention is 0 days keeps no summary for a proposal: an open session's ended runs lose theirs at the purge", async () => {
+    later();
+    const { teamId, agent } = await w.team({ name: "Clerk" });
+    await w.db.query("UPDATE directory.teams SET retention_days = 0 WHERE id = $1", [teamId]);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const [opening] = await w.store.forTeam(teamId).listRuns({ sessionId });
+    await w.work.stopRun(teamId, opening!.id);
+    const ended = randomUUID();
+    await w.store.forTeam(teamId).insertRun({
+      ...newRun({ id: ended, teamId, sessionId, agentId: agent.id, cause: "continue", queuedAt: new Date(w.at.getTime() - 11 * DAY).toISOString(), state: "completed" }),
+      endedAt: new Date(w.at.getTime() - 10 * DAY).toISOString(),
+      summary: await w.sealer.seal(teamId, "summary", "Summary: ACME's invoices are booked weekly."),
+    });
+    await w.tick();
+    expect((await w.store.forTeam(teamId).findRun(ended))!.summary).toBeNull();
   });
 
   it("a host call's sources go onto every step of the call: a task's call and its polls, and a read made again after it was cut off", async () => {

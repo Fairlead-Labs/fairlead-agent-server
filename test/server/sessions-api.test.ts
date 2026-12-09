@@ -374,6 +374,9 @@ describe("a session's history (requirement 0004)", () => {
     await request(member, "POST", `/teams/${teamId}/questions/${question.id}/answer`, { answer: `This ${CANARY}` });
     w.anthropic.script(say(`Booked ${CANARY}.`), say("Summary."));
     await w.tick();
+    // A hand-over's step, stored at its answer for some hand-overs only: no fact of the call.
+    const [run] = await w.store.forTeam(teamId).listRuns({ sessionId });
+    await w.store.forTeam(teamId).insertStep({ id: randomUUID(), runId: run!.id, n: 90, kind: "tool", at: w.at.toISOString(), tool: "hand_over", toolCallId: "toolu_hand_over", inputTokens: 0, outputTokens: 0, sources: [] });
     w.advance(60_000);
     expect(await w.store.forTeam(teamId).purgeTranscripts(w.at)).toBe(1);
     const items = (await history(member, teamId, sessionId)).body.items;
