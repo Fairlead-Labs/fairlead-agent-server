@@ -18,7 +18,7 @@ import type { Work } from "./work.js";
  */
 
 /** The personal space's tables, children first (foreign keys). */
-const SPACE_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
+const SPACE_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "outside_agents", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
 
 export type DeleteUser = (identity: { issuer: string; subject: string }) => Promise<void>;
 

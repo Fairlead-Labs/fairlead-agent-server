@@ -75,8 +75,10 @@ scheduler in the same process.
   team with its own credential ([ADR 0006](../adr/0006-the-host.md)): a
   token of a configured OIDC issuer for a configured audience and subject,
   or a configured bearer token (`HOST_ISSUER`, `HOST_AUDIENCE`,
-  `HOST_SUBJECT`, or `HOST_TOKEN`). It may do nothing else through the
-  API.
+  `HOST_SUBJECT`, or `HOST_TOKEN`). With the same credential it keeps a
+  team's credit ([requirement 0006](0006-instance-models-and-credit.md))
+  and speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
+  *Agents of the host*); it may do nothing else through the API.
 - **The host webhook.** Where one is configured (`HOST_WEBHOOK_URL`), the
   server tells it of each new question, each answer and each run that
   waits or ends, by ids and kinds only (never a question's text), signed by Standard Webhooks (`HOST_WEBHOOK_SECRET`) or carrying a Google

@@ -63,6 +63,8 @@ export interface ServerOptions {
   instanceIdentity?: InstanceIdentity;
   /** The coordinator's loop window in hours (requirement 0005, LP1); default 24. */
   coordinatorLoopHours?: number;
+  /** How long a hand-over parked with an agent of the host waits, in hours (requirement 0005, OA5); default 72. */
+  coordinatorParkedHours?: number;
   /** The model client for a run; default the adapters over `fetch`. */
   client?: RunnerDependencies["client"];
   now?: () => Date;
@@ -104,9 +106,10 @@ export function createServer(options: ServerOptions): AgentServer {
   const coordination = createCoordination({
     store: new PostgresCoordinationStore(db), runs: store, agents, connections, sealer, work, notifier, now, ...(sourceCheck ? { sourceCheck } : {}),
     ...(options.coordinatorLoopHours !== undefined ? { loopHours: options.coordinatorLoopHours } : {}),
+    ...(options.coordinatorParkedHours !== undefined ? { parkedHours: options.coordinatorParkedHours } : {}),
   });
   const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, now, ...(options.client ? { client: options.client } : {}) });
-  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, now });
+  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, coordination, now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
   const app = new Hono();

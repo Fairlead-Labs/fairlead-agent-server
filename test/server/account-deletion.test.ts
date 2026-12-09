@@ -154,7 +154,7 @@ describe("deleted accounts (requirement 0003)", () => {
     const record = await records.recordFor(sessionId, w.at.toISOString());
     await records.insertHandOver({
       id: randomUUID(), teamId: space, recordId: record.id, runId: run!.id, sessionId, agentId, references: [], body: await w.sealer.seal(space, "hand-over", "{}"),
-      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null, sources: null,
+      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null, sources: null, parkedAgentId: null, parkedUntil: null, notTakenBy: [],
     });
 
     expect((await deletion(who.subject)).status).toBe(204);

@@ -36,6 +36,7 @@ const ACTIVITY_RANK: Record<Activity["kind"], number> = {
   answered: RANK.answered,
   owners: RANK.after,
   stopped: RANK.after,
+  withdrawn: RANK.after,
   closed: RANK.closed,
 };
 

@@ -5,8 +5,8 @@
   the loop and cost bounds (5), the server's own summaries (6; owners
   correcting them is not built yet), progress in the API (7) and
   information cheapest first (4: side questions and summaries read), and
-  the memory in the server's own tables (8–10). A team's memory
-  connection (9) is not built yet.
+  the memory in the server's own tables (8–10), and agents of the host
+  taking part (3, 8). A team's memory connection (9) is not built yet.
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 
@@ -54,7 +54,16 @@ a space shows each of them what only one agent's grants reached.
    space, then joins existing work, starts or continues a session for an
    agent that holds the grants, or answers from its records and the memory.
    A hand-over passes references to objects, never their content: the
-   receiving agent reaches them under its own grants.
+   receiving agent reaches them under its own grants. An agent that runs
+   at the host, not here, takes part as one of the space's: the host
+   names it, and a hand-over delegated to it waits here under it until
+   the host takes it for the agent, its need passed on only as the in-hand
+   rule allows (decision 4) for that agent. What it does not take within
+   a set wait, declines, or what waits for an agent the host removes goes
+   back to the coordinator. What nobody waits for any more, its handing
+   run stopped or its session closed, or withdrawn by the session's
+   people, goes nowhere: the coordinator is not asked again for work its
+   requester has given up.
 4. **Information, cheapest first.** The coordinator asks, in order:
    - its own records and the memory, at no model cost;
    - an **active** session, by a side question: a separate model call on
@@ -104,7 +113,8 @@ a space shows each of them what only one agent's grants reached.
    coordinator (an answer, delegated work) keeps the host's objects as
    sources and is otherwise bound to the agent receiving it; known to hold
    no source (people's messages only), it carries none; another
-   agent's binding is never carried over. People read and delete entries. A
+   agent's binding is never carried over. An agent of the host recalls
+   through the host by the same rule. People read and delete entries. A
    personal space's memory is its user's alone.
 9. **A default memory in the server, replaceable behind a small contract**
    (`recall` for agents; confirmed changes written by the server). The
@@ -128,6 +138,8 @@ a space shows each of them what only one agent's grants reached.
 - **Workstreams as a grouping of their own:** a second concept beside
   projects, named by an agent; a record per origin covers what starts
   work.
+- **A withdrawn hand-over back with the coordinator:** it would plan
+  work that the session asking for it no longer waits for.
 - **Asking a session that is not active:** its cache is cold, so the
   question pays for its whole context again; its summary answers for less.
 - **A coordinator as a long conversation with provider compaction:**
