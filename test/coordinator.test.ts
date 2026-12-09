@@ -5,6 +5,7 @@ import type { RecordedRequest, Reply } from "../src/testing/fake-http.js";
 import { coordinatorPrompt } from "../src/coordinator.js";
 import { systemPrompt } from "../src/prompt.js";
 import { inTeam } from "../src/db/sql-database.js";
+import { WorkError } from "../src/work.js";
 import { newAgent } from "./support/db.js";
 import { call, say, startWorld, type World } from "./support/world.js";
 
@@ -768,6 +769,56 @@ describe("agents of the host (requirement 0005, OA1–OA5)", () => {
     plan("Clerk", say("I will ask."), say("Summary."));
     await w.tick();
     expect(lastSentTo("Clerk")).toContain("Nobody else books.");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+
+  it("OA5: a hand-over that comes back while the run that parked it is still open is not declined when that run ends; the next run of the coordinator takes it", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await handOver(teamId, clerk.id);
+    let release!: () => void;
+    plan(
+      "the coordinator",
+      call("delegate", { handOverId: given.id, agentId: ledger }),
+      gated(say("Parked."), new Promise<void>((resolve) => (release = resolve))),
+      call("answer_hand_over", { handOverId: given.id, outcome: "declined", text: "Nobody else books." }),
+      say("Declined."),
+    );
+    const coordinatorAsks = () => w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes("You are the coordinator")).length;
+    const asked = coordinatorAsks();
+    const ticking = w.tick();
+    while (coordinatorAsks() < asked + 2) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await find(teamId, given.id)).toMatchObject({ parkedAgentId: ledger });
+    expect(await w.coordination.declineParked(teamId, ledger, given.id)).toBe(true);
+    release();
+    await ticking;
+    await w.tick();
+    expect(lastSentTo("the coordinator")).toContain("came back: Ledger declined it");
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined" });
+    plan("Clerk", say("I will ask."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("Nobody else books.");
+    expect(lastSentTo("Clerk")).not.toContain("ended its run without an answer");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+
+  it("negative (OA5): a hand-over coming back that cannot wake the coordinator is declined, its handing run resuming; the decline still answers", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const receive = w.work.receive;
+    w.work.receive = async () => {
+      throw new WorkError("invalid");
+    };
+    try {
+      expect(await w.coordination.declineParked(teamId, ledger, given.id)).toBe(true);
+    } finally {
+      w.work.receive = receive;
+    }
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+    plan("Clerk", say("Doing it myself."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("it came back but could not reach the coordinator");
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
   });
 
