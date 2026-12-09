@@ -4,6 +4,10 @@
 - Requirements: [0002](../requirements/0002-hosting-and-keys.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 - Amends [ADR 0002](0002-one-container.md) §6.
+- Amended by [ADR 0009](0009-agents-in-the-directory.md) and
+  [ADR 0010](0010-what-a-host-manages.md) (both proposed): the host names
+  every agent of its teams, holds a team, starts a person's session with
+  their first message, and takes over the kinds an installation lists.
 
 ## Context
 
@@ -18,7 +22,7 @@ installation already knows.
 ## Decision
 
 1. **An installation may name one host** in its configuration. The host
-   is trusted for every team of the installation, and only for five
+   is trusted for every team of the installation, and only for these
    things:
    - **sending triggers** for any team, admitted by the host's own
      credential: a token of a configured OIDC issuer for a configured
@@ -38,12 +42,21 @@ installation already knows.
      admin's;
    - **speaking for its own agents**, those that run at the host and not
      here ([ADR 0005](0005-coordinators-summaries-memory.md) §3), by the
-     same credential as its triggers: naming them per team, taking or
-     declining the hand-overs the coordinator parked with them, and
-     recalling as them. The host already decides what any agent may read
-     (its source check), so it learns through these only what the
-     in-hand rule and recall pass to the agent it names; it never names an
-     agent run here.
+     same credential as its triggers: taking or declining the hand-overs
+     the coordinator parked with them, and recalling as them. The host
+     already decides what any agent may read (its source check), so it
+     learns through these only what the in-hand rule and recall pass to
+     the agent it names;
+   - **naming every agent of its teams**, its own and those run here
+     ([ADR 0009](0009-agents-in-the-directory.md), rule 5);
+   - **a team's hold**, beside its credit: while set, no run of the team
+     starts ([ADR 0010](0010-what-a-host-manages.md), rule 6);
+   - **what it manages**, where the installation lists it
+     ([ADR 0010](0010-what-a-host-manages.md)): starting a person's
+     session by a trigger that carries their first message, and a space's
+     coordinator setting, both with this same credential; making,
+     renaming and removing agents, the directory's writes and a team's
+     connections are then no longer people's through the API.
 2. **Every trigger still names its team and agent,** and the server checks
    both: the agent is in that team and working there, a session it names
    is that agent's, owners it names are members. The host chooses which
@@ -79,9 +92,11 @@ installation already knows.
   would admit a stopped run.
 - **Grants on the tables themselves:** the host would read transcripts,
   sealed or not, and every setting; row-level security cannot hide columns.
-- **A host that may also manage teams or answer questions:** it would be a
-  credential that manages every team. People manage and answer with their
-  own sign-in.
+- **A host that answers questions or acts as a person:** it would be a
+  credential that reads and answers every team's sessions. People answer
+  with their own sign-in; what a host manages it does with its own
+  credential, naming only the people it needs
+  ([ADR 0010](0010-what-a-host-manages.md), rule 5).
 - **A team's admins naming the host's agents with their own sign-in:**
   every agent the host lets in would need a person to repeat it here, and
   one removed at the host would linger until someone did; the host knows
@@ -89,7 +104,8 @@ installation already knows.
 
 ## Consequences
 
-- A leaked host credential sends work to every team. A workload identity
+- A leaked host credential sends work to every team, and holds it; where
+  the host manages agents, it makes and removes agents in every team. A workload identity
   keeps that window under an hour; a bearer token lasts until it is
   changed, so the configuration reference recommends the identity.
 - The host reads a parked hand-over's need, after the in-hand rule, and

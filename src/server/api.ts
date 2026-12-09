@@ -22,6 +22,7 @@ import { WorkError, type Work } from "../work.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 import type { DeleteUser } from "../deletion.js";
 import type { TriggerSenders } from "./senders.js";
+import { managedGuard, type ManagedKind } from "./managed.js";
 
 /**
  * The server's API (requirement 0004, *Managing the server*, *Sessions*,
@@ -36,7 +37,9 @@ import type { TriggerSenders } from "./senders.js";
  * space's memory is read by what each person could recall and changed only
  * by applying a proposal (requirement 0005, ME1, ME4). A space the caller is not in
  * is 404. Secrets are write-only. The host's triggers come in by its own
- * credential, and the OAuth callback by its state.
+ * credential, and the OAuth callback by its state. A team's hold is the
+ * host's or an installation admin's; a person's call to what the host
+ * manages (ADR 0010) is refused before anything else.
  */
 
 export interface ApiDependencies {
@@ -60,6 +63,8 @@ export interface ApiDependencies {
   instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
+  /** The kinds a host manages (ADR 0010; requirement 0002, *What a host manages*): a person's call to a route of one is 403; none by default. */
+  managed?: readonly ManagedKind[];
   /** This server's public address, for the OAuth callback and its client ID metadata document. */
   publicUrl: string;
   /** Origins whose browsers may call (requirement 0002, HK13); none by default. */
@@ -226,6 +231,18 @@ const AMOUNT = (value: unknown): value is number => Number.isSafeInteger(value) 
 
 /** The fields of a body, none but those named. */
 const only = (given: Json, keys: readonly string[]) => Object.keys(given).every((key) => keys.includes(key));
+const isJson = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A coordinator setting's changes (requirement 0005), checked alike for a space's admin and the host. */
+function coordinatorChanges(given: unknown): { enabled?: boolean; profileId?: string; runsPerMonth?: number } {
+  const [min, max] = RUNS_PER_MONTH_RANGE;
+  check(isJson(given) && only(given, ["enabled", "profileId", "runsPerMonth"]));
+  const g = given as Json;
+  check(g["enabled"] === undefined || typeof g["enabled"] === "boolean");
+  check(g["profileId"] === undefined || typeof g["profileId"] === "string");
+  check(g["runsPerMonth"] === undefined || (Number.isInteger(g["runsPerMonth"]) && (g["runsPerMonth"] as number) >= min && (g["runsPerMonth"] as number) <= max));
+  return g;
+}
 
 const agentView = (a: Agent) => ({
   id: a.id,
@@ -253,6 +270,7 @@ const instanceModelView = ({ keyName: _key, project: _project, retiredAt: _retir
 const profileView = ({ apiKey, teamId: _team, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
 const connectionView = ({ teamId: _team, oauthClient, ...rest }: Connection) => ({ ...rest, oauthClientId: oauthClient?.clientId ?? null });
 const credentialView = (c: AgentCredential, name: string | undefined) => ({ connectionId: c.connectionId, connection: name ?? null, kind: c.kind, state: c.state, scope: c.scope, updatedAt: c.updatedAt });
+const holdView = (since: string | null) => ({ held: since !== null, since });
 const runView = (r: Run) => ({
   id: r.id,
   state: r.state,
@@ -272,6 +290,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   const fetchImpl = deps.fetch ?? fetch;
   const redirectUri = `${deps.publicUrl}/oauth/callback`;
   const metadataUrl = `${deps.publicUrl}/oauth/client-metadata.json`;
+  const managed = new Set(deps.managed ?? []);
   const app = new Hono<Env>();
 
   // First, before any sign-in: a configured origin's preflight is answered; any other origin gets no CORS header.
@@ -318,14 +337,21 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       if (value !== null && typeof value !== "string") return c.json({ error: "Invalid request" }, 400);
       labels[key] = value;
     }
+    // A person's first message, which a host managing sessions starts their session with (ADR 0010, rule 5): theirs, as if written here.
+    const message = given["message"];
+    if (message !== undefined) {
+      const fine =
+        managed.has("sessions") && isJson(message) && only(message, ["userId", "text"]) && typeof message["userId"] === "string" && typeof message["text"] === "string" && message["text"].trim().length >= 1 &&
+        ["body", "sources", "actorUserId", "sessionId"].every((key) => given[key] === undefined);
+      if (!fine || !(await directory.roleOf(given["teamId"], message["userId"] as string))) return c.json({ error: "Invalid request" }, 400);
+    }
     const result = await work.receive({
       teamId: given["teamId"],
       agentId: given["agentId"],
-      sender: "host",
-      userId: null,
+      ...(isJson(message) ? { sender: "user" as const, userId: message["userId"] as string } : { sender: "host" as const, userId: null }),
       event: given["event"],
       reference: given["reference"],
-      body: given["body"] === undefined ? "" : JSON.stringify(given["body"]),
+      body: isJson(message) ? (message["text"] as string) : given["body"] === undefined ? "" : JSON.stringify(given["body"]),
       ...(typeof given["sessionId"] === "string" ? { sessionId: given["sessionId"] } : {}),
       ...(owners !== undefined ? { ownerUserIds: owners as string[] } : {}),
       ...(priority !== undefined ? { priority } : {}),
@@ -348,14 +374,33 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.body(null, 204);
   });
 
-  // The host's credit for a team (requirement 0006): its monthly budget and prepaid threshold, and prepaid grants. An installation admin's own calls go on below the sign-in.
-  const hostFor = async (c: Context<Env>) => {
+  /**
+   * The host's own call for the path's team (ADR 0010, rule 4): checked before the sign-in, any other
+   * caller undefined, going on as a person who meets the guard; a team its credential does not cover 401,
+   * one the directory lacks 404.
+   */
+  const hostCall = async (c: Context<Env>) => {
     const admitted = await deps.senders.admit(c.req.header("Authorization"));
     if (!admitted) return undefined;
     const teamId = c.req.param("teamId")!;
     if (admitted.teams !== "any" && !admitted.teams.includes(teamId)) return { response: c.json({ error: "Invalid credential" }, 401) };
-    if (!deps.instance || !(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
-    return { teamId, credit: deps.instance.credit.forTeam(teamId) };
+    if (!(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
+    return { teamId };
+  };
+
+  /** A team's hold (ADR 0010, rule 6): exactly `{ held }`; set twice, it keeps the first time. */
+  const setHold = async (teamId: string, given: unknown) => {
+    check(isJson(given) && only(given, ["held"]) && typeof given["held"] === "boolean");
+    return holdView(await store.forTeam(teamId).setHeld((given as { held: boolean }).held, now().toISOString()));
+  };
+
+  // The host's credit for a team (requirement 0006): its monthly budget and prepaid threshold, and prepaid grants. An installation admin's own calls go on below the sign-in.
+  const hostFor = async (c: Context<Env>) => {
+    const host = await hostCall(c);
+    if (!host) return undefined;
+    if (host.response) return { response: host.response };
+    if (!deps.instance) return { response: c.json({ error: "Not found" }, 404) };
+    return { teamId: host.teamId, credit: deps.instance.credit.forTeam(host.teamId) };
   };
 
   // The host reads its team's credit: the balance a recharge watches and a receipt names.
@@ -401,12 +446,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   // The host names every agent of the teams it serves (ADR 0009, rule 5; requirement 0004, *Agents a host names*): made with its id, or renamed; removed.
   // Only the host's own credential; any other caller's DELETE goes on to a person's below the sign-in.
   const namingHost = async (c: Context<Env>) => {
-    const admitted = await deps.senders.admit(c.req.header("Authorization"));
-    if (!admitted) return undefined;
-    const teamId = c.req.param("teamId")!;
-    if (admitted.teams !== "any" && !admitted.teams.includes(teamId)) return { response: c.json({ error: "Invalid credential" }, 401) };
-    if (!(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
-    return { teamId, agentId: c.req.param("agentId")!, team: agents.forTeam(teamId) };
+    const host = await hostCall(c);
+    if (!host) return undefined;
+    if (host.response) return { response: host.response };
+    return { teamId: host.teamId, agentId: c.req.param("agentId")!, team: agents.forTeam(host.teamId) };
   };
   const NAME_REFUSED = { taken: "Id taken", coordinator: "Agent is the coordinator", removed: "Agent removed", owner: "Owner fixed", "runs-here": "Where it runs is fixed" } as const;
 
@@ -434,6 +477,24 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     // Its sessions close; what was parked with it goes back to the coordinator at the scheduler's next pass (rule 7).
     if (removed === "removed") for (const session of await store.forTeam(host.teamId).listSessions({ state: "open", agentId: host.agentId })) await work.closeSession(host.teamId, session.id, "agent-removed");
     return c.body(null, 204);
+  });
+
+  // A space's coordinator, while the host manages it (ADR 0010, rule 4): the host's credential at the people's path, the body checked as theirs.
+  app.put("/teams/:teamId/coordinator", async (c, next) => {
+    const host = managed.has("coordinator") ? await hostCall(c) : undefined;
+    if (!host) return next();
+    if (host.response) return host.response;
+    if (!deps.coordination) return c.json({ error: "Not found" }, 404);
+    await deps.coordination.configure(host.teamId, coordinatorChanges(await c.req.json().catch(() => undefined)));
+    return c.json(await deps.coordination.view(host.teamId));
+  });
+
+  // A team's hold (ADR 0010, rule 6): the host sets and lifts it, whatever it manages; an installation admin's call goes on below the sign-in.
+  app.put("/teams/:teamId/hold", async (c, next) => {
+    const host = await hostCall(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    return c.json(await setHold(host.teamId, await c.req.json().catch(() => undefined)));
   });
 
   // Agents of the host (requirement 0005, OA3–OA6, OA10): the host, or its agent caller, takes or declines what the coordinator parked with one, and recalls as it.
@@ -550,6 +611,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     c.set("user", user);
     return next();
   });
+
+  // What the host manages is never a person's to change (ADR 0010, rule 3); the directory's routes, mounted after, meet it too.
+  app.use(managedGuard(managed));
 
   const body = async (c: Context<Env>) => ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
   const me = (c: Context<Env>) => c.get("user").id;
@@ -1207,13 +1271,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.coordination) return notFound(c, "Team not found");
     const refused = await adminOnly(c);
     if (refused) return refused;
-    const given = await body(c);
-    const [min, max] = RUNS_PER_MONTH_RANGE;
-    check(only(given, ["enabled", "profileId", "runsPerMonth"]));
-    check(given["enabled"] === undefined || typeof given["enabled"] === "boolean");
-    check(given["profileId"] === undefined || typeof given["profileId"] === "string");
-    check(given["runsPerMonth"] === undefined || (Number.isInteger(given["runsPerMonth"]) && (given["runsPerMonth"] as number) >= min && (given["runsPerMonth"] as number) <= max));
-    await deps.coordination.configure(teamOf(c), given as { enabled?: boolean; profileId?: string; runsPerMonth?: number });
+    await deps.coordination.configure(teamOf(c), coordinatorChanges(await body(c)));
     return c.json(await deps.coordination.view(teamOf(c)));
   });
 
@@ -1475,8 +1533,6 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   // ---- session settings (requirement 0004, ADR 0008): the installation's admins set each default and whether teams may override it; a team's admins override it while they may
 
-  const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
-
   app.get("/session-settings", async (c) => installationAdmin(c) ?? c.json(await deps.sessionSettings.installation()));
 
   app.put("/session-settings", async (c) => {
@@ -1484,10 +1540,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (refused) return refused;
     const given = (await c.req.json().catch(() => undefined)) as unknown;
     check(
-      isObject(given) &&
+      isJson(given) &&
         only(given, SESSION_SETTING_NAMES) &&
         Object.entries(given).every(([name, one]) => {
-          return isObject(one) && only(one, ["default", "teamOverride"]) && isSessionSettingValue(name, one["default"]) && typeof one["teamOverride"] === "boolean";
+          return isJson(one) && only(one, ["default", "teamOverride"]) && isSessionSettingValue(name, one["default"]) && typeof one["teamOverride"] === "boolean";
         }),
     );
     await deps.sessionSettings.setInstallation(given as Partial<InstallationSessionSettings>);
@@ -1504,7 +1560,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!role) return notFound(c, "Team not found");
     if (role !== "admin") return forbidden(c, "Team admin required");
     const given = (await c.req.json().catch(() => undefined)) as unknown;
-    check(isObject(given) && only(given, SESSION_SETTING_NAMES) && Object.entries(given).every(([name, value]) => value === null || isSessionSettingValue(name, value)));
+    check(isJson(given) && only(given, SESSION_SETTING_NAMES) && Object.entries(given).every(([name, value]) => value === null || isSessionSettingValue(name, value)));
     const team = deps.sessionSettings.forTeam(teamOf(c));
     const view = await team.read();
     // Clearing is always allowed; a value where the installation lets teams override, else only a number up to its own.
@@ -1512,6 +1568,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     await team.set(given as TeamSessionSettingChanges, now());
     return c.json(await team.read());
   });
+
+  // ---- a team's hold (ADR 0010, rule 6): its members and installation admins read it; an installation admin sets and lifts it, as the host does above
+
+  /** 404 unless the caller is in the team or an installation admin, and the directory has it. */
+  const holdRefused = async (c: Context<Env>) =>
+    (!(await roleIn(c)) && !c.get("caller").admin) || !(await directory.findTeam(teamOf(c))) ? notFound(c, "Team not found") : undefined;
+
+  app.get("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? c.json(holdView(await store.forTeam(teamOf(c)).held())));
+
+  app.put("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? installationAdmin(c) ?? c.json(await setHold(teamOf(c), await c.req.json().catch(() => undefined))));
 
   // ---- credit (requirement 0006): every member reads the team's; an installation admin overrides the budget and adds or corrects grants; the team's admins set caps
 

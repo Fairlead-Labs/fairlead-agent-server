@@ -505,15 +505,17 @@ describe("controls (requirement 0004)", () => {
     w.anthropic.script(say("Done."), say("Summary."), say("Done."), say("Summary."));
     await w.tick();
     await w.coordination.configure(gone.teamId, { enabled: true, profileId: gone.agent.profileId! });
+    for (const { teamId } of [gone, kept]) await w.store.forTeam(teamId).setHeld(true, w.at.toISOString());
     expect(await countIn(gone.teamId, "team_keys")).toBe(1);
     await w.directory.removeTeam(gone.teamId);
     expect(await w.agents.forTeam(gone.teamId).listAgents(), "its agents went with the directory's").toEqual([]);
     expect(await countIn(gone.teamId, "profiles"), "the rest waits for the pass").toBe(1);
     w.advance(2 * 60 * MINUTE);
     await Promise.all(await ownScheduler().tick());
-    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
+    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_holds", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
     expect((await w.db.query("SELECT team_id FROM gone_teams() AS team_id")).rows).toEqual([]);
-    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
+    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "team_holds", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
+    await w.store.forTeam(kept.teamId).setHeld(false, w.at.toISOString());
   });
 });
 

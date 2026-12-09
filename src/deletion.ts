@@ -21,7 +21,7 @@ import type { Work } from "./work.js";
  */
 
 /** A team's tables, children first (foreign keys), its key last. */
-const TEAM_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
+const TEAM_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_holds", "team_keys"];
 
 /** Every row of the server's in a team, and its agents' directory rows: one transaction, safe to repeat. */
 function emptyTeam(db: TransactionalSqlDatabase, teamId: string): Promise<void> {

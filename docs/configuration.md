@@ -65,10 +65,31 @@ the API and agents reach only their team's own connections.
 | Part | Portable | Google Cloud |
 | --- | --- | --- |
 | `HOST_MCP_URL`: the host's MCP endpoint, called as the run (`Fairlead-Run-Id`, `Fairlead-Run-Step`) | `HOST_MCP_TOKEN`: a bearer token | `HOST_MCP_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
-| Triggers at `POST /triggers`; with the same credential the agents of its teams at `PUT` / `DELETE /teams/{team}/agents/{agent}` ([requirement 0004](requirements/0004-agents-sessions-connections.md), *Agents a host names*), and its agents' parked hand-overs and recall at `/teams/{team}/outside-agents/…` ([requirement 0005](requirements/0005-coordinators-and-memory.md), *The host's routes for its agents*) | `HOST_TOKEN`: the bearer token the host sends | `HOST_ISSUER`, `HOST_AUDIENCE`, `HOST_SUBJECT`: the host sends a token of that issuer for that audience, naming that subject (a Google identity token: `https://accounts.google.com`, this server's URL, the host's service account) |
+| Triggers at `POST /triggers`; with the same credential the agents of its teams at `PUT` / `DELETE /teams/{team}/agents/{agent}` ([requirement 0004](requirements/0004-agents-sessions-connections.md), *Agents a host names*), a team's hold at `PUT /teams/{team}/hold` (requirement 0004, *A team's hold*), a team's credit ([requirement 0006](requirements/0006-instance-models-and-credit.md)), a space's coordinator at `PUT /teams/{team}/coordinator` while it manages it, and its agents' parked hand-overs and recall at `/teams/{team}/outside-agents/…` ([requirement 0005](requirements/0005-coordinators-and-memory.md), *The host's routes for its agents*) | `HOST_TOKEN`: the bearer token the host sends | `HOST_ISSUER`, `HOST_AUDIENCE`, `HOST_SUBJECT`: the host sends a token of that issuer for that audience, naming that subject (a Google identity token: `https://accounts.google.com`, this server's URL, the host's service account) |
 | The host's agent caller: the part of the host serving its agents' tool calls, admitted only to list, take and decline their parked hand-overs and to recall as them ([requirement 0005](requirements/0005-coordinators-and-memory.md), OA10); optional | `HOST_AGENT_CALLER_TOKEN` (with `HOST_TOKEN`): the bearer token it sends | `HOST_AGENT_CALLER_SUBJECT` (with `HOST_ISSUER`, the same `HOST_AUDIENCE`): the subject its tokens name (its service account) |
 | `HOST_WEBHOOK_URL`: told of each new question, each answer and each run that waits or ends (ids and kinds, never a question's text) | `HOST_WEBHOOK_SECRET`: a `whsec_` secret; each delivery is signed by Standard Webhooks | `HOST_WEBHOOK_AUDIENCE`: each delivery carries a Google identity token for that audience |
 | `HOST_SOURCE_CHECK_URL`: asked whether an agent may still read the host's objects a memory entry or a session drew on ([requirement 0005](requirements/0005-coordinators-and-memory.md), *How the memory is built*): `POST { teamId, agentId, sources }`, at most 100 per call, answered `{ readable: boolean[] }`; 10 seconds for the whole check, and any failure counts as no for that call and every later one, and nothing more is asked in that recall (a person's list checks its agents at once, each under its own 10 seconds). Unset, an entry holding the host's sources is never recalled, and the coordinator passes on no answer drawn from another agent's host tools | `HOST_SOURCE_CHECK_TOKEN`: a bearer token | `HOST_SOURCE_CHECK_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
+
+**What the host manages** (optional, [ADR 0010](adr/0010-what-a-host-manages.md)):
+`HOST_MANAGES`, a comma-separated list of kinds the host manages, which
+people then no longer change through this server's API: a person's call
+to such a route is 403 `Managed by the host` ([requirement 0002](requirements/0002-hosting-and-keys.md),
+*What a host manages*), and `GET /me` lists them as `managed`. Unset or
+empty, the host manages nothing.
+
+| Kind | What people no longer change | How the host does it |
+| --- | --- | --- |
+| `agents` | Making an agent, its name and description, removing it | `PUT` / `DELETE /teams/{team}/agents/{agent}` |
+| `sessions` | Starting a session | A trigger carrying the person's first message, `message: { userId, text }` ([requirement 0004](requirements/0004-agents-sessions-connections.md), *Work intake*) |
+| `coordinator` | A space's coordinator setting | `PUT /teams/{team}/coordinator` with its credential |
+| `directory` | Teams, members, invitations, join codes | Its own database role on the directory's tables (*A host on the same database*), never `directory.agents` |
+| `connections` | A team's connections and its agents' credentials | None: the agents reach the host connection alone |
+
+A kind needs the host's credential (`HOST_TOKEN` or `HOST_ISSUER`); an
+unknown kind, an empty entry or a kind without that credential stops the
+start. Where the host manages `agents`, a leaked host credential makes
+and removes agents in every team: prefer a workload identity to a bearer
+token.
 
 **Deleted accounts** (optional, all three or none): the sign-in service
 tells the server of a deleted account at `POST /users/deleted`

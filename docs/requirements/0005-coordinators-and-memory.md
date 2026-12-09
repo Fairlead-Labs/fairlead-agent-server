@@ -19,7 +19,10 @@
 
 - **One per space, off by default.** A space (a team; there is no
   personal space) has at most one coordinator. Its admins switch it on and
-  off and pick its model profile, one of the space's. While off, nothing
+  off and pick its model profile, one of the space's. Where the host
+  manages the `coordinator` ([requirement 0002](0002-hosting-and-keys.md),
+  *What a host manages*), the host writes the setting with its own
+  credential instead, and every member still reads it. While off, nothing
   below happens: `hand_over` is not offered and agents work as they do
   without one.
 - **No power of its own.** The coordinator holds no credential at any
@@ -321,7 +324,7 @@
 | Route | Who | What |
 |----|----|----|
 | `GET /teams/{team}/coordinator` | members | `{ enabled, profileId, runsPerMonth, runsThisMonth, agentId, version }`; before the first setting `enabled: false`, `runsPerMonth: 300`, `agentId: null` |
-| `PUT /teams/{team}/coordinator` | admins | any of `{ enabled, profileId, runsPerMonth }`; the same answer. On without a profile, a profile of another space, or a cap outside 1 to 10,000 or not an integer: 400 |
+| `PUT /teams/{team}/coordinator` | admins; where the host manages the `coordinator`, the host's credential alone (a person 403 `Managed by the host`) | any of `{ enabled, profileId, runsPerMonth }`, nothing else; the same answer. On without a profile, a profile of another space, or a cap outside 1 to 10,000 or not an integer: 400. The host's call for a space the directory lacks: 404; any other credential, the host's too while it does not manage the `coordinator`, is a person's |
 | `GET /teams/{team}/coordinator/records` | members | `{ records }`, those the reader may read |
 | `GET /teams/{team}/coordinator/records/{record}` | members | one record: `{ id, origin, state, items: [{ what, agentId?, sessionId?, status, sessionStatus? }], decisions: [{ what, why }], waiting: [{ what, on }], sent: [{ what }], handOvers: [{ id, agentId, sessionId, need, why, references, outcome, answer, toAgentId, toSessionId, parkedAgentId, parkedUntil, createdAt, answeredAt }], createdAt, updatedAt, closedAt }`; 404 when the reader may not read it |
 | `GET /teams/{team}/memory` | members | `{ entries: [{ id, text, sources, origin, confirmedBy, createdAt, updatedAt }] }`: admins all, a member those readable by a team agent or one of their own personal agents |
@@ -534,6 +537,7 @@ another team's) is `404`.
 | Id | Criterion | Test |
 |----|-----------|------|
 | CO1 | A space's admins switch its coordinator on with one of the space's profiles and off; two first settings at once both succeed and make one; its profile is deleted while it is off, leaving it without one; its prompt names its team. Negative: never a personal space's coordinator; a member 403; another space's profile 400; a second coordinator in a space impossible; while off no run is offered `hand_over`; its profile's delete while it is on 409 naming the coordinator | `test/server/coordinator-api.test.ts`, `test/coordinator.test.ts` |
+| HM12 | Where the host manages the `coordinator`, the host switches a space's coordinator on and off with its credential at the same path, every member reading it. Negative: a person's write (the space's admin) is 403 `Managed by the host`; the host's body checked as a person's (another space's profile, on without one, a cap of 0, another field: 400); a space the directory lacks 404; another credential, or the host's while it does not manage the `coordinator`, 401 as a person's without a sign-in; another team's admin reads nothing | `test/server/host-manages.test.ts` |
 | CO2 | The coordinator's runs have only the server's own tools. Negative: no service's tool is listed or callable, the host's included; it holds no credential | `test/coordinator.test.ts` |
 | CO3 | A trigger with an `origin` continues that origin's record; without one the session is the origin. Negative: an `origin` empty, over 200 characters or not printable is 400 and starts nothing; another space's origin is never continued | `test/coordinator.test.ts`, `test/server/api.test.ts` |
 | CO4 | Records are sealed and written only by the coordinator; admins read all, a member those whose sessions they may read. Negative: no agent tool writes a record; a member reads no record of a session hidden from them (`personalSessions: owner` included); another space's records 404 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |

@@ -116,6 +116,8 @@ export function createScheduler({
         );
       }
     }
+    // A held team's runs wait queued (ADR 0010, rule 6), taking no slot from another team's; the claim refuses them too.
+    if ((await runs.held()) !== null) return;
     const team = agents.forTeam(teamId);
     const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.effective.maxActiveSessions]));
     // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.

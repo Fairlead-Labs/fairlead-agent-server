@@ -280,7 +280,7 @@ describe("migrations (requirement 0002)", () => {
       await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, origin, created_at, updated_at, last_activity_at, version) SELECT $1, team_id, id, 'open', '{}', $3, now(), now(), now(), 1 FROM ${s}.agents WHERE id = $2`, [id, agent, `task:${id}`]);
     await db.exec(`CREATE ROLE host NOSUPERUSER; GRANT USAGE ON SCHEMA ${s} TO host; GRANT SELECT ON ${s}.host_agents TO host`);
 
-    expect(await migrateDatabase(db)).toEqual(["0018-agents-in-directory"]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0018").map((m) => m.name));
     const directory = (await db.query<{ id: string; name: string; description: string; owner_user_id: string | null; removed_at: Date | null }>("SELECT id, name, description, owner_user_id, removed_at FROM directory.agents")).rows;
     const of = (id: string) => directory.find((row) => row.id === id);
     expect(directory.map((row) => row.id).sort()).toEqual([clerk, helper, orphanOwned, removed, coordinator].sort());

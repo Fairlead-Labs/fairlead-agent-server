@@ -331,8 +331,12 @@ export interface TeamRunStore {
   /** Compare-and-set on `version`; undefined when it changed meanwhile, or would be a second open run of its session. */
   /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction. */
   updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[]): Promise<Run | undefined>;
-  /** Queued → working at `now`, its slice starting; undefined when another claim won or its agent's working runs are at its cap of active sessions (requirement 0004). */
+  /** Queued → working at `now`, its slice starting; undefined when another claim won, its agent's working runs are at its cap of active sessions or the team is held (requirement 0004). */
   claim(id: string, now: Date): Promise<Run | undefined>;
+  /** Since when the team is held (ADR 0010, rule 6); null when it is not. */
+  held(): Promise<string | null>;
+  /** Holds the team from `at`, a hold already set keeping its own time, or lifts it; answers `held()` after. */
+  setHeld(held: boolean, at: string): Promise<string | null>;
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
@@ -987,6 +991,7 @@ class PostgresTeamRunStore implements TeamRunStore {
       const { rows } = await tx.query<Row>(
         `UPDATE runs SET state = 'working', claimed_at = $3, slice_started_at = $3, version = version + 1
          WHERE team_id = $1 AND id = $2 AND state = 'queued'
+           AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = $1)
            AND (SELECT count(*) FROM runs w WHERE w.team_id = $1 AND w.agent_id = $4 AND w.state = 'working')
              < (SELECT ${ACTIVE_SESSIONS_SQL} FROM agents WHERE agents.team_id = $1 AND agents.id = $4)
          RETURNING ${RUN_COLUMNS}`,
@@ -994,6 +999,19 @@ class PostgresTeamRunStore implements TeamRunStore {
       );
       return rows[0] && runOf(rows[0]);
     });
+  }
+
+  async held() {
+    return this.tx(async (tx) => iso((await tx.query<Row>("SELECT held_since FROM team_holds WHERE team_id = $1", [this.teamId])).rows[0]?.["held_since"] ?? null));
+  }
+
+  async setHeld(held: boolean, at: string) {
+    await this.tx((tx) =>
+      held
+        ? tx.query("INSERT INTO team_holds (team_id, held_since) VALUES ($1, $2) ON CONFLICT (team_id) DO NOTHING", [this.teamId, at])
+        : tx.query("DELETE FROM team_holds WHERE team_id = $1", [this.teamId]),
+    );
+    return this.held();
   }
 
   async insertStep(step: NewStep) {
