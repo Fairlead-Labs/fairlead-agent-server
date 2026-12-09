@@ -50,6 +50,7 @@ export const REFERENCES_MAX = 20;
 export const CAP_TEXT = "the coordinator's limit is reached: do the work yourself or ask your owners";
 const OFF_TEXT = "the coordinator was switched off: do the work yourself or ask your owners";
 const UNANSWERED_TEXT = "the coordinator ended its run without an answer: do the work yourself or ask your owners";
+const BACK_FAILED_TEXT = "it came back but could not reach the coordinator: do the work yourself or ask your owners";
 /** A parked hand-over withdrawn by one of the session's people (OA8), as the resumed run reads it. */
 const WITHDRAWN_TEXT = "a person withdrew this hand-over; go on without it";
 /** A parked hand-over whose handing run ended (OA7): nobody reads it but the record. */
@@ -934,7 +935,11 @@ export function createCoordination(deps: CoordinationDependencies) {
     else if ((await coordination.runsSince(settings.agentId, monthStart())) >= settings.runsPerMonth) {
       await decline(teamId, back, CAP_TEXT);
       if (await coordination.markCapped(monthOf(now()))) notifier.notify({ type: "coordinator.capped", teamId, month: monthOf(now()) });
-    } else await wakeCoordinator(teamId, settings, back, `came back: ${why((await coordination.findOutsideAgent(agentId))?.name ?? "the agent")}`);
+    } else {
+      const cameBack = `came back: ${why((await coordination.findOutsideAgent(agentId))?.name ?? "the agent")}`;
+      // Unparked already: a wake that fails would leave it open and waiting on nothing, so it is declined.
+      await wakeCoordinator(teamId, settings, back, cameBack).catch(() => decline(teamId, back, BACK_FAILED_TEXT));
+    }
     return true;
   }
 
@@ -1089,8 +1094,12 @@ export function createCoordination(deps: CoordinationDependencies) {
    * the coordinator will take them. Nothing of it reaches the host.
    */
   async function runEnded(teamId: string, run: Pick<Run, "id" | "sessionId">, { declineWaiting }: { declineWaiting: boolean }): Promise<void> {
-    for (const trigger of await runs.forTeam(teamId).listTriggers(run.sessionId)) {
+    const triggers = await runs.forTeam(teamId).listTriggers(run.sessionId);
+    // One that came back from an agent of the host meanwhile waits for the coordinator's next run, under its own trigger.
+    const cameBack = new Set(triggers.filter((t) => t.runId === null && t.reference.startsWith("hand-over:") && t.reference.includes(":back:")).map((t) => handOverIdOf(t.reference)));
+    for (const trigger of triggers) {
       if (!trigger.reference.startsWith("hand-over:") || (trigger.runId !== run.id && !(declineWaiting && trigger.runId === null))) continue;
+      if (!declineWaiting && cameBack.has(handOverIdOf(trigger.reference))) continue;
       const handOver = await store.forTeam(teamId).findHandOver(handOverIdOf(trigger.reference));
       // One parked with an agent of the host waits there, not on this run.
       if (handOver && handOver.outcome === null && handOver.parkedAgentId === null) await decline(teamId, handOver, UNANSWERED_TEXT);

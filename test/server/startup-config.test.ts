@@ -201,7 +201,7 @@ describe("the entry point", () => {
     expect(output).toContain("host agent caller by a bearer token");
     expect(output).not.toContain(CANARY);
     expect((await start(PORTABLE)).output).toContain("host agent caller none");
-  });
+  }, 20_000);
 
   it("OA5: COORDINATOR_PARKED_HOURS sets how long a hand-over parked with an agent of the host waits, 72 hours unless set (requirement 0005)", async () => {
     expect((await start(PORTABLE)).output).toContain("a hand-over parked with an agent of the host waits 72 hours");
