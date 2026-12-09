@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { inTeam } from "../../src/db/sql-database.js";
-import type { HostSource, ProposalLine, Source } from "../../src/memory.js";
+import { TRIGGER_BOUND, type HostSource, type ProposalLine, type Source } from "../../src/memory.js";
 import { createApiApp } from "../../src/server/api.js";
 import { createDirectoryApp } from "../../src/server/directory-api.js";
 import { createOidcVerifier } from "../../src/server/oidc.js";
@@ -248,6 +248,17 @@ describe("a host trigger's sources (requirement 0005, *Sources per trigger*)", (
     const [stored] = await w.store.forTeam(t.teamId).listTriggers(sent.body.sessionId);
     expect(stored!.sources).toEqual(named);
     expect(await w.memory.sessionSources(t.teamId, (await w.store.forTeam(t.teamId).findSession(sent.body.sessionId))!)).toEqual(named);
+  });
+
+  it("an empty list is known to hold no source: 202, kept as `[]`, the session has none and no `@trigger` binding; leaving `sources` out binds it", async () => {
+    const t = await team();
+    const empty = await request(host, "POST", "/triggers", trigger(t.teamId, t.clerk, []));
+    expect(empty.status).toBe(202);
+    expect((await w.store.forTeam(t.teamId).listTriggers(empty.body.sessionId))[0]!.sources).toEqual([]);
+    expect(await w.memory.sessionSources(t.teamId, (await w.store.forTeam(t.teamId).findSession(empty.body.sessionId))!)).toEqual([]);
+    const none = await request(host, "POST", "/triggers", trigger(t.teamId, t.clerk, undefined));
+    expect(none.status).toBe(202);
+    expect(await w.memory.sessionSources(t.teamId, (await w.store.forTeam(t.teamId).findSession(none.body.sessionId))!)).toEqual([{ connection: TRIGGER_BOUND, agent: t.clerk }]);
   });
 
   it("negative: sources not of that shape are 400 and start nothing", async () => {

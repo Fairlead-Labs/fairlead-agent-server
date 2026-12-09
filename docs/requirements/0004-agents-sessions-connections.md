@@ -293,7 +293,9 @@
   at most 200 `{ feature, kind, id }` of lower-case names and ids of
   letters, digits, `_` and `-`, exactly as an answer's
   `_meta["fairlead/sources"]` (requirement 0005, *Sources per trigger*),
-  else `400` and nothing starts)
+  else `400` and nothing starts; an empty list says the trigger carries
+  from nothing, as an approval's decision, while leaving `sources` out
+  binds the session to the agent)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
   `queued` is true while the session's run waits for a free session (the
