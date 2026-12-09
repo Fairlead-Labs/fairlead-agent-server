@@ -1271,8 +1271,14 @@ export function createRunner(deps: RunnerDependencies) {
       }
       return undefined;
     }
-    const step = await metered(choice, turn.usage, calledAt);
-    await bill(teamId, reserved.id, { agentId: agent!.id, capUserId, calledAt }, session.startedByUserId, step);
+    try {
+      const step = await metered(choice, turn.usage, calledAt);
+      await bill(teamId, reserved.id, { agentId: agent!.id, capUserId, calledAt }, session.startedByUserId, step);
+    } catch (error) {
+      // Not billed: its reserve is given back, so it does not hold the team's month until the claim is taken up again.
+      await release(teamId, reserved).catch(() => undefined);
+      throw error;
+    }
     // A refused or cut-off answer is no proposal: charged, and tried again.
     if (turn.stop === "refusal" || turn.stop === "cut_off") return undefined;
     return textOf(turn.parts);
