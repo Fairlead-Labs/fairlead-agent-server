@@ -4,7 +4,7 @@ import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_LIMITS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type RunLimits } from "../agents.js";
 import { CONNECTION_NAME, type AgentCredential, type Connection, type ConnectionStore, type OAuthGrant } from "../connections.js";
-import type { Directory, DirectoryUser } from "../directory/index.js";
+import { isAgentDescription, isAgentName, type Directory, type DirectoryUser } from "../directory/index.js";
 import { isSecureUrl } from "../google.js";
 import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
@@ -398,40 +398,60 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(grant, created ? 201 : 200);
   });
 
-  // Agents of the host (requirement 0005, OA1, OA3–OA6): the host names its own agents per team, takes or declines what the coordinator parked with them, and recalls as them.
-  const outsideFor = async (c: Context<Env>, agentCallers = false) => {
+  // The host names every agent of the teams it serves (ADR 0009, rule 5; requirement 0004, *Agents a host names*): made with its id, or renamed; removed.
+  // Only the host's own credential; any other caller's DELETE goes on to a person's below the sign-in.
+  const namingHost = async (c: Context<Env>) => {
+    const admitted = await deps.senders.admit(c.req.header("Authorization"));
+    if (!admitted) return undefined;
+    const teamId = c.req.param("teamId")!;
+    if (admitted.teams !== "any" && !admitted.teams.includes(teamId)) return { response: c.json({ error: "Invalid credential" }, 401) };
+    if (!(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
+    return { teamId, agentId: c.req.param("agentId")!, team: agents.forTeam(teamId) };
+  };
+  const NAME_REFUSED = { taken: "Id taken", coordinator: "Agent is the coordinator", removed: "Agent removed", owner: "Owner fixed", "runs-here": "Where it runs is fixed" } as const;
+
+  app.put("/teams/:teamId/agents/:agentId", async (c) => {
+    const host = await namingHost(c);
+    if (!host) return c.json({ error: "Invalid credential" }, 401);
+    if (host.response) return host.response;
+    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
+    const description = "description" in given ? given["description"] : "";
+    const owner = "ownerUserId" in given ? given["ownerUserId"] : null;
+    if (!UUID.test(host.agentId) || !only(given, ["name", "description", "ownerUserId", "runsHere"]) || !isAgentName(given["name"]) || !isAgentDescription(description) || (owner !== null && typeof owner !== "string") || typeof given["runsHere"] !== "boolean")
+      return c.json({ error: "Invalid request" }, 400);
+    if (owner !== null && !(await directory.roleOf(host.teamId, owner))) return c.json({ error: "Owner not a member" }, 400);
+    const named = await host.team.nameAgent({ id: host.agentId, name: given["name"].trim(), description, ownerUserId: owner, runsHere: given["runsHere"] }, now().toISOString());
+    if (typeof named === "string") return c.json({ error: NAME_REFUSED[named] }, 409);
+    return c.json(named.agent, named.created ? 201 : 200);
+  });
+
+  app.delete("/teams/:teamId/agents/:agentId", async (c, next) => {
+    const host = await namingHost(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    const removed = await host.team.removeAgent(host.agentId, now().toISOString());
+    if (removed === "coordinator") return c.json({ error: NAME_REFUSED.coordinator }, 409);
+    // Its sessions close; what was parked with it goes back to the coordinator at the scheduler's next pass (rule 7).
+    if (removed === "removed") for (const session of await store.forTeam(host.teamId).listSessions({ state: "open", agentId: host.agentId })) await work.closeSession(host.teamId, session.id, "agent-removed");
+    return c.body(null, 204);
+  });
+
+  // Agents of the host (requirement 0005, OA3–OA6, OA10): the host, or its agent caller, takes or declines what the coordinator parked with one, and recalls as it.
+  const outsideFor = async (c: Context<Env>) => {
     const authorization = c.req.header("Authorization");
-    const admitted = (await deps.senders.admit(authorization)) ?? (agentCallers ? await deps.agentCallers?.admit(authorization) : undefined);
+    const admitted = (await deps.senders.admit(authorization)) ?? (await deps.agentCallers?.admit(authorization));
     const teamId = c.req.param("teamId")!;
     if (!admitted || (admitted.teams !== "any" && !admitted.teams.includes(teamId))) return { response: c.json({ error: "Invalid credential" }, 401) };
     if (!deps.coordination || !(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
     return { teamId, coordination: deps.coordination, agentId: c.req.param("agentId")! };
   };
-  /** The host's call for a live agent of its own in the team; else its refusal. */
+  /** The call for a live agent of the host in the team (ADR 0009, rule 6); else its refusal. */
   const outsideAgentFor = async (c: Context<Env>) => {
-    const host = await outsideFor(c, true);
+    const host = await outsideFor(c);
     if ("response" in host) return host;
     if (!(await host.coordination.outsideAgent(host.teamId, host.agentId))) return { response: c.json({ error: "Not found" }, 404) };
     return host;
   };
-
-  app.put("/teams/:teamId/outside-agents/:agentId", async (c) => {
-    const host = await outsideFor(c);
-    if ("response" in host) return host.response;
-    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
-    const description = given["description"] ?? "";
-    if (!UUID.test(host.agentId) || !only(given, ["name", "description"]) || !NAME(given["name"]) || typeof description !== "string" || description.length > 1000) return c.json({ error: "Invalid request" }, 400);
-    const put = await host.coordination.putOutside(host.teamId, { id: host.agentId, name: given["name"].trim(), description });
-    if (put === "hosted") return c.json({ error: "Agent runs here" }, 409);
-    return c.json({ id: put.id, name: put.name, description: put.description });
-  });
-
-  app.delete("/teams/:teamId/outside-agents/:agentId", async (c) => {
-    const host = await outsideFor(c);
-    if ("response" in host) return host.response;
-    await host.coordination.removeOutside(host.teamId, host.agentId);
-    return c.body(null, 204);
-  });
 
   app.get("/teams/:teamId/outside-agents/:agentId/hand-overs", async (c) => {
     const host = await outsideAgentFor(c);
@@ -566,7 +586,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = await body(c);
     const personal = given["personal"] === true;
     if (!personal && role !== "admin") return forbidden(c, "Team admin required");
-    check(NAME(given["name"]));
+    check(isAgentName(given["name"]));
     const stamp = now().toISOString();
     const agent: Omit<Agent, "effective"> = {
       id: randomUUID(),
@@ -596,10 +616,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   /** The settings a body changes, checked: a profile the agent may use, owners who are members. */
   async function agentChanges(c: Context<Env>, agent: Omit<Agent, "effective">, given: Json): Promise<AgentChanges> {
     const changes: AgentChanges = {};
-    if ("name" in given) check(NAME(given["name"]));
+    if ("name" in given) check(isAgentName(given["name"]));
     if ("name" in given) changes.name = (given["name"] as string).trim();
     if ("description" in given) {
-      check(typeof given["description"] === "string" && given["description"].length <= 1000);
+      check(isAgentDescription(given["description"]));
       changes.description = given["description"] as string;
     }
     if ("profileId" in given) {

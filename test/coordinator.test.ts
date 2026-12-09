@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { COORDINATOR_TOOLS, HAND_OVER, type HandOver } from "../src/index.js";
 import type { RecordedRequest, Reply } from "../src/testing/fake-http.js";
-import { coordinatorPrompt } from "../src/coordinator.js";
-import { systemPrompt } from "../src/prompt.js";
 import { inTeam } from "../src/db/sql-database.js";
 import { WorkError } from "../src/work.js";
+import { coordinatorPrompt } from "../src/coordinator.js";
+import { systemPrompt } from "../src/prompt.js";
 import { newAgent } from "./support/db.js";
 import { call, say, startWorld, type World } from "./support/world.js";
 
@@ -116,7 +116,7 @@ describe("the coordinator's runs (requirement 0005)", () => {
     const own = await w.store.forTeam(teamId).listRuns({ agentId: coordinator.agentId });
     expect(own).toHaveLength(1);
     expect((await w.db.query("SELECT id FROM host_runs WHERE agent_id = $1", [coordinator.agentId])).rows).toEqual([]);
-    expect((await w.db.query("SELECT id FROM host_agents WHERE id = $1", [coordinator.agentId])).rows).toEqual([]);
+    expect((await w.db.query("SELECT id, coordinator FROM host_agents WHERE id = $1", [coordinator.agentId])).rows, "the host's view marks it, so the host lists it nowhere").toEqual([{ id: coordinator.agentId, coordinator: true }]);
     await w.tick();
     // Negative: a call by a service's tool name in the coordinator's run is unknown there.
     const second = await handOver(teamId, clerk.id);
@@ -671,9 +671,10 @@ describe("agents of the host (requirement 0005, OA1–OA5)", () => {
   /** An agent signed in at the host, not hosted here, as the host names it. */
   async function outside(teamId: string, name = "Ledger") {
     const id = randomUUID();
-    expect(await w.coordination.putOutside(teamId, { id, name, description: "Books invoices" })).toMatchObject({ id, name });
+    expect(await w.agents.forTeam(teamId).nameAgent({ id, name, description: "Books invoices", ownerUserId: null, runsHere: false }, w.at.toISOString())).toMatchObject({ created: true });
     return id;
   }
+  const removeOutside = (teamId: string, id: string) => w.agents.forTeam(teamId).removeAgent(id, w.at.toISOString());
   const systemOf = (name: string) => JSON.stringify(w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes(`You are ${name}`)).at(-1)?.body.system);
   const find = async (teamId: string, id: string) => (await w.coordination.store.forTeam(teamId).findHandOver(id))!;
   /** Clerk hands over, the coordinator parks it with `agentId`. */
@@ -705,7 +706,7 @@ describe("agents of the host (requirement 0005, OA1–OA5)", () => {
     const other = await coordinated();
     const theirs = await outside(other.teamId, "Theirs");
     const gone = await outside(teamId, "Gone");
-    await w.coordination.removeOutside(teamId, gone);
+    await removeOutside(teamId, gone);
     const { handOver: given } = await handOver(teamId, clerk.id, [ref("invoice:7", "ledger")]);
     plan(
       "the coordinator",
@@ -841,10 +842,12 @@ describe("agents of the host (requirement 0005, OA1–OA5)", () => {
     const { teamId, clerk } = await coordinated({ runsPerMonth: 1 });
     const ledger = await outside(teamId);
     const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
-    await w.coordination.removeOutside(teamId, ledger);
-    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+    expect(await removeOutside(teamId, ledger)).toBe("removed");
+    expect(await w.coordination.waiting(teamId, ledger), "listed no more at once (ADR 0009, rule 7)").toBeUndefined();
+    expect(await w.coordination.take(teamId, ledger, given.id)).toBeUndefined();
     plan("Clerk", say("Doing it myself."), say("Summary."));
     await w.tick();
+    expect(await find(teamId, given.id), "given back by the scheduler's pass").toMatchObject({ outcome: "declined", parkedAgentId: null });
     expect(lastSentTo("Clerk")).toContain("the coordinator's limit is reached");
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
 
@@ -856,24 +859,41 @@ describe("agents of the host (requirement 0005, OA1–OA5)", () => {
     expect(await w.coordination.waiting(off.teamId, keeper)).toEqual([]);
   });
 
-  it("negative (OA1): another team's store never finds, lists, removes, parks, takes or unparks a team's agents of the host or their parked hand-overs; row-level security holds without the store", async () => {
+  it("negative (OA1, ADR 0009 rule 10): another team never finds, lists, removes, parks, takes or unparks a team's agents of the host or their parked hand-overs; row-level security holds without the store", async () => {
     const { teamId, clerk } = await coordinated();
     const ledger = await outside(teamId);
     const { handOver: given } = await parkedWith(teamId, clerk.id, ledger);
     const other = await coordinated();
     const theirs = w.coordination.store.forTeam(other.teamId);
-    expect(await theirs.findOutsideAgent(ledger)).toBeUndefined();
-    expect(await theirs.listOutsideAgents()).toEqual([]);
+    expect(await w.coordination.outsideAgent(other.teamId, ledger)).toBeUndefined();
+    expect(await w.directory.agents(other.teamId, { id: ledger })).toEqual([]);
+    expect(await w.directory.agents(other.teamId)).not.toContainEqual(expect.objectContaining({ id: ledger }));
+    expect(await w.coordination.waiting(other.teamId, ledger)).toBeUndefined();
     expect(await theirs.listParked()).toEqual([]);
     expect(await theirs.takeHandOver(given.id, ledger, w.at.toISOString())).toBeUndefined();
     expect(await theirs.unparkHandOver(given.id, ledger)).toBeUndefined();
     expect(await theirs.parkHandOver(given.id, ledger, w.at.toISOString())).toBeUndefined();
-    await theirs.removeOutsideAgent(ledger, w.at.toISOString());
-    expect(await w.coordination.store.forTeam(teamId).findOutsideAgent(ledger)).toMatchObject({ removedAt: null });
+    expect(await w.agents.forTeam(other.teamId).removeAgent(ledger, w.at.toISOString())).toBe("none");
+    expect(await w.agents.forTeam(other.teamId).nameAgent({ id: ledger, name: "Mine", description: "", ownerUserId: null, runsHere: false }, w.at.toISOString())).toBe("taken");
+    expect(await w.coordination.outsideAgent(teamId, ledger)).toMatchObject({ name: "Ledger", removedAt: null });
     expect(await find(teamId, given.id)).toMatchObject({ parkedAgentId: ledger, outcome: null });
-    const seen = await inTeam(w.db, other.teamId, (tx) => tx.query("SELECT id FROM outside_agents WHERE id = $1", [ledger]));
+    const seen = await inTeam(w.db, other.teamId, (tx) => tx.query("SELECT id FROM hand_overs WHERE id = $1", [given.id]));
     expect(seen.rows).toEqual([]);
-    await expect(inTeam(w.db, other.teamId, (tx) => tx.query("INSERT INTO outside_agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'X', now(), now())", [randomUUID(), teamId]))).rejects.toThrow();
+  });
+
+  it("OA1 (ADR 0009, rule 6): an agent of the host is derived: a live directory agent of the team with no owner and no agent here. A personal agent, one this server runs, the coordinator and a removed one are none", async () => {
+    const { teamId, admin, clerk, coordinator } = await coordinated();
+    const ledger = await outside(teamId);
+    const gone = await outside(teamId, "Gone");
+    await removeOutside(teamId, gone);
+    const owned = randomUUID();
+    expect(await w.agents.forTeam(teamId).nameAgent({ id: owned, name: "Mine", description: "", ownerUserId: admin, runsHere: false }, w.at.toISOString())).toMatchObject({ created: true });
+    const ids = async (space: string) => {
+      const out = [];
+      for (const id of [ledger, gone, owned, clerk.id, coordinator.agentId!]) if (await w.coordination.outsideAgent(space, id)) out.push(id);
+      return out;
+    };
+    expect(await ids(teamId)).toEqual([ledger]);
   });
 
   /** The triggers the coordinator was woken with, in the space. */

@@ -14,7 +14,29 @@ import type { Work } from "./work.js";
  * Every step is safe to repeat, so a failure part-way is finished by the
  * sign-in service's next call. The directory's rows (the user and their
  * memberships) stay for a product sharing the directory.
+ *
+ * A team the directory no longer has (ADR 0009, rule 9) is emptied by the
+ * scheduler's hourly pass: every row of the server's in it, and its agents'
+ * directory rows if any are left.
  */
+
+/** A team's tables, children first (foreign keys), its key last. */
+const TEAM_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
+
+/** Every row of the server's in a team, and its agents' directory rows: one transaction, safe to repeat. */
+function emptyTeam(db: TransactionalSqlDatabase, teamId: string): Promise<void> {
+  return inTeam(db, teamId, async (tx) => {
+    for (const table of TEAM_TABLES) await tx.query(`DELETE FROM ${table} WHERE team_id = $1`, [teamId]);
+    await tx.query("DELETE FROM directory.agents WHERE team_id::text = $1", [teamId]);
+  });
+}
+
+/** The teams the server holds rows of that the directory no longer has (`gone_teams()`, across row-level security, ids only), each emptied (rule 9). */
+export async function emptyGoneTeams(db: TransactionalSqlDatabase): Promise<string[]> {
+  const { rows } = await db.query<{ team_id: string }>("SELECT team_id FROM gone_teams() AS team_id");
+  for (const { team_id: teamId } of rows) await emptyTeam(db, teamId);
+  return rows.map((row) => row.team_id);
+}
 
 export type DeleteUser = (identity: { issuer: string; subject: string }) => Promise<void>;
 
@@ -35,9 +57,13 @@ export function createAccountDeletion({
     for (const { id: teamId } of await directory.allTeams()) {
       const stamp = now().toISOString();
       const open = await inTeam(db, teamId, async (tx) => {
-        const owned = "SELECT id FROM agents WHERE team_id = $1 AND owner_user_id = $2";
-        await tx.query(`UPDATE agents SET removed_at = $3, profile_id = NULL, updated_at = $3, version = version + 1 WHERE team_id = $1 AND owner_user_id = $2 AND removed_at IS NULL`, [teamId, userId, stamp]);
-        await tx.query(`UPDATE agents SET profile_id = NULL WHERE team_id = $1 AND owner_user_id = $2 AND profile_id IS NOT NULL`, [teamId, userId]);
+        const owned = "SELECT id FROM directory.agents WHERE team_id = $1::text::uuid AND owner_user_id = $2::text::uuid";
+        await tx.query(
+          `WITH removed AS (UPDATE directory.agents SET removed_at = $3, updated_at = $3 WHERE team_id = $1::text::uuid AND owner_user_id = $2::text::uuid AND removed_at IS NULL RETURNING id)
+           UPDATE agents SET profile_id = NULL, updated_at = $3, version = version + 1 WHERE team_id = $1 AND id IN (SELECT id FROM removed)`,
+          [teamId, userId, stamp],
+        );
+        await tx.query(`UPDATE agents SET profile_id = NULL WHERE team_id = $1 AND id IN (${owned}) AND profile_id IS NOT NULL`, [teamId, userId]);
         await tx.query(`DELETE FROM agent_credentials WHERE team_id = $1 AND agent_id IN (${owned})`, [teamId, userId]);
         await tx.query(`DELETE FROM oauth_pending WHERE team_id = $1 AND (user_id = $2 OR agent_id IN (${owned}))`, [teamId, userId]);
         await tx.query(

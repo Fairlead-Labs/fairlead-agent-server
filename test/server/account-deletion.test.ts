@@ -118,8 +118,11 @@ describe("deleted accounts (requirement 0003)", () => {
     for (const table of ["agents", "profiles", "sessions", "session_activity", "team_session_settings"])
       expect((await rowsIn(ada.solo, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
     expect((await w.db.query("SELECT 1 FROM directory.teams WHERE id = $1", [ada.solo])).rows).toHaveLength(1);
-    // DL2: the personal agent in the team removed, its session closed; the team's profile it used stays.
+    expect((await w.directory.agents(ada.solo)).length, "its agent stays in the directory").toBe(1);
+    // DL2: the personal agent in the team removed (the directory's mark), its session closed; the team's profile it used stays.
     expect((await w.agents.forTeam(teamId).findAgent(ada.agentId))?.removedAt).not.toBeNull();
+    expect(await w.directory.agents(teamId, { id: ada.agentId, removed: true })).toEqual([expect.objectContaining({ ownerUserId: ada.who.id, removedAt: w.at.toISOString() })]);
+    expect(await w.directory.agents(teamId, { ownerUserId: ada.who.id }), "listed no more").toEqual([]);
     expect(await w.store.forTeam(teamId).findSession(ada.sessionId)).toMatchObject({ state: "closed", closeReason: "agent-removed" });
     expect(await w.agents.forTeam(teamId).findProfile(ada.profileId)).toBeDefined();
     // DL2: the owner marks dropped.
@@ -131,6 +134,8 @@ describe("deleted accounts (requirement 0003)", () => {
     expect((await request(bob.who.token, "GET", "/me")).status).toBe(200);
     for (const table of ["agents", "session_activity", "team_session_settings"]) expect((await rowsIn(bob.solo, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
     expect((await w.agents.forTeam(teamId).findAgent(bob.agentId))?.removedAt).toBeNull();
+    expect((await w.directory.agents(bob.solo)).length).toBe(1);
+    expect(await w.directory.agents(teamId, { ownerUserId: bob.who.id })).toEqual([expect.objectContaining({ id: bob.agentId, removedAt: null })]);
     expect(await w.store.forTeam(teamId).findSession(bob.sessionId)).toMatchObject({ state: "open" });
     expect(await w.agents.forTeam(teamId).findProfile(bob.profileId)).toBeDefined();
     expect((await w.store.forTeam(teamId).findSession(bob.teamSessionId))?.ownerUserIds).toEqual([admin.id, bob.who.id]);

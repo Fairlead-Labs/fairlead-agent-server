@@ -1,7 +1,7 @@
 # Requirement 0003: The directory
 
 - Status: **built**.
-- Architecture: [ADR 0003](../adr/0003-directory.md).
+- Architecture: [ADR 0003](../adr/0003-directory.md), [ADR 0009](../adr/0009-agents-in-the-directory.md) (agents).
 - Code: `src/directory/`, `src/server/directory-api.ts`, `src/server/oidc.ts`, `src/deletion.ts`.
 
 ## What it is
@@ -26,6 +26,8 @@ teams and their memberships. It has no passwords and no sign-in pages.
   known user), or by a **join code** (a team admin makes one, with a role,
   an expiry and a number of uses; whoever presents it joins). Only the
   code's hash is stored.
+- An **agent** of a team has one row in `directory.agents` (*Agents*
+  below), whichever product it is used in.
 
 ## Shared with another product
 
@@ -47,14 +49,53 @@ its members exist once for both and need no sync. The contract:
   product name them and a new database applies the directory's list first.
   A database built from `DIRECTORY_MIGRATIONS` alone still has both
   columns, unused (`kind` defaults to `team`); nothing reads them.
-- The tables hold users, teams, members, invitations and join codes, and
-  nothing product-specific. Each product keeps its own roles beyond
+- The tables hold users, teams, members, invitations, join codes and
+  agents, and nothing product-specific. Each product keeps its own roles beyond
   `admin` / `member`, its permissions and settings in its own tables,
   pointing at `directory.members`.
 - Whether a user may use a product at all is a role in their token, one per
   product. The directory does not record it.
 - Each product has its own database role with rights on the directory and
-  on its own tables only.
+  on its own tables only. On `directory.agents` another product's role is
+  granted `SELECT` and nothing else: this server alone writes agents
+  (*Agents*).
+
+## Agents
+
+Every agent of a team, whichever product it is used in, has one row in
+`directory.agents` (migration `0003-agents` of the directory): `id` (a
+UUID, the agent's id in every product), `team_id` (deleted with its
+team), `name` (1 to 100 code points), `description` (at most 1,000 code
+points), `owner_user_id` (a user, for a personal agent; none for a team's
+agent), `created_at`, `updated_at` and `removed_at`. Nothing
+product-specific: no profile, credential, kind or "where it runs".
+
+- **This server alone writes it**: people through its API (requirement
+  0004, *Spaces and agents*), a host for the teams it serves (requirement 0004,
+  *Agents a host names*). The owner is set when the agent is made and
+  never changes. The table checks the name and description too, so one
+  validation holds for every product.
+- **Each product keeps only its own, keyed by the id.** This server's
+  `agents` row (profile, limits, playbook) exists exactly for the agents
+  it runs and for a space's coordinator, which has a row here too, named
+  `Coordinator`; it references the directory's row of its own team.
+  Name, description, owner and removal are read from the directory,
+  never copied.
+- **Removal is one mark**, `removed_at`: from that moment the agent is
+  listed nowhere. An hour's pass deletes a row removed longer ago than
+  the team's retention (*Retention*), with this server's `agents` row,
+  the agent's sessions and what hangs on them (runs, steps, triggers,
+  questions, session activity, hand-overs, memory proposals). Memory
+  entries, coordination records, usage and credit stay; they name the
+  agent by its id alone.
+- **Reads name their team.** The directory has no row-level security, so
+  every read of agents goes through one function that names the team
+  (and the owner, for a person's own), and finds nothing of another team
+  whatever id is named.
+
+A team the directory no longer has loses its agents with it; the server's
+hourly pass then deletes every row it still holds for that team, the
+team's key last.
 
 ## Deleted accounts
 
@@ -68,7 +109,8 @@ Only the sign-in service's own identity is admitted: a token of
   its email; a person the server never saw gets such a row too, so every
   product sharing the directory learns of the deletion from it. A deleted
   user is never signed in again.
-- Their personal agents in teams are removed (open sessions closed as
+- Their personal agents in teams are removed (marked in the directory,
+  open sessions closed as
   `agent-removed`, credentials deleted); the team's profiles stay; they leave every session's owners, every memory proposal's
   owners and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
   *Who acted*), naming a deleted user.
@@ -83,7 +125,7 @@ Only the sign-in service's own identity is admitted: a token of
 A team's `retention_days` (0 to 36,500; none set: 30) is how long every
 product sharing the directory keeps that team's records of finished work.
 The server purges a team's transcripts by it (requirement 0001,
-*Transcripts*). The server never writes it; a product sharing the
+*Transcripts*) and deletes the agents removed longer ago (*Agents*). The server never writes it; a product sharing the
 directory sets it from its own plans.
 
 ## The API
@@ -116,10 +158,16 @@ its writes. Anyone may leave a team, the last admin excepted.
 | D11 | The API above. Negative per route: a non-member gets 404 for the team, a member without the admin role 403 for its writes; team creation is 403 when the installation does not allow it | `test/server/directory-api.test.ts` |
 | D12 | An installation admin may list and remove any team and is not thereby a member of any | `test/server/directory-api.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |
-| DL2 | The person's personal agents in teams and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
+| DL2 | The person's personal agents in teams (marked removed in the directory) and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |
 | DL4 | Only the sign-in service's identity is admitted. Negative: the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401 and marks nobody; a body without an issuer and a subject is 400; one of the three settings alone stops the start | `test/server/account-deletion.test.ts`, `test/server/startup-config.test.ts` |
 | DL5 | A team's `retention_days` is the transcripts' cutoff; a team without one keeps 30 days. Negative: a value out of range is refused | `test/runner.test.ts` (AS10) |
+| DA1 | The migration copies every agent of this server (a team's coordinator included) into `directory.agents`, a description over 1,000 code points shortened; an owner the directory does not know leaves the agent removed and without an owner; an agent of a team the directory lacks is deleted with its sessions; this server's name, description, owner and removal columns are gone, and `host_agents` keeps its grants. Negative: an `agents` row with no directory row, or with another team's, is refused; a name of 101 code points or a description of 1,001 is refused by the table | `test/migrations.test.ts` |
+| DA2 | One read of a team's agents: live ones oldest first, removed ones only when asked, one by id, a person's own by owner, the team's without one. Negative: another team's id finds none of its agents, whatever agent or owner is named; an id that cannot be one finds nothing | `test/directory.test.ts`, `test/coordinator.test.ts` |
+| DA3 | One validation for every product: a name of 1 to 100 code points (trimmed), a description of at most 1,000; a team's removal takes its agents. Negative: 101 code points, an empty name, a long description, an unknown owner or team refused, by the table too | `test/directory.test.ts` |
+| DA4 | Removed agents removed before a cutoff are deleted for good, the team's only. Negative: live ones and those removed later stay | `test/directory.test.ts` |
+| DA5 | The hourly pass deletes an agent removed longer ago than the team's retention, with this server's row, its sessions, runs and steps; memory entries, coordination records and usage stay. Negative: one removed within the retention, and another team's under its own retention, stay | `test/runner.test.ts` |
+| DA6 | A team the directory no longer has loses its agents with it, and every other row of the server's at the hourly pass, its key last. Negative: another team's rows stay | `test/runner.test.ts` |
 | D13 | Every team is a team, one with one member too: it carries no kind, and others join it like any. Negative: nothing makes a personal space (`POST /me/personal-space` 404); the directory's teams have no `kind` or `personal_user_id`; a database that had personal spaces keeps none of their records or directory rows, every team's kept (migration `0016-no-personal-spaces`) | `test/directory.test.ts`, `test/server/api.test.ts` (AS2), `test/migrations.test.ts` (DS8) |
 
 ## Open items

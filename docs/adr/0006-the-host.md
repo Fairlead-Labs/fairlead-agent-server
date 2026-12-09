@@ -60,7 +60,9 @@ installation already knows.
    server's migrations add `agent_server.host_runs` (a run's id, team,
    agent, state, slice end and latest step: what admitting a call as the
    run takes; and its session, to address a trigger to it) and `agent_server.host_agents` (an agent's id, team, owner
-   and removal). The installation grants the host's role `SELECT` on them
+   and removal; since [ADR 0009](0009-agents-in-the-directory.md) the
+   id and team of the agents this server runs, each space's coordinator
+   marked, owner and removal read in `directory.agents`). The installation grants the host's role `SELECT` on them
    alone. A view reads as its owner, so across teams, and holds no content
    column: no transcript, summary, question or setting. The host reads the
    current row at every check, with no cache and no call to the server.

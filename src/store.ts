@@ -717,9 +717,10 @@ class PostgresTeamRunStore implements TeamRunStore {
   async listSessionPage(query: SessionPageQuery): Promise<SessionPage> {
     const readable = "NOT ($2::boolean AND v.agent_owner IS NOT NULL AND v.agent_owner <> $3)";
     const base = `WITH v AS (
-        SELECT s.*, a.owner_user_id AS agent_owner, ${STATUS_SQL} AS status
+        SELECT s.*, d.owner_user_id::text AS agent_owner, ${STATUS_SQL} AS status
           FROM sessions s
           JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
+          JOIN directory.agents d ON d.id = s.agent_id
           LEFT JOIN runs r ON r.team_id = s.team_id AND r.session_id = s.id AND r.state IN ('queued', 'working', 'input_required', 'auth_required')
          WHERE s.team_id = $1 AND a.kind = 'agent')`;
     const values: unknown[] = [this.teamId, query.hidePersonal, query.viewer];

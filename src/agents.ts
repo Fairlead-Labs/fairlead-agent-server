@@ -10,6 +10,12 @@ import { SESSION_SETTINGS } from "./session-settings.js";
  * profiles; a personal agent has its user as owner and uses the team's
  * profiles too. A profile is only ever found in its own team, so an agent
  * never names another team's. Per team, under row-level security.
+ *
+ * An agent's name, description, owner and removal are its row in
+ * `directory.agents` (ADR 0009), read with a join and written in the same
+ * transaction as this server's own row, which exists for the agents it
+ * runs and a space's coordinator. An agent a host names without running it
+ * here has the directory's row alone (`nameAgent`).
  */
 
 /** Each limit `null` for *None* (requirement 0001, *Limits*). The 15-minute slice is the server's own and not here. */
@@ -67,14 +73,35 @@ export interface ModelChoice {
   cacheTtl?: "5m" | "1h";
 }
 
+/** An agent as a host names it (ADR 0009): `runsHere` and the owner fixed when it is made. */
+export interface NamedAgent {
+  id: string;
+  name: string;
+  description: string;
+  ownerUserId: string | null;
+  runsHere: boolean;
+}
+
+/** Why a host's naming is refused: the id is another team's, the space's coordinator or a removed agent's; the owner or where it runs would change. */
+export type NameRefusal = "taken" | "coordinator" | "removed" | "owner" | "runs-here";
+
 export interface TeamAgentStore {
-  /** Live agents (not removed), oldest first; the coordinator only when asked, then first. */
+  /** Live agents this server runs (not removed), oldest first; the coordinator only when asked, then first. */
   listAgents(query?: { coordinator?: boolean }): Promise<Agent[]>;
   /** Removed ones too. */
   findAgent(id: string): Promise<Agent | undefined>;
+  /** Its directory row and this server's, in one transaction. */
   insertAgent(agent: Omit<Agent, "effective">): Promise<void>;
-  /** Compare-and-set on `version`. */
+  /** Compare-and-set on `version`; name, description and removal written to the directory in the same transaction. */
   updateAgent(id: string, version: number, changes: AgentChanges): Promise<Agent | undefined>;
+  /**
+   * A host's naming (ADR 0009, rule 5): made with the given id (with this
+   * server's row and its defaults when it runs here), or renamed; a repeat
+   * changes nothing.
+   */
+  nameAgent(given: NamedAgent, at: string): Promise<{ agent: NamedAgent; created: boolean } | NameRefusal>;
+  /** Removed once (a run-here agent left without a profile); `none` for an unknown or another team's id. */
+  removeAgent(id: string, at: string): Promise<"removed" | "none" | "coordinator">;
 
   listProfiles(): Promise<Profile[]>;
   findProfile(id: string): Promise<Profile | undefined>;
@@ -95,14 +122,18 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const code = (error: unknown) => (typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined);
 const json = (value: unknown) => (value === null || value === undefined ? null : JSON.stringify(value));
 
-const AGENT_COLUMNS =
-  "id, team_id, kind, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version";
+/** This server's own columns of an agent; the rest are its directory row's (`d`). */
+const AGENT_COLUMNS = "id, team_id, kind, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, version";
 /** An agent's cap in force (requirement 0004, *Active sessions*): the agent's own, else the team's, else the installation's; while teams may not change it, at most the installation's. */
 export const ACTIVE_SESSIONS_SQL = `(SELECT CASE WHEN COALESCE(s.team_override, true) THEN COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int, ${SESSION_SETTINGS.maxActiveSessions.default}) ELSE LEAST(COALESCE(agents.max_active_sessions, t.value::int, s.default_value::int), s.default_value::int) END
     FROM (SELECT 1) one
     LEFT JOIN session_settings s ON s.setting = 'maxActiveSessions'
     LEFT JOIN team_session_settings t ON t.team_id = agents.team_id AND t.setting = 'maxActiveSessions')`;
-const AGENT_READ = `${AGENT_COLUMNS},
+/** An agent with its directory row. */
+const AGENT_FROM = "agents JOIN directory.agents d ON d.id = agents.id";
+const AGENT_READ = `agents.id, agents.team_id, agents.kind, d.name, d.description, d.owner_user_id::text AS owner_user_id, agents.profile_id, agents.limits, agents.playbook,
+  agents.default_owner_user_ids, agents.time_zone, agents.language, agents.paused, agents.max_active_sessions, agents.created_at,
+  GREATEST(agents.updated_at, d.updated_at) AS updated_at, d.removed_at, agents.version,
   (SELECT '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE(p.doc->'limits', '{}'::jsonb) FROM profiles p WHERE p.team_id = agents.team_id AND p.id = agents.profile_id) AS profile_limits,
   ${ACTIVE_SESSIONS_SQL} AS effective_max_active_sessions`;
 /**
@@ -156,9 +187,8 @@ const profileOf = (row: Row): Profile => ({
   version: Number(row["version"]),
 });
 
-const AGENT_FIELDS: Record<keyof AgentChanges, [string, (value: unknown) => unknown]> = {
-  name: ["name", (v) => v],
-  description: ["description", (v) => v],
+/** The changes written to this server's row; name, description and removal are the directory's. */
+const AGENT_FIELDS: Record<Exclude<keyof AgentChanges, "name" | "description" | "removedAt">, [string, (value: unknown) => unknown]> = {
   profileId: ["profile_id", (v) => v],
   limits: ["limits", json],
   playbook: ["playbook", (v) => v],
@@ -167,9 +197,10 @@ const AGENT_FIELDS: Record<keyof AgentChanges, [string, (value: unknown) => unkn
   language: ["language", (v) => v],
   paused: ["paused", (v) => v],
   maxActiveSessions: ["max_active_sessions", (v) => v],
-  removedAt: ["removed_at", (v) => v],
   updatedAt: ["updated_at", (v) => v],
 };
+/** A profile foreign key's violation (another team's or an unknown profile); any other is no profile's. */
+const unknownProfile = (error: unknown) => code(error) === "23503" && (error as { constraint?: unknown }).constraint === "agents_team_id_profile_id_fkey";
 
 /** A profile named by an agent that is not the space's (another team's, or not there). */
 export class UnknownProfileError extends Error {
@@ -190,43 +221,55 @@ class PostgresTeamAgents implements TeamAgentStore {
   }
 
   async listAgents(query: { coordinator?: boolean } = {}) {
-    const kinds = query.coordinator ? "" : "AND kind = 'agent'";
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND removed_at IS NULL ${kinds} ORDER BY kind = 'agent', created_at, id`, [this.teamId]));
+    const kinds = query.coordinator ? "" : "AND agents.kind = 'agent'";
+    const { rows } = await this.tx((tx) =>
+      tx.query<Row>(`SELECT ${AGENT_READ} FROM ${AGENT_FROM} WHERE agents.team_id = $1 AND d.removed_at IS NULL ${kinds} ORDER BY agents.kind = 'agent', agents.created_at, agents.id`, [this.teamId]),
+    );
     return rows.map(agentOf);
   }
 
   async findAgent(id: string) {
     if (!UUID.test(id)) return undefined;
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM agents WHERE team_id = $1 AND id = $2`, [this.teamId, id]));
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM ${AGENT_FROM} WHERE agents.team_id = $1 AND agents.id = $2`, [this.teamId, id]));
     return rows[0] && agentOf(rows[0]);
+  }
+
+  /** The directory's row of an agent (in this transaction); with `repeat`, an id it has already inserts nothing, else it is refused. */
+  private insertDirectoryRow(tx: SqlDatabase, a: { id: string; name: string; description: string; ownerUserId: string | null; createdAt: string; updatedAt: string; removedAt: string | null }, repeat = false) {
+    return tx.query(
+      `INSERT INTO directory.agents (id, team_id, name, description, owner_user_id, created_at, updated_at, removed_at) VALUES ($1, $2::text::uuid, $3, $4, $5::text::uuid, $6, $7, $8)
+       ${repeat ? "ON CONFLICT (id) DO NOTHING" : ""} RETURNING id`,
+      [a.id, this.teamId, a.name, a.description, a.ownerUserId, a.createdAt, a.updatedAt, a.removedAt],
+    );
+  }
+
+  private insertOwnRow(tx: SqlDatabase, a: Omit<Agent, "effective" | "name" | "description" | "ownerUserId" | "removedAt">) {
+    return tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`, [
+      a.id,
+      this.teamId,
+      a.kind,
+      a.profileId,
+      JSON.stringify(a.limits),
+      a.playbook,
+      a.defaultOwnerUserIds,
+      a.timeZone,
+      a.language,
+      a.paused,
+      a.maxActiveSessions,
+      a.createdAt,
+      a.updatedAt,
+      a.version,
+    ]);
   }
 
   async insertAgent(a: Omit<Agent, "effective">) {
     try {
-      await this.tx((tx) =>
-        tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
-          a.id,
-          this.teamId,
-          a.kind,
-          a.name,
-          a.description,
-          a.ownerUserId,
-          a.profileId,
-          JSON.stringify(a.limits),
-          a.playbook,
-          a.defaultOwnerUserIds,
-          a.timeZone,
-          a.language,
-          a.paused,
-          a.maxActiveSessions,
-          a.createdAt,
-          a.updatedAt,
-          a.removedAt,
-          a.version,
-        ]),
-      );
+      await this.tx(async (tx) => {
+        await this.insertDirectoryRow(tx, a);
+        await this.insertOwnRow(tx, a);
+      });
     } catch (error) {
-      if (code(error) === "23503") throw new UnknownProfileError();
+      if (unknownProfile(error)) throw new UnknownProfileError();
       throw error;
     }
   }
@@ -236,18 +279,64 @@ class PostgresTeamAgents implements TeamAgentStore {
     const sets = ["version = version + 1"];
     const values: unknown[] = [];
     for (const [key, value] of Object.entries(changes)) {
-      if (value === undefined) continue;
-      const [column, convert] = AGENT_FIELDS[key as keyof AgentChanges];
+      if (value === undefined || key === "name" || key === "description" || key === "removedAt") continue;
+      const [column, convert] = AGENT_FIELDS[key as keyof typeof AGENT_FIELDS];
       values.push(convert(value));
       sets.push(`${column} = $${3 + values.length}`);
     }
     try {
-      const { rows } = await this.tx((tx) => tx.query<Row>(`UPDATE agents SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING ${AGENT_READ}`, [this.teamId, id, version, ...values]));
-      return rows[0] && agentOf(rows[0]);
+      return await this.tx(async (tx) => {
+        const { rows } = await tx.query(`UPDATE agents SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING id`, [this.teamId, id, version, ...values]);
+        if (rows.length === 0) return undefined;
+        if (changes.name !== undefined || changes.description !== undefined || changes.removedAt !== undefined)
+          await tx.query(
+            `UPDATE directory.agents SET name = COALESCE($3, name), description = COALESCE($4, description), removed_at = COALESCE(removed_at, $5), updated_at = COALESCE($6, updated_at)
+              WHERE team_id = $1::text::uuid AND id = $2`,
+            [this.teamId, id, changes.name ?? null, changes.description ?? null, changes.removedAt ?? null, changes.updatedAt ?? null],
+          );
+        return agentOf((await tx.query<Row>(`SELECT ${AGENT_READ} FROM ${AGENT_FROM} WHERE agents.team_id = $1 AND agents.id = $2`, [this.teamId, id])).rows[0]!);
+      });
     } catch (error) {
-      if (code(error) === "23503") throw new UnknownProfileError();
+      if (unknownProfile(error)) throw new UnknownProfileError();
       throw error;
     }
+  }
+
+  async nameAgent(given: NamedAgent, at: string): Promise<{ agent: NamedAgent; created: boolean } | NameRefusal> {
+    return this.tx(async (tx) => {
+      const made = await this.insertDirectoryRow(tx, { ...given, createdAt: at, updatedAt: at, removedAt: null }, true);
+      if (made.rows.length === 1) {
+        if (given.runsHere)
+          await this.insertOwnRow(tx, { id: given.id, teamId: this.teamId, kind: "agent", profileId: null, limits: {}, playbook: null, defaultOwnerUserIds: [], timeZone: "UTC", language: "en", paused: false, maxActiveSessions: null, createdAt: at, updatedAt: at, version: 1 });
+        return { agent: given, created: true };
+      }
+      const { rows } = await tx.query<{ team_id: string; name: string; description: string; owner_user_id: string | null; removed_at: Date | null; kind: Agent["kind"] | null }>(
+        `SELECT d.team_id::text AS team_id, d.name, d.description, d.owner_user_id::text AS owner_user_id, d.removed_at, a.kind
+           FROM directory.agents d LEFT JOIN agents a ON a.team_id = $2 AND a.id = d.id WHERE d.id = $1 FOR UPDATE OF d`,
+        [given.id, this.teamId],
+      );
+      const row = rows[0]!;
+      if (row.team_id !== this.teamId) return "taken";
+      if (row.kind === "coordinator") return "coordinator";
+      if (row.removed_at !== null) return "removed";
+      if (row.owner_user_id !== given.ownerUserId) return "owner";
+      if ((row.kind !== null) !== given.runsHere) return "runs-here";
+      if (row.name !== given.name || row.description !== given.description)
+        await tx.query("UPDATE directory.agents SET name = $2, description = $3, updated_at = $4 WHERE id = $1", [given.id, given.name, given.description, at]);
+      return { agent: given, created: false };
+    });
+  }
+
+  async removeAgent(id: string, at: string) {
+    if (!UUID.test(id)) return "none" as const;
+    return this.tx(async (tx) => {
+      const own = (await tx.query<{ kind: Agent["kind"] }>("SELECT kind FROM agents WHERE team_id = $1 AND id = $2", [this.teamId, id])).rows[0];
+      if (own?.kind === "coordinator") return "coordinator" as const;
+      const { rows } = await tx.query("UPDATE directory.agents SET removed_at = $3, updated_at = $3 WHERE team_id = $1::text::uuid AND id = $2 AND removed_at IS NULL RETURNING id", [this.teamId, id, at]);
+      if (rows.length === 0) return "none" as const;
+      if (own) await tx.query("UPDATE agents SET profile_id = NULL, updated_at = $3, version = version + 1 WHERE team_id = $1 AND id = $2", [this.teamId, id, at]);
+      return "removed" as const;
+    });
   }
 
   async listProfiles() {

@@ -6,7 +6,8 @@
 - Architecture: [ADR 0004](../adr/0004-open-protocols.md) for held actions,
   run states and the MCP revision; [ADR 0005](../adr/0005-coordinators-summaries-memory.md)
   for summaries and progress; [ADR 0008](../adr/0008-session-history-and-settings.md)
-  for a session's history and the session settings.
+  for a session's history and the session settings; [ADR 0009](../adr/0009-agents-in-the-directory.md)
+  for agents in the directory and the agents a host names.
 
 ## Principles
 
@@ -34,6 +35,12 @@
   team with one member; there is no personal space.
 - **Every agent lives in exactly one space** and works only there. No
   agent works across spaces.
+- **Where an agent is kept.** Its name, description, owner and removal
+  are in the directory ([requirement 0003](0003-directory.md), *Agents*),
+  which this server alone writes; its profile, limits, playbook and
+  settings are here, under the same id. Making, renaming and removing an
+  agent write both in one transaction. A removed agent is listed nowhere,
+  and deleted for good once removed longer than the team's retention.
 - A **team agent** belongs to its team and is configured by its team
   admins (later also by roles with a permission).
 - A **personal agent** is owned by one user inside its space. Everyone in
@@ -119,6 +126,41 @@
   address on this machine, a private, shared or link-local network. A
   change of a profile's provider or address with a stored key names the
   key again, else it is 400 `A new address needs its API key`.
+
+## Agents a host names
+
+Where the installation names a host ([ADR 0006](../adr/0006-the-host.md)),
+the host names every agent of the teams it serves, by an id it chooses,
+with its own credential (`HOST_TOKEN`, or `HOST_ISSUER` / `HOST_AUDIENCE`
+/ `HOST_SUBJECT`; `docs/configuration.md`). Neither a person nor the
+host's agent caller may.
+
+| Route | Body and answer |
+|-------|-----------------|
+| `PUT /teams/{team}/agents/{agent}` | `{ name, description?, ownerUserId?, runsHere }`, nothing else: `name` 1 to 100 code points (trimmed), `description` at most 1,000 (none: empty), `ownerUserId` a member of the team (a personal agent) or null or none (the team's), `runsHere` whether this server runs it. Made: `201`; there already: its name and description set, `200`. Both answer `{ id, name, description, ownerUserId, runsHere }` |
+| `DELETE /teams/{team}/agents/{agent}` | `204`: removed, once; an unknown id, one removed already or another team's `204` too, nothing changed |
+
+- A repeated `PUT` changes nothing, so an agent is never half made. An
+  agent this server runs (`runsHere: true`) gets its agent here in the
+  same transaction, with no profile and the defaults otherwise; its team's
+  admins, or its owner, set it up through the API. Otherwise the agent has
+  the directory's row alone; in a team, without an owner, it is an agent
+  of the host ([requirement 0005](0005-coordinators-and-memory.md), OA1).
+- Its owner and whether this server runs it are fixed when it is made:
+  `409 Owner fixed`, `409 Where it runs is fixed`.
+- Refused: an id that is not a UUID or a malformed body `400 Invalid
+  request`; an owner who is not a member of the team `400 Owner not a
+  member`; another team's agent `409 Id taken`; the space's coordinator
+  `409 Agent is the coordinator` (on `DELETE` too); a removed agent `409
+  Agent removed` (a removal is final); a team the directory does not have
+  `404`; without the host's credential `401`. A `DELETE` without it is a
+  person's (*Spaces and agents*: a team admin, or a personal agent's
+  owner, removes an agent this server runs; an agent of the host is 404
+  to them).
+- A removal is the directory's mark. An agent this server runs loses its
+  profile and its open sessions close as `agent-removed`; what is parked
+  with an agent of the host goes back to the coordinator at the
+  scheduler's next pass (requirement 0005, OA5).
 
 ## Sessions
 
@@ -436,6 +478,10 @@ the services with the fake MCP server over real HTTP.
 | AS8 | The same reference starts work once; a trigger naming the session starts its next run from the last summary. Negative: another team's agent, a closed session, a malformed event or a body over 64 KiB starts nothing | `test/runner.test.ts` |
 | AS9 | `ask_person` keeps the question sealed for the session's owners; only an owner answers; the answer resumes the run with what arrived meanwhile; the list names each question's agent and its run's priority and due date. Negative: neither the question's text nor the answer is in an event | `test/runner.test.ts`, `test/server/api.test.ts` |
 | AS10 | Triggers are delivered to one run, in order; a session closes after 7 days idle only without an open run; usage adds up per day, agent and user; the hourly pass purges old transcripts and closes idle sessions | `test/stores.test.ts`, `test/runner.test.ts` |
+| HN1 | The host makes an agent of the host with its id (201), the same call again 200, a rename 200; it removes it (204, again 204, an unknown id 204), listed nowhere from then; a removed agent is never named again (409 `Agent removed`) | `test/server/outside-agents-api.test.ts` |
+| HN2 | An agent this server runs, named by the host, gets its agent here in the same write, a team's or a member's personal one, listed to people; the host renames it; removed, its sessions close as `agent-removed`. Negative: a change of owner (to another, to none, from none) 409 `Owner fixed`, of where it runs 409 `Where it runs is fixed`, for an agent people made too; nothing changed | `test/server/outside-agents-api.test.ts` |
+| HN3 | People's create, rename and remove write the directory's row with this server's; a removed one is not named again by the host | `test/server/outside-agents-api.test.ts`, `test/server/api.test.ts` |
+| HN4 | Negative: no credential, a wrong one, a person's token or the host's agent caller is 401 at `PUT`; a `DELETE` without the host's credential is a person's (an agent of the host 404, nothing removed); a malformed body or id 400, a name of 101 code points included (100 accepted); an owner who is not the team's member 400; another team's id 409 `Id taken`, and its `DELETE` there changes nothing; the coordinator's 409 at both; an unknown team 404 | `test/server/outside-agents-api.test.ts` |
 | AS11 | Usage per team for its admins; an installation admin sees each team's totals, never its sessions | `test/server/api.test.ts` |
 | AS12 | The host webhook: each event (`question.created`, `question.answered`, `run.waiting`, `run.ended`, ids and kinds only) POSTed signed by Standard Webhooks, a failed delivery tried again, three times in all; with an identity, each delivery carries a fresh token instead of a signature | `test/notify.test.ts` |
 | AS13 | A new agent names no cap of its own and has the session settings' 3; a team admin sets or clears a team agent's own, its owner a personal agent's, on creating or by `PATCH`. Negative: a member who is neither 403; below 1, above 100 or not an integer 400, nothing changed | `test/server/api.test.ts` |

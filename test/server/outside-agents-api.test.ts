@@ -11,12 +11,15 @@ import { startFakeOidcIssuer, type FakeOidcIssuer } from "../../src/testing/inde
 import { HOST_TOKEN, startWorld, type World } from "../support/world.js";
 
 /**
- * Agents of the host through the host's routes (requirement 0005, OA1,
- * OA3–OA6): the host names its agents per team, lists and takes or
+ * Agents a host names (requirement 0004, *Agents a host names*; ADR 0009)
+ * and agents of the host through the host's routes (requirement 0005, OA1,
+ * OA3–OA6): the host names every agent of a team in the shared directory,
+ * those this server runs and those it does not; the latter, live, with no
+ * owner, are agents of the host, derived (OA1). The host lists and takes or
  * declines what the coordinator parked with them, and recalls as them; the
  * delivered need passes the in-hand rule against that agent, and recall
  * leaves out what it may not read, both judged by the host's source check
- * (a fake over loopback HTTP). Only the host's credential is admitted.
+ * (a fake over loopback HTTP). Only the host's credential names agents.
  */
 
 const AUDIENCE = "https://agents.example.test";
@@ -76,16 +79,28 @@ async function request(authorization: string | undefined, method: string, path: 
 }
 const S = (id: string): HostSource => ({ feature: "tasks", kind: "task", id });
 
-/** A team with its coordinator on, its agent Clerk, and Ledger, an agent of the host. */
+/** A team with its coordinator on, its agent Clerk, and Ledger, an agent of the host the host named. */
 async function team() {
-  const { teamId, admin, agent: clerk } = await w.team({ name: "Clerk" });
+  const { teamId, admin, member, agent: clerk } = await w.team({ name: "Clerk" });
   await w.coordination.configure(teamId, { enabled: true, profileId: clerk.profileId! });
   const ledger = randomUUID();
-  expect(await request(HOST, "PUT", `/teams/${teamId}/outside-agents/${ledger}`, { name: "Ledger", description: "Books invoices" })).toEqual({
-    status: 200,
-    body: { id: ledger, name: "Ledger", description: "Books invoices" },
+  expect(await request(HOST, "PUT", `/teams/${teamId}/agents/${ledger}`, { name: "Ledger", description: "Books invoices", runsHere: false })).toEqual({
+    status: 201,
+    body: { id: ledger, name: "Ledger", description: "Books invoices", ownerUserId: null, runsHere: false },
   });
-  return { teamId, admin, clerk, ledger, base: `/teams/${teamId}/outside-agents/${ledger}` };
+  return { teamId, admin, member, clerk, ledger, named: `/teams/${teamId}/agents/${ledger}`, base: `/teams/${teamId}/outside-agents/${ledger}` };
+}
+/** The host names an agent of the host in `teamId`. */
+const nameOutside = (teamId: string, id: string, name: string) => request(HOST, "PUT", `/teams/${teamId}/agents/${id}`, { name, runsHere: false });
+
+/** A person signed in at the issuer, a member of `teamId` with `role` (none: in no team). */
+async function person(teamId?: string, role: "admin" | "member" = "member") {
+  const subject = randomUUID();
+  const email = `${subject}@example.test`;
+  const token = `Bearer ${issuer.token({ sub: subject, aud: AUDIENCE, email, email_verified: true, groups: [] })}`;
+  const { id } = await w.directory.signIn({ issuer: issuer.url, subject, email });
+  if (teamId) await w.directory.addMember(teamId, id, role);
+  return { token, id };
 }
 
 /** Clerk's session (its trigger naming `sources`, or none; its owners `owners`, or the team) hands over; the coordinator parks it with `outsideId`; the handing run waits. */
@@ -99,42 +114,144 @@ async function parked(teamId: string, clerk: Agent, outsideId: string, sources?:
   return { sessionId, runId: run.id, handOverId: handed.wait };
 }
 
-describe("the host names its agents (requirement 0005, OA1)", () => {
-  it("OA1: the host names, renames and removes an agent of its own; the coordinator's roster lists it with `host` alone while it is live", async () => {
+describe("the host names its agents (requirement 0004, *Agents a host names*; requirement 0005, OA1)", () => {
+  it("HN1, OA1: the host names, renames and removes an agent of the host; the coordinator's roster lists it with `host` alone while it is live; a removed one is never named again", async () => {
     const t = await team();
     expect(await w.coordination.roster(t.teamId)).toContainEqual({ id: t.ledger, name: "Ledger", description: "Books invoices", connections: ["host"], outside: true });
-    expect((await request(HOST, "PUT", t.base, { name: "Books" })).body).toEqual({ id: t.ledger, name: "Books", description: "" });
+    expect(await request(HOST, "PUT", t.named, { name: "Ledger", description: "Books invoices", runsHere: false }), "the same again").toEqual({
+      status: 200,
+      body: { id: t.ledger, name: "Ledger", description: "Books invoices", ownerUserId: null, runsHere: false },
+    });
+    expect((await request(HOST, "PUT", t.named, { name: "Books", runsHere: false })).body).toEqual({ id: t.ledger, name: "Books", description: "", ownerUserId: null, runsHere: false });
     expect((await w.coordination.roster(t.teamId)).filter((a) => a.id === t.ledger).map((a) => a.name)).toEqual(["Books"]);
-    expect((await request(HOST, "DELETE", t.base)).status).toBe(204);
-    expect((await request(HOST, "DELETE", t.base)).status, "again").toBe(204);
+    expect(await w.agents.forTeam(t.teamId).findAgent(t.ledger), "no agent here").toBeUndefined();
+    expect((await request(HOST, "DELETE", t.named)).status).toBe(204);
+    expect((await request(HOST, "DELETE", t.named)).status, "again").toBe(204);
+    expect((await request(HOST, "DELETE", `/teams/${t.teamId}/agents/${randomUUID()}`)).status, "an unknown id").toBe(204);
     expect((await w.coordination.roster(t.teamId)).map((a) => a.id)).not.toContain(t.ledger);
     expect((await request(HOST, "GET", `${t.base}/hand-overs`)).status).toBe(404);
-    expect((await request(HOST, "PUT", t.base, { name: "Ledger" })).status, "named again: live again").toBe(200);
-    expect((await request(HOST, "GET", `${t.base}/hand-overs`)).body).toEqual({ handOvers: [] });
+    expect(await w.directory.agents(t.teamId, { id: t.ledger }), "listed no more").toEqual([]);
+    expect(await w.directory.agents(t.teamId, { id: t.ledger, removed: true })).toEqual([expect.objectContaining({ name: "Books", removedAt: "2026-11-21T09:00:00.000Z" })]);
+    expect(await request(HOST, "PUT", t.named, { name: "Ledger", runsHere: false }), "removed is final").toEqual({ status: 409, body: { error: "Agent removed" } });
   });
 
-  it("negative (OA1): no credential, a wrong one or a person's token 401; a malformed body or id 400; an agent hosted here 409; an unknown team 404; another team's agent unknown", async () => {
+  it("HN2: an agent this server runs, named by the host, gets its agent here in the same write (a team agent, or a personal one of a member); people see it; its owner and where it runs are fixed; removed, its sessions close", async () => {
+    const t = await team();
+    const admin = await person(t.teamId, "admin");
+    const owner = await person(t.teamId);
+    const [clerk2, helper] = [randomUUID(), randomUUID()];
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${clerk2}`, { name: "Booker", description: "Books", runsHere: true })).toEqual({
+      status: 201,
+      body: { id: clerk2, name: "Booker", description: "Books", ownerUserId: null, runsHere: true },
+    });
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${helper}`, { name: "Helper", ownerUserId: owner.id, runsHere: true })).toMatchObject({ status: 201, body: { ownerUserId: owner.id, runsHere: true } });
+    expect(await w.agents.forTeam(t.teamId).findAgent(clerk2)).toMatchObject({ id: clerk2, name: "Booker", description: "Books", ownerUserId: null, profileId: null, removedAt: null });
+    expect(await w.agents.forTeam(t.teamId).findAgent(helper)).toMatchObject({ name: "Helper", ownerUserId: owner.id });
+    const listed = (await request(admin.token, "GET", `/teams/${t.teamId}/agents`)).body.agents as { id: string; name: string }[];
+    expect(listed.map((a) => a.id)).toEqual(expect.arrayContaining([clerk2, helper]));
+    expect(await w.coordination.outsideAgent(t.teamId, clerk2), "an agent here is no agent of the host").toBeUndefined();
+    expect(await w.coordination.outsideAgent(t.teamId, helper)).toBeUndefined();
+    expect((await request(HOST, "PUT", `/teams/${t.teamId}/agents/${clerk2}`, { name: "Booker 2", description: "Books", runsHere: true })).status).toBe(200);
+    expect(await w.agents.forTeam(t.teamId).findAgent(clerk2)).toMatchObject({ name: "Booker 2" });
+
+    // Negative: the owner and where it runs are fixed once made.
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${helper}`, { name: "Helper", ownerUserId: admin.id, runsHere: true })).toEqual({ status: 409, body: { error: "Owner fixed" } });
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${helper}`, { name: "Helper", runsHere: true })).toEqual({ status: 409, body: { error: "Owner fixed" } });
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${clerk2}`, { name: "Booker", ownerUserId: owner.id, runsHere: true })).toEqual({ status: 409, body: { error: "Owner fixed" } });
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${clerk2}`, { name: "Booker", runsHere: false })).toEqual({ status: 409, body: { error: "Where it runs is fixed" } });
+    expect(await request(HOST, "PUT", t.named, { name: "Ledger", runsHere: true })).toEqual({ status: 409, body: { error: "Where it runs is fixed" } });
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${t.clerk.id}`, { name: "Clerk", runsHere: false }), "an agent people made here").toEqual({ status: 409, body: { error: "Where it runs is fixed" } });
+    expect(await w.agents.forTeam(t.teamId).findAgent(helper)).toMatchObject({ ownerUserId: owner.id });
+    expect(await w.agents.forTeam(t.teamId).findAgent(t.ledger)).toBeUndefined();
+
+    const { sessionId } = await w.work.receive({ teamId: t.teamId, agentId: t.clerk.id, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "{}" });
+    expect((await request(HOST, "DELETE", `/teams/${t.teamId}/agents/${t.clerk.id}`)).status).toBe(204);
+    expect(await w.store.forTeam(t.teamId).findSession(sessionId)).toMatchObject({ state: "closed", closeReason: "agent-removed" });
+    expect(await w.agents.forTeam(t.teamId).findAgent(t.clerk.id)).toMatchObject({ removedAt: "2026-11-21T09:00:00.000Z", profileId: null });
+    expect((await request(admin.token, "GET", `/teams/${t.teamId}/agents`)).body.agents.map((a: { id: string }) => a.id)).not.toContain(t.clerk.id);
+  });
+
+  it("HN3: people's create, rename and remove write the directory too: the host sees their agents there, named and removed", async () => {
+    const t = await team();
+    const admin = await person(t.teamId, "admin");
+    const made = await request(admin.token, "POST", `/teams/${t.teamId}/agents`, { name: "Made", description: "By a person" });
+    expect(made.status).toBe(201);
+    const id = made.body.id as string;
+    expect(await w.directory.agents(t.teamId, { id })).toEqual([expect.objectContaining({ name: "Made", description: "By a person", ownerUserId: null, removedAt: null })]);
+    expect((await request(admin.token, "PATCH", `/teams/${t.teamId}/agents/${id}`, { version: made.body.version, name: "Renamed" })).status).toBe(200);
+    expect(await w.directory.agents(t.teamId, { id })).toEqual([expect.objectContaining({ name: "Renamed" })]);
+    expect((await request(admin.token, "DELETE", `/teams/${t.teamId}/agents/${id}`)).status).toBe(204);
+    expect(await w.directory.agents(t.teamId, { id, removed: true })).toEqual([expect.objectContaining({ removedAt: "2026-11-21T09:00:00.000Z" })]);
+    expect(await w.directory.agents(t.teamId, { id })).toEqual([]);
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${id}`, { name: "Renamed", runsHere: true })).toEqual({ status: 409, body: { error: "Agent removed" } });
+  });
+
+  it("negative (HN4): no credential, a wrong one, a person's token or the agent caller 401 at PUT (a non-host DELETE is a person's, refused there); a malformed body or id 400; an owner who is not a member 400; another team's id, the coordinator's or a removed one 409; an unknown team 404", async () => {
     const t = await team();
     const id = randomUUID();
-    const person = issuer.token({ sub: randomUUID(), aud: AUDIENCE, email: `${randomUUID()}@example.test`, email_verified: true, groups: ["agent-server-admin"] });
-    for (const authorization of [undefined, "Bearer wrong-token-of-the-agent-server", `Bearer ${person}`]) {
-      expect((await request(authorization, "PUT", `/teams/${t.teamId}/outside-agents/${id}`, { name: "Ledger" })).status).toBe(401);
-      expect((await request(authorization, "DELETE", t.base)).status).toBe(401);
+    const admin = await person(t.teamId, "admin");
+    const person1 = issuer.token({ sub: randomUUID(), aud: AUDIENCE, email: `${randomUUID()}@example.test`, email_verified: true, groups: ["agent-server-admin"] });
+    for (const authorization of [undefined, "Bearer wrong-token-of-the-agent-server", `Bearer ${person1}`, admin.token, AGENT_CALLER]) {
+      expect(await request(authorization, "PUT", `/teams/${t.teamId}/agents/${id}`, { name: "Ledger", runsHere: false }), authorization).toEqual({ status: 401, body: { error: "Invalid credential" } });
+      expect((await request(authorization, "PUT", t.named, { name: "Renamed", runsHere: false })).status).toBe(401);
+    }
+    for (const authorization of [undefined, "Bearer wrong-token-of-the-agent-server", AGENT_CALLER]) expect((await request(authorization, "DELETE", t.named)).status, authorization).toBe(401);
+    expect(await request(admin.token, "DELETE", t.named), "a person removes no agent of the host").toEqual({ status: 404, body: { error: "Agent not found" } });
+    expect(await w.directory.agents(t.teamId, { id: t.ledger })).toEqual([expect.objectContaining({ name: "Ledger", removedAt: null })]);
+    expect(await w.directory.agents(t.teamId, { id })).toEqual([]);
+
+    const longest = "𝄞".repeat(100);
+    for (const bad of [
+      {},
+      { runsHere: false },
+      { name: "", runsHere: false },
+      { name: "   ", runsHere: false },
+      { name: "𝄞".repeat(101), runsHere: false },
+      { name: "Ledger", description: "x".repeat(1001), runsHere: false },
+      { name: "Ledger", runsHere: false, extra: 1 },
+      { name: 7, runsHere: false },
+      { name: "Ledger" },
+      { name: "Ledger", runsHere: "yes" },
+      { name: "Ledger", runsHere: false, ownerUserId: 7 },
+      { name: "Ledger", runsHere: false, description: null },
+    ])
+      expect((await request(HOST, "PUT", `/teams/${t.teamId}/agents/${id}`, bad)).status, JSON.stringify(bad)).toBe(400);
+    expect((await request(HOST, "PUT", `/teams/${t.teamId}/agents/not-a-uuid`, { name: "Ledger", runsHere: false })).status).toBe(400);
+    expect(await w.directory.agents(t.teamId, { id })).toEqual([]);
+    expect((await request(HOST, "PUT", `/teams/${t.teamId}/agents/${id}`, { name: longest, runsHere: false })).status, "100 code points").toBe(201);
+
+    const outsider = await person();
+    const elsewhere = await person((await team()).teamId);
+    for (const owner of [randomUUID(), outsider.id, elsewhere.id, "not-a-uuid"])
+      expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${randomUUID()}`, { name: "Helper", ownerUserId: owner, runsHere: true }), owner).toEqual({ status: 400, body: { error: "Owner not a member" } });
+
+    const other = await team();
+    expect(await request(HOST, "PUT", `/teams/${other.teamId}/agents/${t.ledger}`, { name: "Theirs", runsHere: false }), "another team's id").toEqual({ status: 409, body: { error: "Id taken" } });
+    expect(await request(HOST, "PUT", `/teams/${other.teamId}/agents/${t.clerk.id}`, { name: "Theirs", runsHere: true })).toEqual({ status: 409, body: { error: "Id taken" } });
+    expect((await request(HOST, "DELETE", `/teams/${other.teamId}/agents/${t.ledger}`)).status, "another team's id: nothing to remove there").toBe(204);
+    expect(await w.directory.agents(t.teamId, { id: t.ledger })).toEqual([expect.objectContaining({ name: "Ledger", removedAt: null })]);
+    const coordinator = (await w.coordination.view(t.teamId)).agentId!;
+    expect(await request(HOST, "PUT", `/teams/${t.teamId}/agents/${coordinator}`, { name: "Mine", runsHere: true })).toEqual({ status: 409, body: { error: "Agent is the coordinator" } });
+    expect(await request(HOST, "DELETE", `/teams/${t.teamId}/agents/${coordinator}`)).toEqual({ status: 409, body: { error: "Agent is the coordinator" } });
+    expect(await w.coordination.view(t.teamId)).toMatchObject({ enabled: true, agentId: coordinator });
+
+    expect((await request(HOST, "PUT", `/teams/${randomUUID()}/agents/${randomUUID()}`, { name: "Ledger", runsHere: false })).status).toBe(404);
+    expect((await request(HOST, "DELETE", `/teams/${randomUUID()}/agents/${randomUUID()}`)).status).toBe(404);
+  });
+
+  it("OA1: another team's agent of the host is unknown, and so is a hosted agent", async () => {
+    const t = await team();
+    expect((await request(HOST, "GET", `/teams/${t.teamId}/outside-agents/${t.clerk.id}/hand-overs`)).status, "a hosted agent has no such routes").toBe(404);
+    const other = await team();
+    expect((await request(HOST, "GET", `/teams/${other.teamId}/outside-agents/${t.ledger}/hand-overs`)).status).toBe(404);
+    expect((await request(HOST, "POST", `/teams/${other.teamId}/outside-agents/${t.ledger}/recall`, { query: "invoices" })).status).toBe(404);
+    expect((await w.coordination.roster(other.teamId)).map((a) => a.id)).not.toContain(t.ledger);
+    for (const authorization of [undefined, "Bearer wrong-token-of-the-agent-server", `Bearer ${issuer.token({ sub: randomUUID(), aud: AUDIENCE, email: "x@example.test", email_verified: true, groups: [] })}`]) {
       expect((await request(authorization, "GET", `${t.base}/hand-overs`)).status).toBe(401);
       expect((await request(authorization, "POST", `${t.base}/hand-overs/${randomUUID()}/take`)).status).toBe(401);
       expect((await request(authorization, "POST", `${t.base}/hand-overs/${randomUUID()}/decline`)).status).toBe(401);
       expect((await request(authorization, "POST", `${t.base}/recall`, { query: "invoices" })).status).toBe(401);
     }
-    for (const bad of [{}, { name: "" }, { name: "x".repeat(101) }, { name: "Ledger", description: "x".repeat(1001) }, { name: "Ledger", extra: 1 }, { name: 7 }])
-      expect((await request(HOST, "PUT", `/teams/${t.teamId}/outside-agents/${id}`, bad)).status, JSON.stringify(bad)).toBe(400);
-    expect((await request(HOST, "PUT", `/teams/${t.teamId}/outside-agents/not-a-uuid`, { name: "Ledger" })).status).toBe(400);
-    expect(await request(HOST, "PUT", `/teams/${t.teamId}/outside-agents/${t.clerk.id}`, { name: "Clerk" })).toEqual({ status: 409, body: { error: "Agent runs here" } });
-    expect((await request(HOST, "GET", `/teams/${t.teamId}/outside-agents/${t.clerk.id}/hand-overs`)).status, "a hosted agent has no such routes").toBe(404);
-    expect((await request(HOST, "PUT", `/teams/${randomUUID()}/outside-agents/${id}`, { name: "Ledger" })).status).toBe(404);
-    const other = await team();
-    expect((await request(HOST, "GET", `/teams/${other.teamId}/outside-agents/${t.ledger}/hand-overs`)).status).toBe(404);
-    expect((await request(HOST, "POST", `/teams/${other.teamId}/outside-agents/${t.ledger}/recall`, { query: "invoices" })).status).toBe(404);
-    expect((await w.coordination.roster(other.teamId)).map((a) => a.id)).not.toContain(t.ledger);
   });
 });
 
@@ -151,9 +268,11 @@ describe("the host's agent caller (requirement 0005, OA10)", () => {
 
   it("negative (OA10): the agent caller names, renames or removes no agent and sends no trigger", async () => {
     const t = await team();
-    expect((await request(AGENT_CALLER, "PUT", `/teams/${t.teamId}/outside-agents/${randomUUID()}`, { name: "Ledger" })).status).toBe(401);
-    expect((await request(AGENT_CALLER, "PUT", t.base, { name: "Books" })).status).toBe(401);
-    expect((await request(AGENT_CALLER, "DELETE", t.base)).status).toBe(401);
+    expect((await request(AGENT_CALLER, "PUT", `/teams/${t.teamId}/agents/${randomUUID()}`, { name: "Ledger", runsHere: false })).status).toBe(401);
+    expect((await request(AGENT_CALLER, "PUT", t.named, { name: "Books", runsHere: false })).status).toBe(401);
+    expect((await request(AGENT_CALLER, "DELETE", t.named)).status).toBe(401);
+    expect((await request(AGENT_CALLER, "DELETE", `/teams/${t.teamId}/agents/${t.clerk.id}`)).status).toBe(401);
+    expect(await w.agents.forTeam(t.teamId).findAgent(t.clerk.id)).toMatchObject({ removedAt: null });
     expect((await w.coordination.roster(t.teamId)).filter((a) => a.id === t.ledger).map((a) => a.name)).toEqual(["Ledger"]);
     expect((await request(AGENT_CALLER, "POST", "/triggers", { teamId: t.teamId, agentId: t.clerk.id, event: "task.assigned", reference: randomUUID(), body: "{}" })).status).toBe(401);
   });
@@ -169,7 +288,7 @@ describe("parked hand-overs through the host (requirement 0005, OA3–OA5)", () 
     expect(listed).toEqual({ status: 200, body: { handOvers: [delivery] } });
     const other = await team();
     const otherAgent = randomUUID();
-    expect((await request(HOST, "PUT", `/teams/${t.teamId}/outside-agents/${otherAgent}`, { name: "Other" })).status).toBe(200);
+    expect((await nameOutside(t.teamId, otherAgent, "Other")).status).toBe(201);
     expect((await request(HOST, "GET", `/teams/${t.teamId}/outside-agents/${otherAgent}/hand-overs`)).body).toEqual({ handOvers: [] });
     expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${otherAgent}/hand-overs/${p.handOverId}/take`)).status).toBe(404);
     expect((await request(HOST, "POST", `/teams/${other.teamId}/outside-agents/${other.ledger}/hand-overs/${p.handOverId}/take`)).status).toBe(404);
@@ -193,7 +312,7 @@ describe("parked hand-overs through the host (requirement 0005, OA3–OA5)", () 
     const t = await team();
     const p = await parked(t.teamId, t.clerk, t.ledger, []);
     const stranger = randomUUID();
-    expect((await request(HOST, "PUT", `/teams/${t.teamId}/outside-agents/${stranger}`, { name: "Stranger" })).status).toBe(200);
+    expect((await nameOutside(t.teamId, stranger, "Stranger")).status).toBe(201);
     expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${stranger}/hand-overs/${p.handOverId}/decline`)).status).toBe(404);
     expect(await request(HOST, "POST", `${t.base}/hand-overs/${p.handOverId}/decline`)).toEqual({ status: 204, body: undefined });
     expect((await request(HOST, "POST", `${t.base}/hand-overs/${p.handOverId}/decline`)).status).toBe(404);
@@ -285,21 +404,12 @@ describe("recall as an agent of the host (requirement 0005, OA6)", () => {
       expect((await request(HOST, "POST", `${t.base}/recall`, bad)).status, JSON.stringify(bad)).toBe(400);
     expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${randomUUID()}/recall`, { query: "invoices" })).status).toBe(404);
     expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${t.clerk.id}/recall`, { query: "invoices" })).status, "a hosted agent recalls in its runs").toBe(404);
-    await request(HOST, "DELETE", t.base);
+    await request(HOST, "DELETE", t.named);
     expect((await request(HOST, "POST", `${t.base}/recall`, { query: "invoices" })).status).toBe(404);
   });
 });
 
 describe("the session's people and its parked hand-overs (requirement 0005, OA8, OA9)", () => {
-  /** A person signed in at the issuer, a member of `teamId` with `role` (none: in no team). */
-  async function person(teamId?: string, role: "admin" | "member" = "member") {
-    const subject = randomUUID();
-    const email = `${subject}@example.test`;
-    const token = `Bearer ${issuer.token({ sub: subject, aud: AUDIENCE, email, email_verified: true, groups: [] })}`;
-    const { id } = await w.directory.signIn({ issuer: issuer.url, subject, email });
-    if (teamId) await w.directory.addMember(teamId, id, role);
-    return { token, id };
-  }
   const withdraw = (who: string | undefined, teamId: string, sessionId: string, handOverId: string) => request(who, "POST", `/teams/${teamId}/sessions/${sessionId}/hand-overs/${handOverId}/withdraw`);
   const session = (who: string, teamId: string, sessionId: string) => request(who, "GET", `/teams/${teamId}/sessions/${sessionId}`);
 

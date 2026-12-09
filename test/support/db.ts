@@ -23,6 +23,20 @@ export async function database(): Promise<PGlite> {
   return db;
 }
 
+/** A team in the directory (an agent's row needs one), its id. */
+export async function directoryTeam(db: PGlite, name = "Team"): Promise<string> {
+  const id = randomUUID();
+  await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, $2, now())", [id, name]);
+  return id;
+}
+
+/** A user in the directory (a personal agent's owner), its id. */
+export async function directoryUser(db: PGlite): Promise<string> {
+  const id = randomUUID();
+  await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'https://id.example.test', $2, now())", [id, `subject-${id}`]);
+  return id;
+}
+
 export const sealerFor = (db: PGlite) => createTeamSealer({ store: new PostgresTeamKeyStore(db), wrapper: localKeyWrapper(randomBytes(32)) });
 
 export const T0 = "2026-11-21T12:00:00.000Z";

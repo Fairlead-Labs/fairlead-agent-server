@@ -7,6 +7,9 @@ import { DIRECTORY_MIGRATIONS, migrateDirectory } from "../src/directory/migrati
 
 /** Requirement 0002 (HK11, HK12, HK14): the migrations the server applies at every start, and the host views they add. */
 
+/** The migrations before agents moved to the directory (ADR 0009): the older ones' tests read their own effect on these tables. */
+const BEFORE_DIRECTORY_AGENTS = MIGRATIONS.filter((m) => m.name < "0018");
+
 describe("migrations (requirement 0002)", () => {
   it("HK11: applied once, in order, each recorded in its schema's ledger; a second start applies nothing", async () => {
     const db = new PGlite();
@@ -47,14 +50,20 @@ describe("migrations (requirement 0002)", () => {
     const columns = async (view: string) =>
       (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [SERVER_SCHEMA, view])).rows.map((r) => r.column_name);
     expect(await columns("host_runs")).toEqual(["id", "team_id", "agent_id", "state", "slice_ends_at", "step_id", "session_id", "session_origin"]);
-    expect(await columns("host_agents")).toEqual(["id", "team_id", "owner_user_id", "removed_at"]);
+    expect(await columns("host_agents")).toEqual(["id", "team_id", "coordinator"]);
 
-    const [teamA, teamB, agentA, agentB, owner, session, run, idle, firstStep, lastStep] = ["team-a", "team-b", randomUUID(), randomUUID(), "user-1", randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const [teamA, teamB, agentA, agentB, coordinatorB, owner, session, run, idle, firstStep, lastStep] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const limits = JSON.stringify({ steps: 30, inputTokens: null, runsPerTrigger: 10 });
+    await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 's', now())", [owner]);
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'A', now()), ($2, 'B', now())", [teamA, teamB]);
     await db.query(
-      `INSERT INTO ${SERVER_SCHEMA}.agents (id, team_id, name, owner_user_id, limits, created_at, updated_at, removed_at, version) VALUES
-         ($1, $3, 'Clerk', NULL, $5, now(), now(), NULL, 1), ($2, $4, 'Helper', $6, $5, now(), now(), '2026-11-22T10:00:00Z', 1)`,
-      [agentA, agentB, teamA, teamB, limits, owner],
+      `INSERT INTO directory.agents (id, team_id, name, owner_user_id, created_at, updated_at, removed_at) VALUES
+         ($1, $3, 'Clerk', NULL, now(), now(), NULL), ($2, $4, 'Helper', $5, now(), now(), '2026-11-22T10:00:00Z'), ($6, $4, 'Coordinator', NULL, now(), now(), NULL)`,
+      [agentA, agentB, teamA, teamB, owner, coordinatorB],
+    );
+    await db.query(
+      `INSERT INTO ${SERVER_SCHEMA}.agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $3, 'agent', $5, now(), now(), 1), ($2, $4, 'agent', $5, now(), now(), 1), ($6, $4, 'coordinator', $5, now(), now(), 1)`,
+      [agentA, agentB, teamA, teamB, limits, coordinatorB],
     );
     await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, $4)`, [session, teamA, agentA, "task:p1:t1"]);
     await db.query(
@@ -73,10 +82,14 @@ describe("migrations (requirement 0002)", () => {
       { id: run, team_id: teamA, agent_id: agentA, state: "working", slice_ends_at: new Date("2026-11-23T09:15:00Z"), step_id: lastStep, session_id: session, session_origin: "task:p1:t1" },
       { id: idle, team_id: teamA, agent_id: agentA, state: "completed", slice_ends_at: null, step_id: null, session_id: session, session_origin: "task:p1:t1" },
     ]);
-    expect((await db.query(`SELECT * FROM ${SERVER_SCHEMA}.host_agents ORDER BY team_id`)).rows).toEqual([
-      { id: agentA, team_id: teamA, owner_user_id: null, removed_at: null },
-      { id: agentB, team_id: teamB, owner_user_id: owner, removed_at: new Date("2026-11-22T10:00:00Z") },
-    ]);
+    // Where an agent runs and which is a space's coordinator; whose it is and its removal are the directory's.
+    expect((await db.query(`SELECT * FROM ${SERVER_SCHEMA}.host_agents`)).rows).toEqual(
+      expect.arrayContaining([
+        { id: agentA, team_id: teamA, coordinator: false },
+        { id: agentB, team_id: teamB, coordinator: false },
+        { id: coordinatorB, team_id: teamB, coordinator: true },
+      ]),
+    );
     // Negative: no table of the schema, the ledger included, is readable through the views' grant.
     for (const table of tables) await expect(db.query(`SELECT 1 FROM ${SERVER_SCHEMA}.${table} LIMIT 1`), table).rejects.toThrow(/permission denied/);
     await db.close();
@@ -152,7 +165,7 @@ describe("migrations (requirement 0002)", () => {
          ($2, $3, 'Changed', '{"steps":50,"inputTokens":null,"runsPerTrigger":10}', 5, now(), now(), 1)`,
       [plain, changed, team],
     );
-    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0012").map((m) => m.name));
+    expect(await migrate(db, BEFORE_DIRECTORY_AGENTS, SERVER_SCHEMA)).toEqual(BEFORE_DIRECTORY_AGENTS.filter((m) => m.name >= "0012").map((m) => m.name));
     expect((await db.query(`SELECT name, limits, max_active_sessions FROM ${s}.agents ORDER BY name DESC`)).rows).toEqual([
       { name: "Plain", limits: {}, max_active_sessions: null },
       { name: "Changed", limits: { steps: 50, inputTokens: null }, max_active_sessions: 5 },
@@ -169,7 +182,7 @@ describe("migrations (requirement 0002)", () => {
     await db.query(`INSERT INTO ${s}.agents (id, team_id, name, limits, created_at, updated_at, version) VALUES ($1, $2, 'Clerk', '{}', now(), now(), 1)`, [agent, team]);
     await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, created_at, updated_at, last_activity_at, version) VALUES ($1, $2, $3, 'open', '{}', now(), now(), now(), 1)`, [session, team, agent]);
     await db.query(`INSERT INTO ${s}.triggers (id, team_id, session_id, agent_id, sender, event, reference, received_at) VALUES ($1, $2, $3, $4, 'host', 'e', 'r1', now())`, [randomUUID(), team, session, agent]);
-    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0013").map((m) => m.name));
+    expect(await migrate(db, BEFORE_DIRECTORY_AGENTS, SERVER_SCHEMA)).toEqual(BEFORE_DIRECTORY_AGENTS.filter((m) => m.name >= "0013").map((m) => m.name));
     expect((await db.query(`SELECT origin FROM ${s}.sessions`)).rows).toEqual([{ origin: session }]);
     expect((await db.query(`SELECT origin FROM ${s}.triggers`)).rows).toEqual([{ origin: null }]);
     // Negative: from now on every session names its origin.
@@ -200,7 +213,7 @@ describe("migrations (requirement 0002)", () => {
       await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, tool, at) VALUES ($1, $2, $3, $4, 'tool', $5, now())`, [randomUUID(), team, run, Number(n), tool]);
     }
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 5, 'model', now())`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0015").map((m) => m.name));
+    expect(await migrate(db, BEFORE_DIRECTORY_AGENTS, SERVER_SCHEMA)).toEqual(BEFORE_DIRECTORY_AGENTS.filter((m) => m.name >= "0015").map((m) => m.name));
     expect((await db.query(`SELECT tool, sources FROM ${s}.steps ORDER BY n`)).rows).toEqual([
       { tool: "crm__find", sources: [{ connection: ids["crm"], agent }] },
       { tool: "crm__eu__find", sources: [{ connection: ids["crm__eu"], agent }] },
@@ -232,13 +245,71 @@ describe("migrations (requirement 0002)", () => {
       [run, team, mine, personal],
     );
     await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', '2026-11-21T12:10:00Z')`, [randomUUID(), team, run]);
-    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0009").map((m) => m.name));
+    expect(await migrate(db, BEFORE_DIRECTORY_AGENTS, SERVER_SCHEMA)).toEqual(BEFORE_DIRECTORY_AGENTS.filter((m) => m.name >= "0009").map((m) => m.name));
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents' AND column_name = 'ask_owners'", [s])).rows).toEqual([]);
     expect((await db.query<{ created_at: Date }>(`SELECT created_at FROM ${s}.runs`)).rows[0]!.created_at.toISOString()).toBe("2026-11-21T12:10:00.000Z");
     expect((await db.query(`SELECT id, owner_user_ids, version FROM ${s}.sessions ORDER BY id = $1 DESC`, [mine])).rows).toEqual([
       { id: mine, owner_user_ids: [owner], version: 2 },
       { id: theirs, owner_user_ids: [other], version: 1 },
     ]);
+    await db.close();
+  });
+
+  it("DA1: agents move to the directory: both kinds copied (a long description shortened, an owner the directory does not know leaving it removed), their own columns gone, a row of a team the directory lacks deleted with its session; `host_agents` keeps its grant", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, BEFORE_DIRECTORY_AGENTS, SERVER_SCHEMA);
+    const s = SERVER_SCHEMA;
+    const id = () => randomUUID();
+    const [team, owner, clerk, helper, orphanOwned, removed, coordinator, stray, straySession, kept] = [id(), id(), id(), id(), id(), id(), id(), id(), id(), id()];
+    await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 's', now())", [owner]);
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Finance', now())", [team]);
+    const insert = (id: string, teamId: string, name: string, more: { owner?: string; kind?: string; description?: string; removedAt?: string } = {}) =>
+      db.query(
+        `INSERT INTO ${s}.agents (id, team_id, kind, name, description, owner_user_id, limits, created_at, updated_at, removed_at, version) VALUES ($1, $2, $3, $4, $5, $6, '{}', '2026-11-20T09:00:00Z', '2026-11-21T09:00:00Z', $7, 1)`,
+        [id, teamId, more.kind ?? "agent", name, more.description ?? "", more.owner ?? null, more.removedAt ?? null],
+      );
+    await insert(clerk, team, "Clerk", { description: "é".repeat(1200) });
+    await insert(helper, team, "Helper", { owner });
+    await insert(orphanOwned, team, "Gone", { owner: "user-not-in-the-directory" });
+    await insert(removed, team, "Old", { removedAt: "2026-11-21T10:00:00Z" });
+    await insert(coordinator, team, "Coordinator", { kind: "coordinator" });
+    await insert(stray, randomUUID(), "Stray");
+    await insert(randomUUID(), "team-x", "Not a uuid");
+    for (const [id, agent] of [[straySession, stray], [kept, clerk]] as const)
+      await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, origin, created_at, updated_at, last_activity_at, version) SELECT $1, team_id, id, 'open', '{}', $3, now(), now(), now(), 1 FROM ${s}.agents WHERE id = $2`, [id, agent, `task:${id}`]);
+    await db.exec(`CREATE ROLE host NOSUPERUSER; GRANT USAGE ON SCHEMA ${s} TO host; GRANT SELECT ON ${s}.host_agents TO host`);
+
+    expect(await migrateDatabase(db)).toEqual(["0018-agents-in-directory"]);
+    const directory = (await db.query<{ id: string; name: string; description: string; owner_user_id: string | null; removed_at: Date | null }>("SELECT id, name, description, owner_user_id, removed_at FROM directory.agents")).rows;
+    const of = (id: string) => directory.find((row) => row.id === id);
+    expect(directory.map((row) => row.id).sort()).toEqual([clerk, helper, orphanOwned, removed, coordinator].sort());
+    expect(of(clerk)).toEqual({ id: clerk, name: "Clerk", description: "é".repeat(1000), owner_user_id: null, removed_at: null });
+    expect(of(helper)).toMatchObject({ owner_user_id: owner, removed_at: null });
+    expect(of(orphanOwned)!.removed_at, "an owner the directory does not know: removed").not.toBeNull();
+    expect(of(orphanOwned)!.owner_user_id).toBeNull();
+    expect(of(removed)!.removed_at).toEqual(new Date("2026-11-21T10:00:00Z"));
+    expect(of(coordinator)).toMatchObject({ name: "Coordinator", owner_user_id: null });
+    expect((await db.query<{ id: string }>(`SELECT id FROM ${s}.agents`)).rows.map((r) => r.id).sort()).toEqual([clerk, helper, orphanOwned, removed, coordinator].sort());
+    expect((await db.query<{ id: string }>(`SELECT id FROM ${s}.sessions`)).rows.map((r) => r.id), "the stray agent's session went with it").toEqual([kept]);
+    const columns = (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'agents'", [s])).rows.map((r) => r.column_name);
+    for (const gone of ["name", "description", "owner_user_id", "removed_at"]) expect(columns, gone).not.toContain(gone);
+
+    // Negative: this server's row names a directory agent of its own team only.
+    const elsewhere = randomUUID();
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Other', now())", [elsewhere]);
+    const theirs = randomUUID();
+    await db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'Theirs', now(), now())", [theirs, elsewhere]);
+    const own = (id: string, teamId: string) => db.query(`INSERT INTO ${s}.agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $2, 'agent', '{}', now(), now(), 1)`, [id, teamId]);
+    await expect(own(theirs, team), "another team's directory agent").rejects.toMatchObject({ code: "23503" });
+    await expect(own(randomUUID(), team), "none in the directory").rejects.toMatchObject({ code: "23503" });
+    await expect(own(randomUUID(), "team-x"), "a team id that is no uuid").rejects.toBeTruthy();
+    await expect(db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, $3, now(), now())", [randomUUID(), team, "x".repeat(101)]), "a name of 101 code points").rejects.toMatchObject({ code: "23514" });
+    await expect(db.query("INSERT INTO directory.agents (id, team_id, name, description, created_at, updated_at) VALUES ($1, $2, 'Long', $3, now(), now())", [randomUUID(), team, "x".repeat(1001)])).rejects.toMatchObject({ code: "23514" });
+
+    await db.exec("SET ROLE host");
+    expect((await db.query(`SELECT * FROM ${s}.host_agents WHERE id = $1`, [coordinator])).rows, "the grant kept").toEqual([{ id: coordinator, team_id: team, coordinator: true }]);
+    await expect(db.query("SELECT 1 FROM directory.agents"), "the directory's grants are the installation's").rejects.toThrow(/permission denied/);
     await db.close();
   });
 });

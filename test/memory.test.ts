@@ -929,7 +929,7 @@ describe("the memory's bounds and races (requirement 0005, ME1, ME3)", () => {
       for (let i = 0; i < 200 && asked().length < n; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
       await new Promise((resolve) => setTimeout(resolve, 50));
     };
-    const directory = { allTeams: async () => (await w.directory.allTeams()).filter((team) => teams.some((t) => t.teamId === team.id)), roleOf: w.directory.roleOf.bind(w.directory), retentionDays: w.directory.retentionDays.bind(w.directory) };
+    const directory = { allTeams: async () => (await w.directory.allTeams()).filter((team) => teams.some((t) => t.teamId === team.id)), roleOf: w.directory.roleOf.bind(w.directory), retentionDays: w.directory.retentionDays.bind(w.directory), purgeRemovedAgents: w.directory.purgeRemovedAgents.bind(w.directory) };
     const scheduler = createScheduler({ store: w.store, agents: w.agents, directory, runner: w.runner, memory: w.memory, now: () => w.at, onError: (error) => { throw error; } });
     const first = await scheduler.tick();
     await until(PROPOSALS_IN_ALL);

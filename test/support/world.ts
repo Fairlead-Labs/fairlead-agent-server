@@ -23,6 +23,7 @@ import { PostgresCreditStore } from "../../src/credit.js";
 import { PostgresSessionSettingsStore } from "../../src/session-settings.js";
 import { startFakeAnthropic, startFakeMcp, startFakeSourceCheck, type FakeAnthropic, type FakeMcp, type FakeSourceCheck, type FakeTool } from "../../src/testing/index.js";
 import { createHostSourceCheck, createMemory, PostgresMemoryStore, type Memory } from "../../src/memory.js";
+import { emptyGoneTeams } from "../../src/deletion.js";
 import { database, newAgent, newProfile, sealerFor } from "./db.js";
 
 /**
@@ -123,7 +124,7 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
   world.work = createWork({ store: world.store, agents: world.agents, directory: world.directory, sealer: world.sealer, notifier, now });
   const check = memory ? (world.sourceCheck = await startFakeSourceCheck()) && createHostSourceCheck({ url: world.sourceCheck.url, token: async () => world.sourceCheck.token, timeoutMs: 500 }) : undefined;
   if (check) world.memory = createMemory({ store: new PostgresMemoryStore(db), runs: world.store, connections: world.connections, sealer: world.sealer, check, now, log });
-  world.coordination = createCoordination({ store: new PostgresCoordinationStore(db), runs: world.store, agents: world.agents, connections: world.connections, sealer: world.sealer, work: world.work, notifier, now, ...(check ? { sourceCheck: check } : {}) });
+  world.coordination = createCoordination({ store: new PostgresCoordinationStore(db), runs: world.store, agents: world.agents, directory: world.directory, connections: world.connections, sealer: world.sealer, work: world.work, notifier, now, ...(check ? { sourceCheck: check } : {}) });
   world.runner = createRunner({
     store: world.store,
     agents: world.agents,
@@ -139,7 +140,7 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
     log,
     client: (choice, context) => createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: world.anthropic.url } : choice.target, context),
   });
-  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, ...(check ? { memory: world.memory } : {}), coordination: world.coordination, now, onError: (error) => { throw error; } });
+  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, ...(check ? { memory: world.memory } : {}), coordination: world.coordination, goneTeams: () => emptyGoneTeams(db), now, onError: (error) => { throw error; } });
   world.tick = async () => {
     await Promise.all(await world.scheduler.tick());
   };

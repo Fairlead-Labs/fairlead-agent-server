@@ -2,7 +2,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import { migrateDatabase } from "../src/migrations.js";
-import { createDirectory, DirectoryError, type Directory } from "../src/directory/index.js";
+import { createDirectory, DirectoryError, isAgentDescription, isAgentName, type Directory } from "../src/directory/index.js";
 
 /** Requirement 0003 (D1–D9): the directory on real Postgres semantics (PGlite). */
 
@@ -137,7 +137,7 @@ describe("the directory (requirement 0003)", () => {
 
   it("D9: the tables are in the schema `directory` with its own ledger, and nowhere else", async () => {
     const { rows } = await db.query<{ table_schema: string; table_name: string }>("SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = 'directory' ORDER BY table_name");
-    expect(rows.map((row) => `${row.table_schema}.${row.table_name}`)).toEqual(["directory.invitations", "directory.join_codes", "directory.members", "directory.schema_migrations", "directory.teams", "directory.users"]);
+    expect(rows.map((row) => `${row.table_schema}.${row.table_name}`)).toEqual(["directory.agents", "directory.invitations", "directory.join_codes", "directory.members", "directory.schema_migrations", "directory.teams", "directory.users"]);
     // The directory's columns name no server table: nothing in it refers outside the schema.
     const { rows: refs } = await db.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.referential_constraints r JOIN information_schema.table_constraints t ON t.constraint_name = r.unique_constraint_name WHERE r.constraint_schema = 'directory' AND t.table_schema <> 'directory'",
@@ -158,5 +158,74 @@ describe("the directory (requirement 0003)", () => {
     expect("personalSpace" in directory).toBe(false);
     const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
     expect(rows.map((row) => row.column_name)).toEqual(["created_at", "id", "name", "retention_days"]);
+  });
+
+  /** An agent's directory row, as this server's agent store writes it. */
+  const agent = async (teamId: string, name: string, more: { owner?: string; removedAt?: Date; at?: Date } = {}) => {
+    const id = randomUUID();
+    await db.query("INSERT INTO directory.agents (id, team_id, name, owner_user_id, created_at, updated_at, removed_at) VALUES ($1, $2, $3, $4, $5, $5, $6)", [id, teamId, name, more.owner ?? null, more.at ?? at, more.removedAt ?? null]);
+    return id;
+  };
+
+  it("DA2: one read of a team's agents: live ones oldest first, removed ones when asked, one by id, a person's own by owner, the team's without one", async () => {
+    at = new Date("2026-11-16T12:00:00.000Z");
+    const ada = await user();
+    const team = await directory.createTeam(ada.id, "Finance");
+    const clerk = await agent(team.id, "Clerk", { at: new Date("2026-11-16T09:00:00.000Z") });
+    const helper = await agent(team.id, "Helper", { owner: ada.id, at: new Date("2026-11-16T10:00:00.000Z") });
+    const old = await agent(team.id, "Old", { removedAt: at, at: new Date("2026-11-16T11:00:00.000Z") });
+    const ids = async (query?: Parameters<Directory["agents"]>[1]) => (await directory.agents(team.id, query)).map((a) => a.id);
+    expect(await ids()).toEqual([clerk, helper]);
+    expect(await ids({ removed: true })).toEqual([clerk, helper, old]);
+    expect(await ids({ ownerUserId: ada.id })).toEqual([helper]);
+    expect(await ids({ ownerUserId: null })).toEqual([clerk]);
+    expect(await directory.agents(team.id, { id: helper })).toEqual([
+      { id: helper, teamId: team.id, name: "Helper", description: "", ownerUserId: ada.id, createdAt: "2026-11-16T10:00:00.000Z", updatedAt: "2026-11-16T10:00:00.000Z", removedAt: null },
+    ]);
+    expect(await ids({ id: old })).toEqual([]);
+    expect(await ids({ id: old, removed: true })).toEqual([old]);
+  });
+
+  it("negative (DA2): another team's id finds none of its agents, whatever agent or owner is named; ids that cannot be one find nothing", async () => {
+    const ada = await user();
+    const [mine, theirs] = [await directory.createTeam(ada.id, "Mine"), await directory.createTeam(ada.id, "Theirs")];
+    const helper = await agent(theirs.id, "Helper", { owner: ada.id });
+    const clerk = await agent(theirs.id, "Clerk");
+    expect(await directory.agents(mine.id)).toEqual([]);
+    expect(await directory.agents(mine.id, { id: helper, removed: true })).toEqual([]);
+    expect(await directory.agents(mine.id, { id: clerk })).toEqual([]);
+    expect(await directory.agents(mine.id, { ownerUserId: ada.id })).toEqual([]);
+    for (const bad of [{ teamId: "not-a-team" }, { teamId: theirs.id, id: "not-an-agent" }, { teamId: theirs.id, ownerUserId: "not-a-user" }])
+      expect(await directory.agents(bad.teamId, { ...(bad.id ? { id: bad.id } : {}), ...(bad.ownerUserId ? { ownerUserId: bad.ownerUserId } : {}) }), JSON.stringify(bad)).toEqual([]);
+  });
+
+  it("DA3: one validation of an agent for every product: a name of 1 to 100 code points, a description of at most 1,000; a team's removal takes its agents. Negative: 101 code points, an empty name, a long description, an unknown owner or team refused by the table too", async () => {
+    expect([isAgentName("x".repeat(100)), isAgentName(" 🦀 ".repeat(1) + "x".repeat(97)), isAgentDescription("é".repeat(1000)), isAgentDescription("🦀".repeat(1000))]).toEqual([true, true, true, true]);
+    expect([isAgentName("x".repeat(101)), isAgentName("🦀".repeat(101)), isAgentName("  "), isAgentName(7), isAgentDescription("x".repeat(1001)), isAgentDescription(null)]).toEqual([false, false, false, false, false, false]);
+    const ada = await user();
+    const team = await directory.createTeam(ada.id, "Finance");
+    const insert = (name: string, more: { description?: string; owner?: string; teamId?: string } = {}) =>
+      db.query("INSERT INTO directory.agents (id, team_id, name, description, owner_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, now(), now())", [randomUUID(), more.teamId ?? team.id, name, more.description ?? "", more.owner ?? null]);
+    await insert("🦀".repeat(100), { description: "🦀".repeat(1000) });
+    for (const [name, more] of [["🦀".repeat(101), {}], ["", {}], ["Long", { description: "x".repeat(1001) }], ["Owner", { owner: randomUUID() }], ["Team", { teamId: randomUUID() }]] as const)
+      await expect(insert(name, more), name.slice(0, 10)).rejects.toBeTruthy();
+    const clerk = await agent(team.id, "Clerk");
+    await directory.removeTeam(team.id);
+    expect((await db.query("SELECT 1 FROM directory.agents WHERE id = $1", [clerk])).rows).toEqual([]);
+  });
+
+  it("DA4: removed agents are deleted for good once removed before the cutoff, the team's only; live ones and those removed later stay", async () => {
+    at = new Date("2026-11-16T12:00:00.000Z");
+    const ada = await user();
+    const [team, other] = [await directory.createTeam(ada.id, "Finance"), await directory.createTeam(ada.id, "Other")];
+    const live = await agent(team.id, "Live");
+    const early = await agent(team.id, "Early", { removedAt: new Date("2026-10-01T00:00:00.000Z") });
+    const late = await agent(team.id, "Late", { removedAt: new Date("2026-11-15T00:00:00.000Z") });
+    const elsewhere = await agent(other.id, "Elsewhere", { removedAt: new Date("2026-10-01T00:00:00.000Z") });
+    expect(await directory.purgeRemovedAgents(team.id, new Date("2026-11-01T00:00:00.000Z"))).toBe(1);
+    expect((await directory.agents(team.id, { removed: true })).map((a) => a.id).sort()).toEqual([live, late].sort());
+    expect((await directory.agents(other.id, { removed: true })).map((a) => a.id)).toEqual([elsewhere]);
+    expect(early).toBeTruthy();
+    expect(await directory.purgeRemovedAgents("not-a-team", at)).toBe(0);
   });
 });

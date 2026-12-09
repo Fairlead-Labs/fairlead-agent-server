@@ -65,7 +65,7 @@ the API and agents reach only their team's own connections.
 | Part | Portable | Google Cloud |
 | --- | --- | --- |
 | `HOST_MCP_URL`: the host's MCP endpoint, called as the run (`Fairlead-Run-Id`, `Fairlead-Run-Step`) | `HOST_MCP_TOKEN`: a bearer token | `HOST_MCP_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
-| Triggers at `POST /triggers`; with the same credential its agents' parked hand-overs and recall at `/teams/{team}/outside-agents/…` ([requirement 0005](requirements/0005-coordinators-and-memory.md), *The host's routes for its agents*) | `HOST_TOKEN`: the bearer token the host sends | `HOST_ISSUER`, `HOST_AUDIENCE`, `HOST_SUBJECT`: the host sends a token of that issuer for that audience, naming that subject (a Google identity token: `https://accounts.google.com`, this server's URL, the host's service account) |
+| Triggers at `POST /triggers`; with the same credential the agents of its teams at `PUT` / `DELETE /teams/{team}/agents/{agent}` ([requirement 0004](requirements/0004-agents-sessions-connections.md), *Agents a host names*), and its agents' parked hand-overs and recall at `/teams/{team}/outside-agents/…` ([requirement 0005](requirements/0005-coordinators-and-memory.md), *The host's routes for its agents*) | `HOST_TOKEN`: the bearer token the host sends | `HOST_ISSUER`, `HOST_AUDIENCE`, `HOST_SUBJECT`: the host sends a token of that issuer for that audience, naming that subject (a Google identity token: `https://accounts.google.com`, this server's URL, the host's service account) |
 | The host's agent caller: the part of the host serving its agents' tool calls, admitted only to list, take and decline their parked hand-overs and to recall as them ([requirement 0005](requirements/0005-coordinators-and-memory.md), OA10); optional | `HOST_AGENT_CALLER_TOKEN` (with `HOST_TOKEN`): the bearer token it sends | `HOST_AGENT_CALLER_SUBJECT` (with `HOST_ISSUER`, the same `HOST_AUDIENCE`): the subject its tokens name (its service account) |
 | `HOST_WEBHOOK_URL`: told of each new question, each answer and each run that waits or ends (ids and kinds, never a question's text) | `HOST_WEBHOOK_SECRET`: a `whsec_` secret; each delivery is signed by Standard Webhooks | `HOST_WEBHOOK_AUDIENCE`: each delivery carries a Google identity token for that audience |
 | `HOST_SOURCE_CHECK_URL`: asked whether an agent may still read the host's objects a memory entry or a session drew on ([requirement 0005](requirements/0005-coordinators-and-memory.md), *How the memory is built*): `POST { teamId, agentId, sources }`, at most 100 per call, answered `{ readable: boolean[] }`; 10 seconds for the whole check, and any failure counts as no for that call and every later one, and nothing more is asked in that recall (a person's list checks its agents at once, each under its own 10 seconds). Unset, an entry holding the host's sources is never recalled, and the coordinator passes on no answer drawn from another agent's host tools | `HOST_SOURCE_CHECK_TOKEN`: a bearer token | `HOST_SOURCE_CHECK_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
@@ -116,12 +116,16 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 A host sharing the database reads two views in `agent_server`, and nothing
 else of the schema ([ADR 0006](adr/0006-the-host.md) §5). Grant its role
-`USAGE` on the schema and `SELECT` on the views it needs:
+`USAGE` on the schema and `SELECT` on the views it needs, and on
+`directory.agents` `SELECT` and nothing else: this server alone writes the
+agents ([ADR 0009](adr/0009-agents-in-the-directory.md); requirement 0003,
+*Agents*), while the directory's other tables are the host's to write as
+well.
 
 | View | Columns |
 | --- | --- |
 | `host_runs` | `id`, `team_id`, `agent_id`, `state`, `slice_ends_at` (null while the run holds no slice), `step_id` (its latest step, the one a call in progress names), `session_id`, `session_origin` (the session's origin, which a host may store with what the run creates); a coordinator's runs are not listed |
-| `host_agents` | `id`, `team_id`, `owner_user_id` (null for a team agent), `removed_at`; a space's coordinator is not listed |
+| `host_agents` | `id`, `team_id`, `coordinator` (true for a space's coordinator, which a host shows nowhere): the agents this server runs. An agent's name, description, owner and removal are in `directory.agents` |
 
 A host that boots the server in its own tests imports `createServer` from
 the package export `./server`: the API and the runner wired as the entry

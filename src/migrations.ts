@@ -656,26 +656,13 @@ const NO_PERSONAL_SPACES: readonly string[] = [
 ];
 
 /**
- * Agents of the host (requirement 0005, *Agents of the host*): agents that
- * run at the host, not here, as the host names them (an id, a name, a
- * description), per team; a hand-over the coordinator passes to one is
- * parked under it until a time, and remembers the agents that did not take
- * it. A parked hand-over may be `withdrawn` (its handing run ended, or the
- * session's people withdrew it), the latter recorded as the session's
- * activity.
+ * Agents of the host (requirement 0005, *Agents of the host*): a hand-over
+ * the coordinator passes to an agent that runs at the host is parked under
+ * it until a time, and remembers the agents that did not take it. A parked
+ * hand-over may be `withdrawn` (its handing run ended, or the session's
+ * people withdrew it), the latter recorded as the session's activity.
  */
 const OUTSIDE_AGENTS = [
-  `CREATE TABLE outside_agents (
-        id          uuid NOT NULL,
-        team_id     text NOT NULL,
-        name        text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
-        description text NOT NULL DEFAULT '' CHECK (char_length(description) <= 1000),
-        created_at  timestamptz NOT NULL,
-        updated_at  timestamptz NOT NULL,
-        removed_at  timestamptz,
-        PRIMARY KEY (team_id, id)
-      )`,
-  ...rls("outside_agents"),
   `ALTER TABLE hand_overs ADD COLUMN parked_agent_id uuid`,
   `ALTER TABLE hand_overs ADD COLUMN parked_until timestamptz`,
   `ALTER TABLE hand_overs ADD COLUMN not_taken_by uuid[] NOT NULL DEFAULT '{}'`,
@@ -685,6 +672,67 @@ const OUTSIDE_AGENTS = [
   `ALTER TABLE hand_overs ADD CONSTRAINT hand_overs_outcome_check CHECK (outcome IN ('joined', 'started', 'answered', 'declined', 'withdrawn'))`,
   `ALTER TABLE session_activity DROP CONSTRAINT session_activity_kind_check`,
   `ALTER TABLE session_activity ADD CONSTRAINT session_activity_kind_check CHECK (kind IN ('started', 'message', 'answered', 'stopped', 'closed', 'owners', 'approval', 'host-action', 'withdrawn'))`,
+];
+
+/** The server's team tables whose rows need no other row of the team (every other row hangs on one of them): what `gone_teams()` reads. */
+const ANCHOR_TABLES = [
+  "team_keys", "profiles", "agents", "connections", "usage", "instance_usage", "credit", "credit_grants", "credit_caps", "credit_months", "credit_reserves",
+  "team_session_settings", "coordination_records", "memory_entries",
+];
+
+/** A foreign key made to cascade: a session goes with its agent, what hangs on a session with it. */
+const cascade = (table: string, constraint: string, columns: string, target: string) =>
+  `ALTER TABLE ${table} DROP CONSTRAINT ${constraint}, ADD CONSTRAINT ${constraint} FOREIGN KEY (${columns}) REFERENCES ${target} ON DELETE CASCADE`;
+
+/**
+ * Agents in the directory (ADR 0009): an agent's name, description, owner
+ * and removal live in `directory.agents`, read from there, never copied;
+ * this server's `agents` row (both kinds) keeps only what is its own, under
+ * a foreign key to the directory's row of the same team, and goes with it,
+ * its sessions and what hangs on them too (a team deleted in the directory,
+ * a removed agent after the team's retention). The rows are copied (a name
+ * or description over the limits shortened; an owner the directory does
+ * not know leaves the agent removed); a row of a team the directory does not
+ * have goes. `host_agents` keeps its grants and says where an agent runs
+ * and which is a space's coordinator, nothing more. `gone_teams()` names the
+ * teams the server holds rows of that the directory no longer has, across
+ * row-level security, as their ids only.
+ */
+const AGENTS_IN_DIRECTORY = [
+  cascade("sessions", "sessions_team_id_agent_id_fkey", "team_id, agent_id", "agents (team_id, id)"),
+  cascade("agent_credentials", "agent_credentials_team_id_agent_id_fkey", "team_id, agent_id", "agents (team_id, id)"),
+  cascade("coordinators", "coordinators_team_id_agent_id_fkey", "team_id, agent_id", "agents (team_id, id)"),
+  ...["runs", "triggers", "questions", "session_activity", "hand_overs", "memory_proposals"].map((table) => cascade(table, `${table}_team_id_session_id_fkey`, "team_id, session_id", "sessions (team_id, id)")),
+  cascade("questions", "questions_run_id_fkey", "run_id", "runs (id)"),
+  `INSERT INTO directory.agents (id, team_id, name, description, owner_user_id, created_at, updated_at, removed_at)
+     SELECT a.id, t.id, left(a.name, 100), left(a.description, 1000), u.id, a.created_at, a.updated_at,
+            CASE WHEN a.owner_user_id IS NOT NULL AND u.id IS NULL THEN coalesce(a.removed_at, now()) ELSE a.removed_at END
+       FROM agents a
+       JOIN directory.teams t ON t.id::text = a.team_id
+       LEFT JOIN directory.users u ON u.id::text = a.owner_user_id
+     ON CONFLICT (id) DO NOTHING`,
+  `DELETE FROM agents a WHERE NOT EXISTS (SELECT 1 FROM directory.agents d WHERE d.id = a.id AND d.team_id::text = a.team_id)`,
+  // The view's grants (the installation's, to a host's role) are kept: read before it is dropped, given again after.
+  `DO $$
+   DECLARE
+     grants text[];
+     statement text;
+   BEGIN
+     SELECT array_agg(format('GRANT %s ON host_agents TO %s', a.privilege_type, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(r.rolname) END))
+       INTO grants
+       FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+      WHERE c.oid = 'host_agents'::regclass AND a.grantee <> c.relowner;
+     DROP VIEW host_agents;
+     CREATE VIEW host_agents AS SELECT id, team_id, kind = 'coordinator' AS coordinator FROM agents;
+     FOREACH statement IN ARRAY coalesce(grants, '{}') LOOP EXECUTE statement; END LOOP;
+   END $$`,
+  `ALTER TABLE agents DROP COLUMN name, DROP COLUMN description, DROP COLUMN owner_user_id, DROP COLUMN removed_at`,
+  `ALTER TABLE agents ADD COLUMN team_uuid uuid GENERATED ALWAYS AS (team_id::uuid) STORED`,
+  `ALTER TABLE agents ADD CONSTRAINT agents_directory FOREIGN KEY (team_uuid, id) REFERENCES directory.agents (team_id, id) ON DELETE CASCADE`,
+  `CREATE FUNCTION gone_teams() RETURNS SETOF text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = ${SERVER_SCHEMA}, pg_temp AS $$
+     ${ANCHOR_TABLES.map((table) => `SELECT team_id FROM ${table}`).join(" UNION ")}
+     EXCEPT SELECT id::text FROM directory.teams
+   $$`,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -705,6 +753,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0015-memory", statements: MEMORY },
   { name: "0016-no-personal-spaces", statements: NO_PERSONAL_SPACES },
   { name: "0017-outside-agents", statements: OUTSIDE_AGENTS },
+  { name: "0018-agents-in-directory", statements: AGENTS_IN_DIRECTORY },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

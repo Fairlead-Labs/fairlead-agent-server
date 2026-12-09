@@ -400,9 +400,9 @@ class PostgresTeamMemory implements TeamMemoryStore {
   async endedWithoutProposal(since: string, staleBefore: string, limit: number) {
     const { rows } = await this.tx((tx) =>
       tx.query<{ id: string }>(
-        `SELECT s.id FROM sessions s JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
+        `SELECT s.id FROM sessions s JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id JOIN directory.agents d ON d.id = s.agent_id
           WHERE s.team_id = $1 AND s.state = 'closed' AND s.closed_at >= $2 AND a.kind = 'agent' AND NOT a.paused
-            AND (a.owner_user_id IS NULL OR EXISTS (SELECT 1 FROM directory.members m WHERE m.team_id::text = a.team_id AND m.user_id::text = a.owner_user_id))
+            AND (d.owner_user_id IS NULL OR EXISTS (SELECT 1 FROM directory.members m WHERE m.team_id = d.team_id AND m.user_id = d.owner_user_id))
             AND NOT EXISTS (SELECT 1 FROM memory_proposals p WHERE p.team_id = s.team_id AND p.session_id = s.id AND NOT ${INTERRUPTED("p", "$4")})
           ORDER BY s.closed_at, s.id LIMIT $3`,
         [this.teamId, since, limit, staleBefore],

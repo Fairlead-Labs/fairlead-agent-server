@@ -57,10 +57,14 @@ scheduler in the same process.
   so a cut-off write is a runner question).
 - **A host on the same database** reads the run in the view
   `agent_server.host_runs` instead: `id`, `team_id`, `agent_id`, `state`,
-  `slice_ends_at`, `step_id` (the run's latest step), `session_id`, `session_origin` (an identifier, never content), no content; and an
-  agent in `agent_server.host_agents`: `id`, `team_id`, `owner_user_id`,
-  `removed_at` ([ADR 0006](../adr/0006-the-host.md) §5). The installation
-  grants its role those views alone.
+  `slice_ends_at`, `step_id` (the run's latest step), `session_id`, `session_origin` (an identifier, never content), no content; and the
+  agents this server runs in `agent_server.host_agents`: `id`, `team_id`,
+  `coordinator` (true for a space's coordinator, which a host shows
+  nowhere) ([ADR 0006](../adr/0006-the-host.md) §5, [ADR 0009](../adr/0009-agents-in-the-directory.md)).
+  An agent's name, owner and removal are in `directory.agents`
+  ([requirement 0003](0003-directory.md), *Agents*). The installation
+  grants its role those views and `SELECT` on the directory's agents, on
+  this server's schema nothing else.
 - **What a compromised server holds.** It can act as the agents of the runs
   it works right now at the host, within their grants and slices, and as
   any agent at a team's own connection, within that agent's credential.
@@ -76,8 +80,9 @@ scheduler in the same process.
   token of a configured OIDC issuer for a configured audience and subject,
   or a configured bearer token (`HOST_ISSUER`, `HOST_AUDIENCE`,
   `HOST_SUBJECT`, or `HOST_TOKEN`). With the same credential it keeps a
-  team's credit ([requirement 0006](0006-instance-models-and-credit.md))
-  and speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
+  team's credit ([requirement 0006](0006-instance-models-and-credit.md)),
+  names every agent of a team ([requirement 0004](0004-agents-sessions-connections.md),
+  *Agents a host names*) and speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
   *Agents of the host*); it may do nothing else through the API.
 - **The host webhook.** Where one is configured (`HOST_WEBHOOK_URL`), the
   server tells it of each new question, each answer and each run that
@@ -115,7 +120,7 @@ work sent twice is done once, and one failing run does not stop the rest.
 | HK11 | The database is migrated at the start, each migration once and recorded; the server starts with no host at all. Negative: a migration changed after it was applied, an unknown one or a failing one stops it and changes nothing; a database that cannot be reached stops the start, its URL never echoed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK12 | The server's tables and ledger are in the schema `agent_server`, the directory's in `directory`, each connection finding the server's own. Negative: another product's tables in `public`, `agents` and `schema_migrations` among them, are neither read nor changed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK13 | `CORS_ORIGINS`' origins get their preflights answered and their calls' `Access-Control-Allow-Origin`, on the agents' API and the directory's. Negative: another origin, or any while none is configured, gets no CORS header; a value that is not https (http only on loopback), has a path, a query or an empty entry, or is not a URL stops the start, never echoed | `test/server/api.test.ts`, `test/server/startup-config.test.ts` |
-| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team, owner, removed; read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
+| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
 | HK7 | A team's first seal makes its key, wrapped under an AAD naming team and key; later seals and other processes reuse it; two first seals at once store one key. Negative: a value opens only for its team and purpose, untouched, under its key; a wrapped key moved to another team's row does not unwrap; a refusing key service leaves nothing stored or sealed | `test/keys.test.ts`, `test/server/startup-config.test.ts` |
 | HK8 | `KeyWrapper` is the only thing the sealer knows of a key service; Cloud KMS is one adapter | `test/keys.test.ts` |
