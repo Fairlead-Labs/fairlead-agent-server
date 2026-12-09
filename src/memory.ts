@@ -50,11 +50,10 @@ export async function heldConnections(connections: ConnectionStore, teamId: stri
 }
 
 /**
- * What a trigger contributes to its session's sources. A host's trigger:
- * the sources it names on `POST /triggers`, else (none, or an empty list)
- * it is bound to the agent as `@trigger`. A hand-over's: what it carries,
- * an empty list included (what it came from is known to hold no source);
- * none known, `@trigger`.
+ * What a trigger contributes to its session's sources: a list as given,
+ * whoever sent it (a host's on `POST /triggers`, a hand-over's), an empty
+ * one known to hold no source (an approval's decision, a hand-over from
+ * nothing); none given, it is bound to the agent as `@trigger`.
  */
 export function triggerSources(trigger: Pick<Trigger, "sender" | "sources">, agentId: string): Source[] {
   // A choice that may change, kept to this one branch: what a person tells a team's agent is the team's, so a person's message is no source; an entry from it alone has none and is readable by every agent of the space.
