@@ -1412,6 +1412,31 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(w.logs.join("\n")).not.toContain(CANARY);
   });
 
+  it("negative (ME1): a proposal call whose charge fails gives its reserve back", async () => {
+    const { teamId, agent } = await w.team({ name: "Clerk" });
+    const model = await w.instanceModels.create({ name: "Claude Sonnet", provider: "claude-api", model: MODEL, keyName: "anthropic", region: null, project: null, effort: null, cacheWindow: "5m" }, { input: 2_760_000, cacheRead: 276_000, cacheWrite: 3_450_000, output: 13_800_000 }, w.at.toISOString());
+    const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
+    const team = w.agents.forTeam(teamId);
+    await team.insertProfile(profile);
+    await team.updateAgent(agent.id, (await team.findAgent(agent.id))!.version, { profileId: profile.id });
+    await w.credit.forTeam(teamId).setOverride(100_000_000, w.at);
+    const sessionId = await closedWithSummary(teamId, agent.id);
+    // A real failing statement: the database refuses this space's charges.
+    await w.db.exec(`RESET ROLE; CREATE FUNCTION agent_server.refuse_charge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF NEW.team_id = '${teamId}' AND NEW.spent_micros > OLD.spent_micros THEN RAISE EXCEPTION 'charges refused in this test'; END IF; RETURN NEW; END $$;
+      CREATE TRIGGER refuse_charge BEFORE UPDATE ON agent_server.credit_months FOR EACH ROW EXECUTE FUNCTION agent_server.refuse_charge(); SET ROLE app;`);
+    try {
+      plan("memory", say(JSON.stringify({ lines: [{ op: "add", text: "ACME's invoices are booked weekly" }] })));
+      await expect(w.tick()).rejects.toThrow("charges refused in this test");
+      expect(requestsOf("memory")).toHaveLength(1);
+      expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: null });
+      const reserves = await inTeam(w.db, teamId, (tx) => tx.query("SELECT id FROM credit_reserves"));
+      expect(reserves.rows).toEqual([]);
+    } finally {
+      await w.db.exec("RESET ROLE; DROP TRIGGER refuse_charge ON agent_server.credit_months; DROP FUNCTION agent_server.refuse_charge(); SET ROLE app;");
+    }
+  });
+
   it("negative (ME1): a personal agent whose owner left the space is held like a paused one: its closed session takes no claim; back in the space, the proposal is made", async () => {
     const { teamId, agent, member } = await w.team({ name: "Clerk" });
     const mine = newAgent(teamId, { name: "Scribe", profileId: agent.profileId, ownerUserId: member });
