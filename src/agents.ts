@@ -6,8 +6,7 @@ import { SESSION_SETTINGS } from "./session-settings.js";
 
 /**
  * A space's agents and model profiles (requirements 0001 and 0004): each
- * agent lives in exactly one space (a team, or a user's personal space)
- * and works only there. A team agent has no owner and uses the team's
+ * agent lives in exactly one team and works only there. A team agent has no owner and uses the team's
  * profiles; a personal agent has its user as owner and uses the team's
  * profiles too. A profile is only ever found in its own team, so an agent
  * never names another team's. Per team, under row-level security.

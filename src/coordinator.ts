@@ -1018,7 +1018,7 @@ export type Coordination = ReturnType<typeof createCoordination>;
 export function coordinatorPrompt({ teamName, now, roster, loopHours }: { teamName: string | null; now: Date; roster: Awaited<ReturnType<Coordination["roster"]>>; loopHours: number }): string[] {
   return [
     [
-      teamName === null ? "You are the coordinator of a personal space." : `You are the coordinator of the team ${teamName}.`,
+      teamName === null ? "You are the coordinator of a team." : `You are the coordinator of the team ${teamName}.`,
       `Now is ${now.toISOString()}.`,
       "You hold no grant at any service and act at none. The space's agents hand work over to you with hand_over: what they need, why, and references (a connection and an object's id) to what they read. Answer each hand-over exactly once, by its handOverId:",
       "- delegate: to a team agent holding the connections its references name (agentId), or into an open session (sessionId). The server joins an open item with the same references by itself, refuses the agent that handed it over, and refuses a hand-back to an agent that held the item within the last " +

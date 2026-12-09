@@ -26,8 +26,6 @@ export interface DirectoryUser {
 export interface DirectoryTeam {
   id: string;
   name: string;
-  /** `personal`: a user's personal space, a team of one that nobody joins (requirement 0004, *Spaces and agents*). */
-  kind: "team" | "personal";
   createdAt: string;
 }
 export interface DirectoryMember {
@@ -62,13 +60,11 @@ export class DirectoryError extends Error {
 export interface Directory {
   /** The user of this issuer and subject, made at first sight. `email` only when the token verified it; a deleted user's row is answered unchanged. */
   signIn(identity: { issuer: string; subject: string; email: string | null }): Promise<DirectoryUser>;
-  /** Marks the account deleted (its row kept, made when unknown, its email cleared); a second time keeps the first time. Answers the user and their personal space's id, if any. */
-  markDeleted(identity: { issuer: string; subject: string }): Promise<{ userId: string; personalSpaceId: string | null }>;
+  /** Marks the account deleted (its row kept, made when unknown, its email cleared); a second time keeps the first time. Answers the user. */
+  markDeleted(identity: { issuer: string; subject: string }): Promise<{ userId: string }>;
   /** The team's retention in days (null: none set; the server's records then keep 30). */
   retentionDays(teamId: string): Promise<number | null>;
   createTeam(userId: string, name: string): Promise<DirectoryTeam>;
-  /** The user's personal space, made at its first use with the user its one member (an admin). */
-  personalSpace(userId: string): Promise<DirectoryTeam>;
   renameTeam(teamId: string, name: string): Promise<void>;
   removeTeam(teamId: string): Promise<void>;
   teamsOf(userId: string): Promise<(DirectoryTeam & { role: TeamRole })[]>;
@@ -113,12 +109,7 @@ const found = (rows: unknown[]) => {
 
 export function createDirectory(db: TransactionalSqlDatabase, { now = () => new Date() }: { now?: () => Date } = {}): Directory {
   /** The team's row locked for the transaction, so two changes to its admins cannot both pass the last-admin check. */
-  /** Also refuses a personal space, whose one member never changes. */
-  const lockTeam = async (tx: SqlDatabase, teamId: string) => {
-    const { rows } = await tx.query<{ kind: string }>("SELECT kind FROM directory.teams WHERE id = $1 FOR UPDATE", [teamId]);
-    found(rows);
-    if (rows[0]!.kind === "personal") throw new DirectoryError("invalid");
-  };
+  const lockTeam = async (tx: SqlDatabase, teamId: string) => found((await tx.query("SELECT id FROM directory.teams WHERE id = $1 FOR UPDATE", [teamId])).rows);
   const insertMember = (tx: SqlDatabase, teamId: string, userId: string, role: TeamRole) =>
     tx.query("INSERT INTO directory.members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4) ON CONFLICT (team_id, user_id) DO NOTHING", [teamId, userId, role, now()]);
   /** Refuses when `userId` is the team's only admin; answers its role. */
@@ -144,15 +135,13 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
 
     async markDeleted({ issuer, subject }) {
       if (!issuer || !subject) throw new DirectoryError("invalid");
-      const { rows } = await db.query<{ id: string; space: string | null }>(
-        `WITH marked AS (
-           INSERT INTO directory.users (id, issuer, subject, email, created_at, deleted_at) VALUES ($1, $2, $3, NULL, $4, $4)
-           ON CONFLICT (issuer, subject) DO UPDATE SET email = NULL, deleted_at = coalesce(directory.users.deleted_at, EXCLUDED.deleted_at)
-           RETURNING id)
-         SELECT m.id, t.id AS space FROM marked m LEFT JOIN directory.teams t ON t.personal_user_id = m.id`,
+      const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO directory.users (id, issuer, subject, email, created_at, deleted_at) VALUES ($1, $2, $3, NULL, $4, $4)
+         ON CONFLICT (issuer, subject) DO UPDATE SET email = NULL, deleted_at = coalesce(directory.users.deleted_at, EXCLUDED.deleted_at)
+         RETURNING id`,
         [randomUUID(), issuer, subject, now()],
       );
-      return { userId: rows[0]!.id, personalSpaceId: rows[0]!.space };
+      return { userId: rows[0]!.id };
     },
 
     async retentionDays(teamId) {
@@ -163,23 +152,11 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
 
     async createTeam(userId, name) {
       known(userId);
-      const team = { id: randomUUID(), name: teamName(name), kind: "team" as const, createdAt: iso(now()) };
+      const team = { id: randomUUID(), name: teamName(name), createdAt: iso(now()) };
       return db.transaction(async (tx) => {
         await tx.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, $2, $3)", [team.id, team.name, team.createdAt]);
         await insertMember(tx, team.id, userId, "admin");
         return team;
-      });
-    },
-
-    async personalSpace(userId) {
-      known(userId);
-      return db.transaction(async (tx) => {
-        found((await tx.query("SELECT id FROM directory.users WHERE id = $1", [userId])).rows);
-        const id = randomUUID();
-        const made = await tx.query("INSERT INTO directory.teams (id, name, kind, personal_user_id, created_at) VALUES ($1, 'Personal', 'personal', $2, $3) ON CONFLICT (personal_user_id) DO NOTHING RETURNING id", [id, userId, now()]);
-        if (made.rows.length === 1) await tx.query("INSERT INTO directory.members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'admin', $3)", [id, userId, now()]);
-        const { rows } = await tx.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM directory.teams WHERE personal_user_id = $1", [userId]);
-        return { id: rows[0]!.id, name: rows[0]!.name, kind: "personal" as const, createdAt: iso(rows[0]!.created_at) };
       });
     },
 
@@ -195,22 +172,22 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
 
     async teamsOf(userId) {
       known(userId);
-      const { rows } = await db.query<{ id: string; name: string; kind: DirectoryTeam["kind"]; created_at: Date; role: TeamRole }>(
-        "SELECT t.id, t.name, t.kind, t.created_at, m.role FROM directory.members m JOIN directory.teams t ON t.id = m.team_id WHERE m.user_id = $1 ORDER BY t.created_at, t.id",
+      const { rows } = await db.query<{ id: string; name: string; created_at: Date; role: TeamRole }>(
+        "SELECT t.id, t.name, t.created_at, m.role FROM directory.members m JOIN directory.teams t ON t.id = m.team_id WHERE m.user_id = $1 ORDER BY t.created_at, t.id",
         [userId],
       );
-      return rows.map((row) => ({ id: row.id, name: row.name, kind: row.kind, createdAt: iso(row.created_at), role: row.role }));
+      return rows.map((row) => ({ id: row.id, name: row.name, createdAt: iso(row.created_at), role: row.role }));
     },
 
     async findTeam(teamId) {
       if (!UUID.test(teamId)) return undefined;
-      const { rows } = await db.query<{ id: string; name: string; kind: DirectoryTeam["kind"]; created_at: Date }>("SELECT id, name, kind, created_at FROM directory.teams WHERE id = $1", [teamId]);
-      return rows[0] && { id: rows[0].id, name: rows[0].name, kind: rows[0].kind, createdAt: iso(rows[0].created_at) };
+      const { rows } = await db.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM directory.teams WHERE id = $1", [teamId]);
+      return rows[0] && { id: rows[0].id, name: rows[0].name, createdAt: iso(rows[0].created_at) };
     },
 
     async allTeams() {
-      const { rows } = await db.query<{ id: string; name: string; kind: DirectoryTeam["kind"]; created_at: Date }>("SELECT id, name, kind, created_at FROM directory.teams ORDER BY created_at, id");
-      return rows.map((row) => ({ id: row.id, name: row.name, kind: row.kind, createdAt: iso(row.created_at) }));
+      const { rows } = await db.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM directory.teams ORDER BY created_at, id");
+      return rows.map((row) => ({ id: row.id, name: row.name, createdAt: iso(row.created_at) }));
     },
 
     async members(teamId) {

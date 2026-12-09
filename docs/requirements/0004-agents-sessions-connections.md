@@ -29,10 +29,9 @@
 
 ## Spaces and agents
 
-- **A space** is where agents work and sessions live: a team, or a user's
-  **personal space**. A personal space is a team of kind `personal` with
-  exactly one member, its user, made at its first use. Nobody joins it:
-  no invitation, join code or assignment.
+- **A space** is where agents work and sessions live: a team
+  ([requirement 0003](0003-directory.md)). A person working alone has a
+  team with one member; there is no personal space.
 - **Every agent lives in exactly one space** and works only there. No
   agent works across spaces.
 - A **team agent** belongs to its team and is configured by its team
@@ -95,7 +94,7 @@
   agent in the team may use, its members' personal agents included; every
   member reads them (never a key). Profiles are only the team's: there are
   no profiles of a member's own, and a person's own model account goes in
-  a profile of their personal space, where they are the admin. A profile is
+  a profile of a team they admin. A profile is
   only ever found in its own team, so no agent uses another team's.
   (A vendor's app subscription is
   not API access; a profile needs an API address and key, or a cloud
@@ -124,7 +123,7 @@
 ## Sessions
 
 - **A session lives in its agent's space.** A team session is readable by
-  everyone in the team; a session in a personal space only by its user.
+  everyone in the team.
   Under the session setting `personalSessions: owner` a personal agent's
   sessions in a team are its owner's alone: everyone else, the team's
   admins included, gets `404` for the session, its runs, history,
@@ -190,8 +189,7 @@
   allows it. While it does not, a stored override is kept but not applied;
   clearing one is always allowed. A setting that is a number is then a
   ceiling: the team may still name a number up to the installation's,
-  which applies. A personal space has the same settings,
-  its user being its admin. A further setting is one more entry in the
+  which applies. A further setting is one more entry in the
   table of known settings (`src/session-settings.ts`).
 - **`GET` and `PUT /session-settings`**, installation admins only (else
   `403 Installation admin required`): `{ toolDetails: { default,
@@ -221,8 +219,8 @@
   task the session's run waits on records `approval`; any other records
   `host-action` with its event name. A reference sent again records
   nothing.
-- **Kept as facts.** Activity is not purged with transcripts; it goes with
-  its session's personal space ([requirement 0003](0003-directory.md)).
+- **Kept as facts.** Activity is not purged with transcripts; it is kept
+  as long as its session.
 - **Shown.** A session's answer has `active`: each person's latest action
   `{ userId, kind, at }`, newest first, at most 10. A list item has at most
   4 and `activeCount`, the number of people who acted.
@@ -426,7 +424,7 @@ the services with the fake MCP server over real HTTP.
 | Id | Criterion | Test |
 |----|-----------|------|
 | AS1 | A team's admins keep its agents, profiles and connections; a member reads the agents, the team's profiles and the connections; secrets are write-only; agents and profiles are changed by compare-and-set, a removed agent found but not listed, a named profile not deleted. Negative: invalid settings are 400 (a limit out of range, an unknown time zone, a connection name or address that is not one, another team's profile); another team's agents and profiles are never found, changed or deleted | `test/server/api.test.ts`, `test/stores.test.ts` |
-| AS2 | A member keeps their own personal agent on the team's profiles; the team's admins never edit it, but pause and remove it; a personal space is its user's alone, its profiles theirs as its admin; a personal agent whose owner left starts no run and works again once they are back; a personal agent runs on the team's profiles; a member's own profile from before is removed from a team (its agents left without one) and kept in a personal space as the space's. Negative: a member never adds, changes or deletes a profile, `personal` or not | `test/server/api.test.ts`, `test/runner.test.ts`, `test/migrations.test.ts` |
+| AS2 | A member keeps their own personal agent on the team's profiles; the team's admins never edit it, but pause and remove it; a personal agent whose owner left starts no run and works again once they are back; a personal agent runs on the team's profiles; a member's own profile from before is removed from a team (its agents left without one). Negative: a member never adds, changes or deletes a profile, `personal` or not | `test/server/api.test.ts`, `test/runner.test.ts`, `test/migrations.test.ts` |
 | AS3 | A paused agent starts no run and its working run goes back to the queue; resumed, it goes on; a stopped run is cancelled with its question withdrawn | `test/runner.test.ts` |
 | AS4 | A held call waits on the service's task, polled no faster than its interval and doubling; its outcome is the call's result; a cancelled task is said so; a task waiting on a person at the service puts the run in `input_required` until it completes | `test/runner.test.ts` |
 | AS5 | A member starts work, reads its progress and result and continues it; the owners change owners; an owner closes it. Negative: a member who owns none of a session neither changes its owners, closes it nor answers its question; another team's sessions are 404 | `test/server/api.test.ts` |
@@ -441,7 +439,7 @@ the services with the fake MCP server over real HTTP.
 | AS14 | A trigger naming its session with `close` closes the session once its run has ended and no trigger waits, not before; the answer and the session say so. Negative: `close` that is not a boolean is 400; another agent's session is 404, a closed one 409, and neither is changed | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS15 | A trigger beyond the agent's cap of active sessions is `202` with `queued: true`, its run `queued` until one of the agent's runs stops working, then the oldest starts first; claims at once never pass the cap; a waiting run starts at a fresh scheduler's first pass; two runs of one agent share a renewed OAuth token. Negative: never refused for the cap; the same reference again starts it once; a run waiting on a person does not hold the cap; another agent's run stopping starts nothing for this agent | `test/runner.test.ts`, `test/stores.test.ts`, `test/server/api.test.ts` |
 | AS16 | A trigger whose reference is the task the session's open run waits on makes that run due now, whether it waits `input_required` or sits `queued` for a later poll; the next scheduler pass polls the task; the trigger is stored and deduplicated, starts no run and never reaches the model. Negative: a trigger with another reference polls nothing early; a trigger naming another session's task touches neither run | `test/runner.test.ts` |
-| AS17 | The installation holds each session setting's default and whether teams may override it; a team's admins override it while allowed; a stored override is kept but not applied while not, except a number up to the installation's; a team reads the installation's default with its own; clearing is always allowed; a personal space has the same settings. Negative: only installation admins read and set the installation's (403); only a team's admins its overrides (403); a non-member 404; an unknown setting or value 400; a value while not overridable 409, nothing written; one team's override is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
+| AS17 | The installation holds each session setting's default and whether teams may override it; a team's admins override it while allowed; a stored override is kept but not applied while not, except a number up to the installation's; a team reads the installation's default with its own; clearing is always allowed. Negative: only installation admins read and set the installation's (403); only a team's admins its overrides (403); a non-member 404; an unknown setting or value 400; a value while not overridable 409, nothing written; one team's override is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS18 | A personal agent's session has exactly its agent's owner as owner, whoever started it and whoever the trigger names; the migration gives existing ones that owner. Negative: its owners are not changed (409 `Owners fixed`), by its owner or a team admin | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
 | AS19 | Under `personalSessions: owner` a personal agent's sessions are its owner's alone. Negative: everyone else, team admins included, gets 404 for the session, its history, messages, owners, closing, its run's stop and its question; the list and its counts leave it out; host triggers are unaffected | `test/server/sessions-api.test.ts` |
 | AS20 | A session's history: activity, messages, events, runs, text, tool calls, questions and results, newest page first and oldest first within a page; tool inputs and answers bounded, under `team` to every reader, under `owners` a team agent's to every reader and a personal agent's to its owner alone; a purged run's facts marked `purged`; runs made before keep their earliest time. Negative: under `names` no tool input or answer; under `owners` none of a personal agent's to anyone but its owner, the team's admins and the session's starter included; and never a host trigger's body; a malformed `limit` or `cursor` 400; a non-member, another team and an unknown session 404 | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |

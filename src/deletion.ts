@@ -6,19 +6,15 @@ import type { Work } from "./work.js";
  * A deleted account (requirement 0003, *Deleted accounts*), told by the
  * sign-in service at `POST /users/deleted`: the user's directory row is
  * marked (`deleted_at`, kept from the first time; the email cleared), then
- * everything of the server's in their personal space goes (agents, its
- * coordinator with its records and hand-overs, its memory and proposals, profiles, connections, sessions with their activity, runs, questions,
- * triggers, usage, the space's session settings and its key), their personal agents in teams are removed (their
- * open sessions closed, their credentials deleted), and they leave every session's and agent's owners.
+ * their personal agents in teams are removed (their open sessions closed,
+ * their credentials deleted), and they leave every session's, agent's and
+ * memory proposal's owners. A team's own records stay, a team they were
+ * alone in too: a team is removed as a team, never by an account deletion.
  *
  * Every step is safe to repeat, so a failure part-way is finished by the
- * sign-in service's next call. The directory's rows (the user, the
- * personal space and memberships) stay: a product sharing the directory
- * removes its own records first and the space last.
+ * sign-in service's next call. The directory's rows (the user and their
+ * memberships) stay for a product sharing the directory.
  */
-
-/** The personal space's tables, children first (foreign keys). */
-const SPACE_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"];
 
 export type DeleteUser = (identity: { issuer: string; subject: string }) => Promise<void>;
 
@@ -34,14 +30,9 @@ export function createAccountDeletion({
   now?: () => Date;
 }): DeleteUser {
   return async (identity) => {
-    const { userId, personalSpaceId } = await directory.markDeleted(identity);
-    if (personalSpaceId !== null)
-      await inTeam(db, personalSpaceId, async (tx) => {
-        for (const table of SPACE_TABLES) await tx.query(`DELETE FROM ${table} WHERE team_id = $1`, [personalSpaceId]);
-      });
+    const { userId } = await directory.markDeleted(identity);
     // ponytail: every team is visited, as the scheduler's hourly pass does; a per-user index of teams if deletions become frequent at scale.
     for (const { id: teamId } of await directory.allTeams()) {
-      if (teamId === personalSpaceId) continue;
       const stamp = now().toISOString();
       const open = await inTeam(db, teamId, async (tx) => {
         const owned = "SELECT id FROM agents WHERE team_id = $1 AND owner_user_id = $2";

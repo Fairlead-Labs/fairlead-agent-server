@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { COORDINATOR_TOOLS, HAND_OVER, type HandOver } from "../src/index.js";
 import type { RecordedRequest, Reply } from "../src/testing/fake-http.js";
+import { coordinatorPrompt } from "../src/coordinator.js";
+import { systemPrompt } from "../src/prompt.js";
 import { newAgent } from "./support/db.js";
 import { call, say, startWorld, type World } from "./support/world.js";
 
@@ -87,6 +89,16 @@ async function handOver(teamId: string, agentId: string, references: { connectio
 }
 
 describe("the coordinator's runs (requirement 0005)", () => {
+  it("CO1: the coordinator and every agent belong to a team, named in their prompts. Negative: a team the directory no longer knows is no personal space", () => {
+    const now = new Date("2026-12-09T09:00:00.000Z");
+    expect(coordinatorPrompt({ teamName: "Finance", now, roster: [], loopHours: 24 })[0]).toContain("You are the coordinator of the team Finance.");
+    expect(systemPrompt({ agentName: "Clerk", teamName: "Finance", timeZone: "UTC", now, playbooks: [], loaded: [], agentPlaybook: null })[0]).toContain("You are Clerk, an agent of the team Finance.");
+    const gone = [...coordinatorPrompt({ teamName: null, now, roster: [], loopHours: 24 }), ...systemPrompt({ agentName: "Clerk", teamName: null, timeZone: "UTC", now, playbooks: [], loaded: [], agentPlaybook: null })].join("\n");
+    expect(gone).toContain("You are the coordinator of a team.");
+    expect(gone).toContain("You are Clerk, an agent.");
+    expect(gone).not.toMatch(/personal space|a personal agent/);
+  });
+
   it("CO2: the coordinator's run has only the server's own tools; it opens no connection, calls nothing at the host and holds no credential; the host's views do not list it", async () => {
     w.hostTools.push({ name: "read_invoice", readOnly: true, answer: () => ({ text: "Invoice 7" }) });
     const { teamId, clerk, booker, coordinator } = await coordinated();

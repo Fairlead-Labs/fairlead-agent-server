@@ -62,7 +62,7 @@ reads them at all.
 6. **Who acted is a fact table.** Starting, messages, answers, stopping,
    closing, owner changes and a host's decisions are recorded with who,
    what and when, never content. They are kept beyond the transcripts'
-   retention and go with a personal space.
+   retention and kept as long as their session.
 7. **Paging by keys, newest page first.** Each item has a key (its time,
    a rank for what usually comes first at one time, its order among its
    kind, its id); a cursor is the oldest key of a page. Transcripts are

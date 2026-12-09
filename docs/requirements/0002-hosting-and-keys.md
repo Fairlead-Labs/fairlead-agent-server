@@ -89,7 +89,7 @@ work sent twice is done once, and one failing run does not stop the rest.
 
 ## Keys
 
-- **A key per team** (a personal space is a team too). 32 random bytes per
+- **A key per team**. 32 random bytes per
   team, made at its first seal and kept wrapped in `team_keys`. It seals
   the team's transcripts, summaries, results, model API keys, triggers'
   bodies, questions, answers and service credentials with AES-256-GCM,

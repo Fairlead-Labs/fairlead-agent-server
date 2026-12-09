@@ -16,9 +16,9 @@ teams and their memberships. It has no passwords and no sign-in pages.
   admin role. The role is read from the token at each call, never stored.
 - A **team** has a name. A user may create one if the installation allows
   it (`TEAM_CREATION`; admins always may) and becomes its team admin.
-- A **personal space** is a team of kind `personal` whose only member and
-  admin is its user, made once at its first use (`POST /me/personal-space`).
-  Nobody joins it: no invitation, join code, assignment or role change.
+- Every team is a team, whatever its size: a person working alone has a
+  team with one member, joined, invited to and changed like any other.
+  There is no personal space.
 - A **member** is a user in a team with the role `admin` or `member`. A
   team always keeps at least one admin.
 - People join by **invitation** (a team admin names an email; the user
@@ -41,6 +41,12 @@ its members exist once for both and need no sync. The contract:
   nothing else (`DIRECTORY_MIGRATIONS`, `migrateDirectory`), so a product
   sharing the tables can build them in its own tests, or check the ledger
   at its start for the version it knows.
+- One change is recorded in the server's ledger instead: its migration
+  `0016-no-personal-spaces` dropped `teams.kind` and
+  `teams.personal_user_id`, because older migrations here and in a sharing
+  product name them and a new database applies the directory's list first.
+  A database built from `DIRECTORY_MIGRATIONS` alone still has both
+  columns, unused (`kind` defaults to `team`); nothing reads them.
 - The tables hold users, teams, members, invitations and join codes, and
   nothing product-specific. Each product keeps its own roles beyond
   `admin` / `member`, its permissions and settings in its own tables,
@@ -62,17 +68,13 @@ Only the sign-in service's own identity is admitted: a token of
   its email; a person the server never saw gets such a row too, so every
   product sharing the directory learns of the deletion from it. A deleted
   user is never signed in again.
-- Everything of the server's in their personal space goes: agents, its
-  coordinator with its records and hand-overs, its memory (entries and
-  proposals), profiles, connections, sessions with their activity, runs, questions,
-  triggers, usage, the space's session settings and its key.
 - Their personal agents in teams are removed (open sessions closed as
   `agent-removed`, credentials deleted); the team's profiles stay; they leave every session's owners, every memory proposal's
   owners and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
   *Who acted*), naming a deleted user.
-- The directory's rows stay: the personal space, its membership and the
-  person's memberships in teams. A product sharing the directory removes
-  its own records first and then the space.
+- A team's own records stay, a team they were the only member of too: a
+  team is removed as a team, never by an account deletion.
+- The directory's rows stay: the user and their memberships.
 - Each step is safe to repeat; a call that failed part-way is finished by
   the next one.
 
@@ -89,8 +91,6 @@ directory sets it from its own plans.
 Every call is a signed-in user's, judged by the caller's own roles:
 
 - `GET /me`: the user, their teams and their open invitations;
-- `POST /me/personal-space`: the user's personal space, made at the first
-  call;
 - teams: create, rename, remove;
 - members: list, assign, change role, remove, leave;
 - invitations: create, list, revoke, accept;
@@ -116,11 +116,11 @@ its writes. Anyone may leave a team, the last admin excepted.
 | D11 | The API above. Negative per route: a non-member gets 404 for the team, a member without the admin role 403 for its writes; team creation is 403 when the installation does not allow it | `test/server/directory-api.test.ts` |
 | D12 | An installation admin may list and remove any team and is not thereby a member of any | `test/server/directory-api.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |
-| DL2 | The personal space's records (its coordinator's included), the person's personal agents in teams and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
+| DL2 | The person's personal agents in teams and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |
 | DL4 | Only the sign-in service's identity is admitted. Negative: the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401 and marks nobody; a body without an issuer and a subject is 400; one of the three settings alone stops the start | `test/server/account-deletion.test.ts`, `test/server/startup-config.test.ts` |
 | DL5 | A team's `retention_days` is the transcripts' cutoff; a team without one keeps 30 days. Negative: a value out of range is refused | `test/runner.test.ts` (AS10) |
-| D13 | A user's personal space is a team of kind `personal`, made once, with them its only admin. Negative: invitations, join codes, new members and role changes are refused | `test/directory.test.ts`, `test/server/api.test.ts` (AS2) |
+| D13 | Every team is a team, one with one member too: it carries no kind, and others join it like any. Negative: nothing makes a personal space (`POST /me/personal-space` 404); the directory's teams have no `kind` or `personal_user_id`; a database that had personal spaces keeps none of their records or directory rows, every team's kept (migration `0016-no-personal-spaces`) | `test/directory.test.ts`, `test/server/api.test.ts` (AS2), `test/migrations.test.ts` (DS8) |
 
 ## Open items
 
@@ -129,4 +129,4 @@ its writes. Anyone may leave a team, the last admin excepted.
 - A changelog of the directory's migrations for another product that
   shares it.
 - Without a product sharing the directory, a deleted user's memberships
-  and empty personal space stay.
+  stay.

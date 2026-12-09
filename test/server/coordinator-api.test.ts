@@ -91,10 +91,6 @@ describe("the coordinator's setting (requirement 0005)", () => {
     expect((await request(member, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: false, profileId, agentId: on.body.agentId });
     expect((await request(outsider, "GET", `/teams/${teamId}/coordinator`)).status).toBe(404);
 
-    // A personal space's user is its admin.
-    const space = (await request(member, "POST", "/me/personal-space")).body.id as string;
-    const own = (await request(member, "POST", `/teams/${space}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
-    expect((await request(member, "PUT", `/teams/${space}/coordinator`, { enabled: true, profileId: own })).body).toMatchObject({ enabled: true, profileId: own });
   });
 
   it("negative (CO1, LP2): a member 403; another space's profile 400; on without a profile 400; a cap below 1, above 10,000 or not an integer 400; a second coordinator in a space impossible", async () => {

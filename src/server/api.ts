@@ -485,8 +485,6 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return { role, agent, edits };
   }
 
-  app.post("/me/personal-space", async (c) => c.json(await directory.personalSpace(me(c)), 200));
-
   // ---- agents
 
   app.get("/teams/:teamId/agents", async (c) => {
@@ -618,7 +616,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.body(null, 204);
   });
 
-  // ---- profiles: the team's, kept by its admins (a personal space's person is its admin)
+  // ---- profiles: the team's, kept by its admins
 
   app.get("/teams/:teamId/profiles", async (c) => {
     const role = await roleIn(c);
@@ -1521,7 +1519,6 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       teams.push({
         teamId: team.id,
         name: team.name,
-        kind: team.kind,
         sessions: sum("sessions"),
         runs: sum("runs"),
         inputTokens: sum("inputTokens"),

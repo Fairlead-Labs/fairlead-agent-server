@@ -15,10 +15,9 @@
 
 ## The coordinator
 
-- **One per space, off by default.** A space (a team, or a user's personal
-  space) has at most one coordinator. Its admins switch it on and off and
-  pick its model profile, one of the space's; a personal space's user is
-  its admin. While off, nothing below happens: `hand_over` is not offered
+- **One per space, off by default.** A space (a team; there is no
+  personal space) has at most one coordinator. Its admins switch it on and
+  off and pick its model profile, one of the space's. While off, nothing below happens: `hand_over` is not offered
   and agents work as they do without one.
 - **No power of its own.** The coordinator holds no credential at any
   service and calls no service's tools. Its tools are the server's own
@@ -253,8 +252,7 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 
 ## The memory
 
-- **One memory per space.** Nothing crosses spaces; a personal space's
-  memory is its user's alone.
+- **One memory per space.** Nothing crosses spaces.
 - **Nothing is written without a person.** When a session ends (closed, or
   idle past its close), the server makes one proposal from its runs'
   summaries: entries to add, to change (old and new text) and to drop, each
@@ -413,7 +411,7 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
 
 | Id | Criterion | Test |
 |----|-----------|------|
-| CO1 | A space's admins switch its coordinator on with one of the space's profiles and off; a personal space's user does for theirs; two first settings at once both succeed and make one; its profile is deleted while it is off, leaving it without one. Negative: a member 403; another space's profile 400; a second coordinator in a space impossible; while off no run is offered `hand_over`; its profile's delete while it is on 409 naming the coordinator | `test/server/coordinator-api.test.ts`, `test/coordinator.test.ts` |
+| CO1 | A space's admins switch its coordinator on with one of the space's profiles and off; two first settings at once both succeed and make one; its profile is deleted while it is off, leaving it without one; its prompt names its team. Negative: never a personal space's coordinator; a member 403; another space's profile 400; a second coordinator in a space impossible; while off no run is offered `hand_over`; its profile's delete while it is on 409 naming the coordinator | `test/server/coordinator-api.test.ts`, `test/coordinator.test.ts` |
 | CO2 | The coordinator's runs have only the server's own tools. Negative: no service's tool is listed or callable, the host's included; it holds no credential | `test/coordinator.test.ts` |
 | CO3 | A trigger with an `origin` continues that origin's record; without one the session is the origin. Negative: an `origin` empty, over 200 characters or not printable is 400 and starts nothing; another space's origin is never continued | `test/coordinator.test.ts`, `test/server/api.test.ts` |
 | CO4 | Records are sealed and written only by the coordinator; admins read all, a member those whose sessions they may read. Negative: no agent tool writes a record; a member reads no record of a session hidden from them (`personalSessions: owner` included); another space's records 404 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
