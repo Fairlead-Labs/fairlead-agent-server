@@ -19,8 +19,11 @@ import type { Coordination } from "./coordinator.js";
  * or a new month makes it claimable again. A run waiting for a free session is so picked up at the
  * first tick after one stops working, a fresh process's first included. Hourly,
  * transcripts of runs ended longer ago than the team's retention
- * (`directory.teams.retention_days`, 30 days when none is set) are purged
- * and sessions idle for 7 days close. With a memory (requirement 0005,
+ * (`directory.teams.retention_days`, 30 days when none is set) are purged,
+ * sessions idle for 7 days close, agents removed longer ago than the
+ * retention are deleted for good with their sessions and what hangs on them
+ * (ADR 0009, rule 8), and the rows of a team the directory no longer has go
+ * (rule 9). With a memory (requirement 0005,
  * ME1), each tick a closed session without a proposal gets its one (one
  * whose claim was interrupted or whose call failed or was not made is taken
  * up again after 10 minutes; none for a team whose retention is 0 days), at
@@ -28,8 +31,8 @@ import type { Coordination } from "./coordinator.js";
  * will read kept past the retention until then, and hourly proposals older
  * than 7 days are dropped, writing nothing. With the coordinators, each tick
  * a hand-over parked with an agent of the host whose handing run ended is
- * withdrawn, and one past its wait goes back to the coordinator
- * (requirement 0005, OA5, OA7).
+ * withdrawn, and one past its wait or parked with an agent removed
+ * meanwhile goes back to the coordinator (requirement 0005, OA5, OA7).
  */
 
 /** A team's retention when the directory names none. */
@@ -50,13 +53,14 @@ export function createScheduler({
   credit,
   memory,
   coordination,
+  goneTeams,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
 }: {
   store: RunStore;
   agents: AgentStore;
-  directory: Pick<Directory, "allTeams" | "roleOf" | "retentionDays">;
+  directory: Pick<Directory, "allTeams" | "roleOf" | "retentionDays" | "purgeRemovedAgents">;
   runner: Runner;
   /** The teams' credit for instance models; without it no run waits on credit. */
   credit?: CreditStore;
@@ -64,6 +68,8 @@ export function createScheduler({
   memory?: Memory;
   /** The spaces' coordinators: each pass, what was parked with an agent of the host is withdrawn or given back as due. */
   coordination?: Pick<Coordination, "returnUntaken">;
+  /** Hourly, empties the teams the directory no longer has (`emptyGoneTeams`); none without it. */
+  goneTeams?: () => Promise<unknown>;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
@@ -138,6 +144,7 @@ export function createScheduler({
     await runs.purgeTranscripts(before, { at, ...(memory && days > 0 ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
     await runs.closeIdleSessions(new Date(at.getTime() - IDLE_SESSION_DAYS * DAY_MS), at);
     await memory?.dropExpired(teamId);
+    await directory.purgeRemovedAgents(teamId, before);
   }
 
   /** One pass over every team; answers the runs it started, to await in tests. */
@@ -145,6 +152,7 @@ export function createScheduler({
     const started: Promise<unknown>[] = [];
     const due = now().getTime() - lastHourly >= 3_600_000;
     if (due) lastHourly = now().getTime();
+    if (due) await goneTeams?.().catch(onError);
     // ponytail: every team each tick; a queue of teams with work when there are many.
     for (const { id } of await directory.allTeams()) {
       try {

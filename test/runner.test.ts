@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createScheduler, inTeam, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
+import { emptyGoneTeams } from "../src/deletion.js";
 import { newAgent, newProfile } from "./support/db.js";
 import { call, MODEL, say, sentTo, startWorld, type World } from "./support/world.js";
 
@@ -455,6 +456,64 @@ describe("controls (requirement 0004)", () => {
     expect((await lastRun(plain.teamId, sessions[1]!)).transcript).not.toBeNull();
     // Negative: a retention out of range is refused by the directory.
     await expect(w.db.query("UPDATE directory.teams SET retention_days = -1 WHERE id = $1", [plain.teamId])).rejects.toThrow();
+  });
+
+  const ownScheduler = () => createScheduler({ store: w.store, agents: w.agents, directory: w.directory, runner: w.runner, now: () => w.at, goneTeams: () => emptyGoneTeams(w.db), onError: (error) => { throw error; } });
+  const countIn = async (teamId: string, table: string) => Number((await inTeam(w.db, teamId, (tx) => tx.query<{ n: string }>(`SELECT count(*) AS n FROM ${table} WHERE team_id = $1`, [teamId]))).rows[0]!.n);
+
+  it("DA5 (ADR 0009, rule 8): the hourly pass deletes an agent removed before the team's retention, with its sessions, runs, steps and credentials; memory entries, coordination records and usage stay. Negative: one removed later, a live one and another team's stay", async () => {
+    const { teamId, agent } = await w.team({ name: "Clerk" });
+    const other = await w.team({ name: "Theirs" });
+    await w.db.query("UPDATE directory.teams SET retention_days = 2 WHERE id = ANY ($1::uuid[])", [[teamId, other.teamId]]);
+    const later = newAgent(teamId, { name: "Later", profileId: agent.profileId });
+    await w.agents.forTeam(teamId).insertAgent(later);
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    const record = await w.coordination.store.forTeam(teamId).recordFor(sessionId, w.at.toISOString());
+    await inTeam(w.db, teamId, (tx) => tx.query("INSERT INTO memory_entries (id, team_id, text, sources, origin, confirmed_by, created_at, updated_at) VALUES ($1, $2, '{}', '[]', $3, 'someone', now(), now())", [randomUUID(), teamId, sessionId]));
+    const usage = await countIn(teamId, "usage");
+    expect(usage).toBeGreaterThan(0);
+    const scheduler = ownScheduler();
+
+    expect(await w.agents.forTeam(teamId).removeAgent(agent.id, w.at.toISOString())).toBe("removed");
+    expect(await w.agents.forTeam(other.teamId).removeAgent(other.agent.id, w.at.toISOString())).toBe("removed");
+    w.advance(24 * 60 * MINUTE);
+    await Promise.all(await scheduler.tick());
+    expect(await w.agents.forTeam(teamId).findAgent(agent.id), "within the retention").toMatchObject({ removedAt: "2026-11-21T09:00:00.000Z" });
+    expect(await w.agents.forTeam(teamId).removeAgent(later.id, w.at.toISOString())).toBe("removed");
+    w.advance(36 * 60 * MINUTE);
+    await w.db.query("UPDATE directory.teams SET retention_days = 30 WHERE id = $1", [other.teamId]);
+    await Promise.all(await scheduler.tick());
+
+    expect(await w.agents.forTeam(teamId).findAgent(agent.id)).toBeUndefined();
+    expect(await w.directory.agents(teamId, { id: agent.id, removed: true })).toEqual([]);
+    expect(await w.store.forTeam(teamId).findSession(sessionId)).toBeUndefined();
+    expect(await w.store.forTeam(teamId).listRuns({ agentId: agent.id })).toEqual([]);
+    expect(await countIn(teamId, "steps")).toBe(0);
+    expect(await w.coordination.store.forTeam(teamId).findRecord(record.id), "coordination records stay").toBeDefined();
+    expect(await countIn(teamId, "memory_entries"), "memory entries stay").toBe(1);
+    expect(await countIn(teamId, "usage"), "usage stays").toBe(usage);
+    expect(await w.agents.forTeam(teamId).findAgent(later.id), "removed within the retention").toMatchObject({ removedAt: "2026-11-22T09:00:00.000Z" });
+    expect(await w.agents.forTeam(other.teamId).findAgent(other.agent.id), "another team's retention is its own").toBeDefined();
+  });
+
+  it("DA6 (ADR 0009, rule 9): a team the directory no longer has loses every row of the server's at the hourly pass, its key last; another team's stay", async () => {
+    const gone = await w.team({ name: "Gone" });
+    const kept = await w.team({ name: "Kept" });
+    for (const { teamId, agent } of [gone, kept]) await hostTrigger(teamId, agent.id);
+    w.anthropic.script(say("Done."), say("Summary."), say("Done."), say("Summary."));
+    await w.tick();
+    await w.coordination.configure(gone.teamId, { enabled: true, profileId: gone.agent.profileId! });
+    expect(await countIn(gone.teamId, "team_keys")).toBe(1);
+    await w.directory.removeTeam(gone.teamId);
+    expect(await w.agents.forTeam(gone.teamId).listAgents(), "its agents went with the directory's").toEqual([]);
+    expect(await countIn(gone.teamId, "profiles"), "the rest waits for the pass").toBe(1);
+    w.advance(2 * 60 * MINUTE);
+    await Promise.all(await ownScheduler().tick());
+    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
+    expect((await w.db.query("SELECT team_id FROM gone_teams() AS team_id")).rows).toEqual([]);
+    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
   });
 });
 

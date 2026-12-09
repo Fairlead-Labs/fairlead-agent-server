@@ -6,7 +6,7 @@ import { PostgresConnectionStore } from "../connections.js";
 import { createTeamSealer, PostgresTeamKeyStore, type KeyWrapper } from "../keys.js";
 import { noNotifier, type Notifier } from "../notify.js";
 import { createRunner, type RunnerDependencies } from "../runner.js";
-import { createAccountDeletion } from "../deletion.js";
+import { createAccountDeletion, emptyGoneTeams } from "../deletion.js";
 import { createScheduler } from "../scheduler.js";
 import { PostgresRunStore } from "../store.js";
 import { createToolHub } from "../tools.js";
@@ -106,12 +106,12 @@ export function createServer(options: ServerOptions): AgentServer {
   const sourceCheck = options.hostSourceCheck ? createHostSourceCheck(options.hostSourceCheck) : undefined;
   const memory = createMemory({ store: new PostgresMemoryStore(db), runs: store, connections, sealer, now, ...(sourceCheck ? { check: sourceCheck } : {}) });
   const coordination = createCoordination({
-    store: new PostgresCoordinationStore(db), runs: store, agents, connections, sealer, work, notifier, now, ...(sourceCheck ? { sourceCheck } : {}),
+    store: new PostgresCoordinationStore(db), runs: store, agents, directory, connections, sealer, work, notifier, now, ...(sourceCheck ? { sourceCheck } : {}),
     ...(options.coordinatorLoopHours !== undefined ? { loopHours: options.coordinatorLoopHours } : {}),
     ...(options.coordinatorParkedHours !== undefined ? { parkedHours: options.coordinatorParkedHours } : {}),
   });
   const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, now, ...(options.client ? { client: options.client } : {}) });
-  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, coordination, now });
+  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, coordination, goneTeams: () => emptyGoneTeams(db), now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
   const app = new Hono();

@@ -90,8 +90,7 @@ product after a while and kept for good by the other.
    by its own foreign key.
 9. **A deleted team is deleted here too.** Its agents' directory rows go
    with the team's row. Hourly, this server deletes every row it holds
-   for a team the directory no longer has, the team's wrapped key last:
-   the tables an account's deletion empties for a personal space.
+   for a team the directory no longer has, the team's wrapped key last.
 10. **Reads name their team.** The directory has no row-level security
     ([ADR 0003](0003-directory.md)). Each product reads agents through
     one function that names the team, and the owner where a personal

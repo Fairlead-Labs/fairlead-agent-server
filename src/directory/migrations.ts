@@ -73,6 +73,26 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       `ALTER TABLE directory.teams ADD COLUMN retention_days integer CHECK (retention_days BETWEEN 0 AND 36500)`,
     ],
   },
+  {
+    // Every agent of a team, under the one id it has in every product (ADR 0009): this repository alone writes it; another product's role reads it.
+    // A personal agent's owner is fixed when it is made; a removed agent is deleted after its team's retention.
+    name: "0003-agents",
+    statements: [
+      `CREATE TABLE directory.agents (
+        id            uuid PRIMARY KEY,
+        team_id       uuid NOT NULL REFERENCES directory.teams (id) ON DELETE CASCADE,
+        name          text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+        description   text NOT NULL DEFAULT '' CHECK (char_length(description) <= 1000),
+        owner_user_id uuid REFERENCES directory.users (id),
+        created_at    timestamptz NOT NULL,
+        updated_at    timestamptz NOT NULL,
+        removed_at    timestamptz,
+        UNIQUE (team_id, id)
+      )`,
+      `CREATE INDEX agents_owner ON directory.agents (owner_user_id) WHERE owner_user_id IS NOT NULL`,
+      `CREATE INDEX agents_removed ON directory.agents (team_id, removed_at) WHERE removed_at IS NOT NULL`,
+    ],
+  },
 ];
 
 /** Brings the `directory` schema to this version. */

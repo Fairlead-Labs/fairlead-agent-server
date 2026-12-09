@@ -3,9 +3,11 @@ import type { SqlDatabase, TransactionalSqlDatabase } from "../db/sql-database.j
 
 /**
  * The directory (requirement 0003): users, teams, members,
- * invitations and join codes, in the Postgres schema `directory`, which
- * another product on the same database may share. Nothing product-specific
- * lives here, and this repository alone changes these tables.
+ * invitations, join codes and agents, in the Postgres schema `directory`,
+ * which another product on the same database may share. Nothing
+ * product-specific lives here, and this repository alone changes these
+ * tables (an agent's row is written by this server's agent store, in the
+ * transaction that writes its own; ADR 0009).
  *
  * Unlike every other store it is not reached through `forTeam`: it is what
  * says who is in which team. Every call names its team or its user.
@@ -49,6 +51,24 @@ export interface JoinCode {
   usesLeft: number;
 }
 
+/** An agent as every product knows it (ADR 0009): its id, team, name, description, owner (a personal agent's, fixed) and removal. */
+export interface DirectoryAgent {
+  id: string;
+  teamId: string;
+  name: string;
+  description: string;
+  /** The person a personal agent belongs to; null for a team's agent. */
+  ownerUserId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  removedAt: string | null;
+}
+
+/** An agent's name as every product holds it: trimmed, 1 to 100 code points (the table checks the same). */
+export const isAgentName = (value: unknown): value is string => typeof value === "string" && value.trim().length >= 1 && [...value.trim()].length <= 100;
+/** An agent's description: at most 1,000 code points. */
+export const isAgentDescription = (value: unknown): value is string => typeof value === "string" && [...value].length <= 1000;
+
 /** `invalid`: the input; `not-found`: no such thing for this caller, never saying which part; `last-admin`: a team keeps one. */
 export class DirectoryError extends Error {
   constructor(readonly code: "invalid" | "not-found" | "last-admin") {
@@ -88,6 +108,14 @@ export interface Directory {
   joinCodes(teamId: string): Promise<JoinCode[]>;
   revokeJoinCode(teamId: string, id: string): Promise<void>;
   join(code: string, userId: string): Promise<void>;
+  /**
+   * The one read of agents (ADR 0009): a team's, oldest first, live ones
+   * unless `removed`; `id` one of them; `ownerUserId` a person's own (null:
+   * the team's, without an owner). Another team's never, whatever is named.
+   */
+  agents(teamId: string, query?: { id?: string; ownerUserId?: string | null; removed?: boolean }): Promise<DirectoryAgent[]>;
+  /** Deletes the team's agents removed before `before` for good, with what every product keeps under their ids by its foreign key; answers how many. */
+  purgeRemovedAgents(teamId: string, before: Date): Promise<number>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -309,6 +337,23 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
         await tx.query("UPDATE directory.join_codes SET uses_left = uses_left - 1 WHERE id = $1", [id]);
         await insertMember(tx, teamId, userId, role);
       });
+    },
+
+    async agents(teamId, query = {}) {
+      if (!UUID.test(teamId) || (query.id !== undefined && !UUID.test(query.id)) || (typeof query.ownerUserId === "string" && !UUID.test(query.ownerUserId))) return [];
+      const { rows } = await db.query<{ id: string; name: string; description: string; owner_user_id: string | null; created_at: Date; updated_at: Date; removed_at: Date | null }>(
+        `SELECT id, name, description, owner_user_id, created_at, updated_at, removed_at FROM directory.agents
+          WHERE team_id = $1 AND ($2::uuid IS NULL OR id = $2) AND ($3::boolean OR removed_at IS NULL)
+            AND (NOT $4::boolean OR owner_user_id IS NOT DISTINCT FROM $5::uuid)
+          ORDER BY created_at, id`,
+        [teamId, query.id ?? null, query.removed === true, query.ownerUserId !== undefined, query.ownerUserId ?? null],
+      );
+      return rows.map((row) => ({ id: row.id, teamId, name: row.name, description: row.description, ownerUserId: row.owner_user_id, createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), removedAt: row.removed_at === null ? null : iso(row.removed_at) }));
+    },
+
+    async purgeRemovedAgents(teamId, before) {
+      if (!UUID.test(teamId)) return 0;
+      return (await db.query("DELETE FROM directory.agents WHERE team_id = $1 AND removed_at < $2 RETURNING id", [teamId, before])).rows.length;
     },
   };
 }

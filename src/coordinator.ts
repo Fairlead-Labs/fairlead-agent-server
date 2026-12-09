@@ -4,6 +4,7 @@ import type { ConnectionStore } from "./connections.js";
 import { monthOf } from "./credit.js";
 import { inTeam, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { TeamScoped } from "./db/team-scoped.js";
+import type { Directory, DirectoryAgent } from "./directory/index.js";
 import type { SealedValue, TeamSealer } from "./keys.js";
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { noNotifier, type Notifier } from "./notify.js";
@@ -30,12 +31,14 @@ import { WorkError, type Work } from "./work.js";
  * (ADR 0005, *Rejected*).
  *
  * Agents of the host (requirement 0005, *Agents of the host*) run at the
- * host, not here: the host names them, a hand-over delegated to one is
- * parked under it until the host takes it for the agent (its need passed
- * on only as the in-hand rule allows), and what is not taken in time,
- * declined, or left by a removed agent goes back to the coordinator. What
- * the handing run no longer waits for (stopped, its session closed) or the
- * session's people withdraw is `withdrawn`, and goes nowhere.
+ * host, not here: a live agent of the directory's team without an owner
+ * that this server does not run (ADR 0009, rule 6), read live. A hand-over
+ * delegated to one is parked under it until the host takes it for the
+ * agent (its need passed on only as the in-hand rule allows), and what is
+ * not taken in time, declined, or left by a removed agent goes back to the
+ * coordinator. What the handing run no longer waits for (stopped, its
+ * session closed) or the session's people withdraw is `withdrawn`, and
+ * goes nowhere.
  */
 
 export const HAND_OVER = "hand_over" as const;
@@ -219,17 +222,6 @@ export interface HandOver {
   notTakenBy: string[];
 }
 
-/** An agent that runs at the host, not here, as the host names it (requirement 0005, *Agents of the host*). */
-export interface OutsideAgent {
-  id: string;
-  teamId: string;
-  name: string;
-  description: string;
-  createdAt: string;
-  updatedAt: string;
-  removedAt: string | null;
-}
-
 /** A parked hand-over as its agent of the host gets it: the need (or the in-hand text in its place) and the references. */
 export interface Delivery {
   id: string;
@@ -275,14 +267,6 @@ export interface TeamCoordinationStore {
   withdrawHandOver(id: string, answer: SealedValue, at: string, live: boolean): Promise<HandOver | undefined>;
   /** The parked hand-overs, of one agent of the host or all, in the order they came. */
   listParked(agentId?: string): Promise<HandOver[]>;
-
-  /** Made, or changed and live again; one of the host's ids. */
-  putOutsideAgent(agent: Pick<OutsideAgent, "id" | "name" | "description">, at: string): Promise<OutsideAgent>;
-  /** Removed ones too. */
-  findOutsideAgent(id: string): Promise<OutsideAgent | undefined>;
-  /** Live ones, oldest first. */
-  listOutsideAgents(): Promise<OutsideAgent[]>;
-  removeOutsideAgent(id: string, at: string): Promise<void>;
 }
 
 export type CoordinationStore = TeamScoped<TeamCoordinationStore>;
@@ -290,7 +274,6 @@ export type CoordinationStore = TeamScoped<TeamCoordinationStore>;
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
 const HAND_OVER_COLUMNS = "id, team_id, record_id, run_id, session_id, agent_id, refs, body, outcome, answer, to_agent_id, to_session_id, created_at, answered_at, sources, parked_agent_id, parked_until, not_taken_by";
-const OUTSIDE_COLUMNS = "id, team_id, name, description, created_at, updated_at, removed_at";
 const RECORD_COLUMNS = "id, team_id, origin, state, doc, created_at, updated_at, closed_at";
 
 const recordOf = (row: Row): CoordinationRecord => ({
@@ -323,15 +306,6 @@ const handOverOf = (row: Row): HandOver => ({
   parkedUntil: iso(row["parked_until"]),
   notTakenBy: [...((row["not_taken_by"] as string[] | null) ?? [])],
 });
-const outsideOf = (row: Row): OutsideAgent => ({
-  id: row["id"] as string,
-  teamId: row["team_id"] as string,
-  name: row["name"] as string,
-  description: row["description"] as string,
-  createdAt: iso(row["created_at"])!,
-  updatedAt: iso(row["updated_at"])!,
-  removedAt: iso(row["removed_at"]),
-});
 const settingsOf = (row: Row): CoordinatorSettings => ({
   agentId: row["agent_id"] as string,
   enabled: row["enabled"] as boolean,
@@ -360,13 +334,18 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
 
   async create(agentId: string, profileId: string | null, enabled: boolean, runsPerMonth: number, at: string) {
     return this.tx(async (tx) => {
+      // An agent of the directory too (ADR 0009, rule 12), named like any; gone again when the space has one already.
+      await tx.query("INSERT INTO directory.agents (id, team_id, name, description, created_at, updated_at) VALUES ($1, $2::text::uuid, 'Coordinator', '', $3, $3)", [agentId, this.teamId, at]);
       const { rows } = await tx.query(
-        `INSERT INTO agents (id, team_id, kind, name, description, owner_user_id, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, removed_at, version)
-         VALUES ($1, $2, 'coordinator', 'Coordinator', '', NULL, $3, '{}', NULL, '{}', 'UTC', 'en', false, 1, $4, $4, NULL, 1)
+        `INSERT INTO agents (id, team_id, kind, profile_id, limits, playbook, default_owner_user_ids, time_zone, language, paused, max_active_sessions, created_at, updated_at, version)
+         VALUES ($1, $2, 'coordinator', $3, '{}', NULL, '{}', 'UTC', 'en', false, 1, $4, $4, 1)
          ON CONFLICT (team_id) WHERE kind = 'coordinator' DO NOTHING RETURNING id`,
         [agentId, this.teamId, profileId, at],
       );
-      if (rows.length === 0) return false;
+      if (rows.length === 0) {
+        await tx.query("DELETE FROM directory.agents WHERE id = $1", [agentId]);
+        return false;
+      }
       await tx.query("INSERT INTO coordinators (team_id, agent_id, enabled, runs_per_month, updated_at, version) VALUES ($1, $2, $3, $4, $5, 1)", [this.teamId, agentId, enabled, runsPerMonth, at]);
       return true;
     });
@@ -510,33 +489,6 @@ class PostgresTeamCoordination implements TeamCoordinationStore {
     );
     return rows.map(handOverOf);
   }
-
-  async putOutsideAgent(agent: Pick<OutsideAgent, "id" | "name" | "description">, at: string) {
-    const { rows } = await this.tx((tx) =>
-      tx.query<Row>(
-        `INSERT INTO outside_agents (${OUTSIDE_COLUMNS}) VALUES ($2, $1, $3, $4, $5, $5, NULL)
-         ON CONFLICT (team_id, id) DO UPDATE SET name = $3, description = $4, updated_at = $5, removed_at = NULL RETURNING ${OUTSIDE_COLUMNS}`,
-        [this.teamId, agent.id, agent.name, agent.description, at],
-      ),
-    );
-    return outsideOf(rows[0]!);
-  }
-
-  async findOutsideAgent(id: string) {
-    if (!UUID.test(id)) return undefined;
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${OUTSIDE_COLUMNS} FROM outside_agents WHERE team_id = $1 AND id = $2`, [this.teamId, id]));
-    return rows[0] && outsideOf(rows[0]);
-  }
-
-  async listOutsideAgents() {
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${OUTSIDE_COLUMNS} FROM outside_agents WHERE team_id = $1 AND removed_at IS NULL ORDER BY created_at, id`, [this.teamId]));
-    return rows.map(outsideOf);
-  }
-
-  async removeOutsideAgent(id: string, at: string) {
-    if (!UUID.test(id)) return;
-    await this.tx((tx) => tx.query("UPDATE outside_agents SET removed_at = $3, updated_at = $3 WHERE team_id = $1 AND id = $2 AND removed_at IS NULL", [this.teamId, id, at]));
-  }
 }
 
 export class PostgresCoordinationStore implements CoordinationStore {
@@ -616,6 +568,8 @@ export interface CoordinationDependencies {
   store: CoordinationStore;
   runs: RunStore;
   agents: AgentStore;
+  /** The directory's agents: an agent of the host is one of them (ADR 0009, rule 6). */
+  directory: Pick<Directory, "agents" | "findTeam">;
   connections: ConnectionStore;
   sealer: TeamSealer;
   work: Work;
@@ -630,7 +584,7 @@ export interface CoordinationDependencies {
 }
 
 export function createCoordination(deps: CoordinationDependencies) {
-  const { store, runs, agents, connections, sealer, work } = deps;
+  const { store, runs, agents, directory, connections, sealer, work } = deps;
   const now = deps.now ?? (() => new Date());
   const notifier = deps.notifier ?? noNotifier;
   const loopHours = deps.loopHours ?? DEFAULT_LOOP_HOURS;
@@ -822,11 +776,25 @@ export function createCoordination(deps: CoordinationDependencies) {
     return { text: `${outcome}: ${agent.name} in session ${received.sessionId}.` };
   }
 
-  /** A live agent of the host in the space. */
-  async function liveOutside(teamId: string, agentId: string): Promise<OutsideAgent | undefined> {
-    const outside = await store.forTeam(teamId).findOutsideAgent(agentId);
-    return outside?.removedAt === null ? outside : undefined;
+  /**
+   * The space's agents of the host (ADR 0009, rule 6), oldest first: live
+   * agents of the directory's team without an owner that this server does
+   * not run.
+   */
+  async function hostAgents(teamId: string): Promise<DirectoryAgent[]> {
+    const here = new Set((await agents.forTeam(teamId).listAgents({ coordinator: true })).map((a) => a.id));
+    return (await directory.agents(teamId, { ownerUserId: null })).filter((a) => !here.has(a.id));
   }
+
+  /** A live agent of the host in the space (rule 6, for one id). */
+  async function liveOutside(teamId: string, agentId: string): Promise<DirectoryAgent | undefined> {
+    const [outside] = await directory.agents(teamId, { id: agentId, ownerUserId: null });
+    if (!outside || (await agents.forTeam(teamId).findAgent(agentId))) return undefined;
+    return outside;
+  }
+
+  /** An agent's name as the directory has it, removed or not (deleted for good: none). */
+  const nameOf = async (teamId: string, agentId: string) => (await directory.agents(teamId, { id: agentId, removed: true }))[0]?.name;
 
   /**
    * `delegate` to an agent of the host (requirement 0005, OA2): it holds the
@@ -834,7 +802,7 @@ export function createCoordination(deps: CoordinationDependencies) {
    * one that did not take this hand-over before is not offered it again.
    * The handing run goes on waiting.
    */
-  async function park(teamId: string, handOver: HandOver, outside: OutsideAgent): Promise<ToolAnswer> {
+  async function park(teamId: string, handOver: HandOver, outside: DirectoryAgent): Promise<ToolAnswer> {
     if (handOver.notTakenBy.includes(outside.id)) return fail(`${outside.name} did not take this hand-over: choose another agent, or decline.`);
     const missing = [...new Set(handOver.references.map((r) => r.connection))].filter((name) => name !== "host");
     if (missing.length > 0) return fail(`${outside.name} does not hold the connections the references need (${missing.join(", ")}): choose another agent, or decline.`);
@@ -866,9 +834,13 @@ export function createCoordination(deps: CoordinationDependencies) {
     return !run || ENDED_RUN_STATES.includes(run.state);
   }
 
-  /** Parked, its wait not over, its handing run still on: what may still be taken or withdrawn. */
+  /** Parked, its wait not over, its handing run still on, its agent of the host still live: what may still be taken or withdrawn. */
   const stillParked = async (teamId: string, handOver: HandOver) =>
-    handOver.outcome === null && handOver.parkedAgentId !== null && Date.parse(handOver.parkedUntil!) > now().getTime() && !(await handingEnded(teamId, handOver));
+    handOver.outcome === null &&
+    handOver.parkedAgentId !== null &&
+    Date.parse(handOver.parkedUntil!) > now().getTime() &&
+    !(await handingEnded(teamId, handOver)) &&
+    (await liveOutside(teamId, handOver.parkedAgentId)) !== undefined;
 
   /** A parked hand-over its agent of the host may still take: parked with it, the wait not over, its handing run still on. */
   async function parkedWith(teamId: string, agentId: string, handOverId: string): Promise<HandOver | undefined> {
@@ -936,7 +908,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       await decline(teamId, back, CAP_TEXT);
       if (await coordination.markCapped(monthOf(now()))) notifier.notify({ type: "coordinator.capped", teamId, month: monthOf(now()) });
     } else {
-      const cameBack = `came back: ${why((await coordination.findOutsideAgent(agentId))?.name ?? "the agent")}`;
+      const cameBack = `came back: ${why((await nameOf(teamId, agentId)) ?? "the agent")}`;
       // Unparked already: a wake that fails would leave it open and waiting on nothing, so it is declined.
       await wakeCoordinator(teamId, settings, back, cameBack).catch(() => decline(teamId, back, BACK_FAILED_TEXT));
     }
@@ -1113,7 +1085,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       case "joined":
         return { text: `joined: this is already under way in session ${handOver.toSessionId} (${agent?.name ?? "an agent"}), which was told.` };
       case "started":
-        if (handOver.toSessionId === null) return { text: `started: ${(await store.forTeam(teamId).findOutsideAgent(handOver.toAgentId!))?.name ?? "an agent"} (not on this server) took it on.` };
+        if (handOver.toSessionId === null) return { text: `started: ${(await nameOf(teamId, handOver.toAgentId!)) ?? "an agent"} (not on this server) took it on.` };
         return { text: `started: ${agent?.name ?? "an agent"} took it on in session ${handOver.toSessionId}.` };
       case "answered":
         return { text: IN_HAND.test(said) ? `answered: ${said}.` : `answered: the coordinator's answer:\n${envelope(said)}` };
@@ -1247,7 +1219,7 @@ export function createCoordination(deps: CoordinationDependencies) {
         case "write_record": {
           const record = typeof input["origin"] === "string" ? await coordination.findRecordByOrigin(input["origin"]) : undefined;
           if (!record) return fail("No record of that origin: records are kept for the origins hand-overs come from.");
-          const ids = new Set([...(await agents.forTeam(teamId).listAgents()), ...(await coordination.listOutsideAgents())].map((a) => a.id));
+          const ids = new Set([...(await agents.forTeam(teamId).listAgents()), ...(await hostAgents(teamId))].map((a) => a.id));
           const changes = recordChanges(input, ids);
           if (typeof changes === "string") return fail(changes);
           const before = record.doc ? (JSON.parse(await sealer.open(teamId, "record", record.doc)) as RecordDoc) : EMPTY_DOC;
@@ -1273,25 +1245,8 @@ export function createCoordination(deps: CoordinationDependencies) {
       const roster: { id: string; name: string; description: string; connections: string[]; outside?: true }[] = [];
       for (const agent of await agents.forTeam(teamId).listAgents())
         if (agent.ownerUserId === null) roster.push({ id: agent.id, name: agent.name, description: agent.description, connections: ["host", ...[...(await held(teamId, agent.id))].sort()] });
-      for (const agent of await store.forTeam(teamId).listOutsideAgents()) roster.push({ id: agent.id, name: agent.name, description: agent.description, connections: ["host"], outside: true });
+      for (const agent of await hostAgents(teamId)) roster.push({ id: agent.id, name: agent.name, description: agent.description, connections: ["host"], outside: true });
       return roster;
-    },
-
-    /**
-     * The host names an agent of its own in a team (OA1): made, or changed
-     * and live again. `hosted` when the id is an agent of this server.
-     */
-    async putOutside(teamId: string, given: { id: string; name: string; description: string }): Promise<OutsideAgent | "hosted"> {
-      if (await agents.forTeam(teamId).findAgent(given.id)) return "hosted";
-      return store.forTeam(teamId).putOutsideAgent(given, at());
-    },
-
-    /** The host removes one (OA1): what is parked with it goes back to the coordinator (OA5). */
-    async removeOutside(teamId: string, agentId: string): Promise<void> {
-      const coordination = store.forTeam(teamId);
-      await coordination.removeOutsideAgent(agentId, at());
-      if (!UUID.test(agentId)) return;
-      for (const handOver of await coordination.listParked(agentId)) await giveBack(teamId, handOver, agentId, (name) => `${name} was removed`);
     },
 
     /** The hand-overs waiting for an agent of the host (OA3, OA4); undefined when the space has no such live agent. */
@@ -1322,11 +1277,13 @@ export function createCoordination(deps: CoordinationDependencies) {
     /**
      * Each scheduler pass: what its handing run no longer waits for, however
      * that run ended, is withdrawn (OA7); what was parked longer than the
-     * wait goes back to the coordinator (OA5).
+     * wait, or with an agent removed meanwhile (ADR 0009, rule 7), goes back
+     * to the coordinator (OA5).
      */
     async returnUntaken(teamId: string): Promise<void> {
       for (const handOver of await store.forTeam(teamId).listParked())
         if (await handingEnded(teamId, handOver)) await withdrawEnded(teamId, handOver);
+        else if (!(await liveOutside(teamId, handOver.parkedAgentId!))) await giveBack(teamId, handOver, handOver.parkedAgentId!, (name) => `${name} was removed`);
         else if (Date.parse(handOver.parkedUntil!) <= now().getTime()) await giveBack(teamId, handOver, handOver.parkedAgentId!, (name) => `${name} did not take it within ${parkedHours} hours`);
     },
 
@@ -1337,7 +1294,7 @@ export function createCoordination(deps: CoordinationDependencies) {
       for (const handOver of await coordination.listParked()) {
         if (handOver.sessionId !== sessionId || !(await stillParked(teamId, handOver))) continue;
         const { need } = JSON.parse(await sealer.open(teamId, "hand-over", handOver.body)) as { need: string };
-        const agent = (await coordination.findOutsideAgent(handOver.parkedAgentId!))!;
+        const agent = (await liveOutside(teamId, handOver.parkedAgentId!))!;
         out.push({ id: handOver.id, agentId: agent.id, agentName: agent.name, need, createdAt: handOver.createdAt, until: handOver.parkedUntil! });
       }
       return out;

@@ -31,18 +31,18 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/mcp/` | The MCP client (revision 2026-07-28 and the older 2025-06-18, tasks, JSON or event streams) and OAuth sign-in at a service (discovery, PKCE, client ID metadata documents, registration) |
 | `src/tools.ts`, `src/connections.ts` | A run's tools: the host's and the team's own connections with each agent's credential, renewed when refused |
 | `src/store.ts`, `src/runs.ts` | Sessions (their labels, status and activity, the list's page), runs, steps, triggers, questions and usage on Postgres; a run read by its id across teams |
-| `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them |
+| `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them; each agent's name, owner and removal in the directory, written here in the same transaction, and the agents a host names |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
-| `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents, the hand-overs parked with them, given back or withdrawn |
+| `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents (derived from the directory), the hand-overs parked with them, given back or withdrawn |
 | `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
-| `src/directory/` | Users, teams, members, invitations and join codes, in the Postgres schema `directory` that another product may share; deleted users and each team's retention |
-| `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams and their owner marks removed, every team's own records kept |
+| `src/directory/` | Users, teams, members, invitations, join codes and agents, in the Postgres schema `directory` that another product may share (agents written by this server alone); deleted users and each team's retention |
+| `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams (in the directory too) and their owner marks removed, every team's own records kept; a team the directory no longer has emptied |
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
-| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers and its agents' routes |
+| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers, its naming of agents and its agents' routes |
 | `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |
 | `Dockerfile`, `docs/configuration.md` | The container and everything it is configured with |
 

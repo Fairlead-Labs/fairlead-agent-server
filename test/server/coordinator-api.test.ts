@@ -111,12 +111,11 @@ describe("the coordinator's setting (requirement 0005)", () => {
     expect((await put({ runsPerMonth: 1 })).body).toMatchObject({ runsPerMonth: 1 });
     const kinds = await inTeam(w.db, a.teamId, (tx) => tx.query("SELECT count(*)::int AS n FROM agents WHERE kind = 'coordinator'"));
     expect(kinds.rows).toEqual([{ n: 1 }]);
+    const second = randomUUID();
+    await w.db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'Second', now(), now())", [second, a.teamId]);
     await expect(
       inTeam(w.db, a.teamId, (tx) =>
-        tx.query(
-          `INSERT INTO agents (id, team_id, name, kind, limits, created_at, updated_at, version) VALUES ($1, $2, 'Second', 'coordinator', '{}', now(), now(), 1)`,
-          [randomUUID(), a.teamId],
-        ),
+        tx.query(`INSERT INTO agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $2, 'coordinator', '{}', now(), now(), 1)`, [second, a.teamId]),
       ),
     ).rejects.toThrow(/unique|duplicate/);
   });
