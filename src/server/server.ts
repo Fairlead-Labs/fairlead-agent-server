@@ -51,6 +51,8 @@ export interface ServerOptions {
   hostSourceCheck?: { url: string; token: () => Promise<string> };
   /** Who may send triggers; nobody by default. */
   senders?: TriggerSenders;
+  /** Who besides the host may act for its agents on their parked hand-overs and recall (requirement 0005, OA10); nobody by default. */
+  agentCallers?: TriggerSenders;
   /** Who may tell of a deleted account at `POST /users/deleted`: the sign-in service's identity (`hostIdentitySender`); nobody by default. */
   accountDeletionCallers?: TriggerSenders;
   /** Where the work is announced; nowhere by default. */
@@ -117,7 +119,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders,
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
