@@ -31,7 +31,7 @@ a space shows each of them what only one agent's grants reached.
 ## Decision
 
 1. **One coordinator per space, switched on per space.** A coordinator is
-   its own session kind, at most one per space (a team, or a user's
+   its own session kind, at most one per space (a team; there is no
    personal space). It is off until the space's admins switch it on and
    pick its model profile. It holds no credential at any service: it reads
    the space's work and delegates, and agents act under their own grants.
@@ -104,8 +104,7 @@ a space shows each of them what only one agent's grants reached.
    coordinator (an answer, delegated work) keeps the host's objects as
    sources and is otherwise bound to the agent receiving it; known to hold
    no source (people's messages only), it carries none; another
-   agent's binding is never carried over. People read and delete entries. A
-   personal space's memory is its user's alone.
+   agent's binding is never carried over. People read and delete entries.
 9. **A default memory in the server, replaceable behind a small contract**
    (`recall` for agents; confirmed changes written by the server). The
    server implements it in its own tables with row-level security. A team

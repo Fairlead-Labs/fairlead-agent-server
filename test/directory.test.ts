@@ -145,19 +145,18 @@ describe("the directory (requirement 0003)", () => {
     expect(refs[0]!.n).toBe(0);
   });
 
-  it("D13: a user's personal space is a team of kind personal, made once, with them its only admin; nobody joins it. Negative: invitations, codes, new members and role changes are refused", async () => {
+  it("D13: every team is a team, a one-member team too: it carries no kind, and nothing makes a personal space. Negative: no `personalSpace`, no `kind` or `personal_user_id` column", async () => {
     const [ada, bob] = [await user(), await user()];
-    const space = await directory.personalSpace(ada.id);
-    expect(space).toMatchObject({ kind: "personal", name: "Personal" });
-    expect((await directory.personalSpace(ada.id)).id).toBe(space.id);
-    expect((await directory.personalSpace(bob.id)).id).not.toBe(space.id);
-    expect(await directory.members(space.id)).toEqual([expect.objectContaining({ userId: ada.id, role: "admin" })]);
-    expect(await directory.findTeam(space.id)).toMatchObject({ kind: "personal" });
-    expect((await directory.teamsOf(ada.id)).find((team) => team.id === space.id)).toMatchObject({ kind: "personal" });
-    await expect(directory.invite(space.id, { email: "x@example.test", role: "member", expiresAt: later(24) })).rejects.toEqual(refused("invalid"));
-    await expect(directory.createJoinCode(space.id, { role: "member", expiresAt: later(24), uses: 1 })).rejects.toEqual(refused("invalid"));
-    await expect(directory.addMember(space.id, bob.id, "member")).rejects.toEqual(refused("invalid"));
-    await expect(directory.setRole(space.id, ada.id, "member")).rejects.toEqual(refused("invalid"));
-    await expect(directory.removeMember(space.id, ada.id)).rejects.toEqual(refused("invalid"));
+    const solo = await directory.createTeam(ada.id, "Ada");
+    expect(solo).toEqual({ id: solo.id, name: "Ada", createdAt: at.toISOString() });
+    expect(await directory.findTeam(solo.id)).toEqual(solo);
+    expect((await directory.teamsOf(ada.id)).find((team) => team.id === solo.id)).toEqual({ ...solo, role: "admin" });
+    expect((await directory.allTeams()).find((team) => team.id === solo.id)).toEqual(solo);
+    await directory.addMember(solo.id, bob.id, "member");
+    // Joined at the same instant: ordered by user id, so compared as a set.
+    expect((await directory.members(solo.id)).map((member) => member.userId).sort()).toEqual([ada.id, bob.id].sort());
+    expect("personalSpace" in directory).toBe(false);
+    const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
+    expect(rows.map((row) => row.column_name)).toEqual(["created_at", "id", "name", "retention_days"]);
   });
 });

@@ -56,7 +56,7 @@ export const READ_PLAYBOOK_TOOL: FunctionTool = {
 
 export interface PromptInput {
   agentName: string;
-  /** Null in a personal space. */
+  /** Null when the directory no longer knows the team. */
   teamName: string | null;
   timeZone: string;
   now: Date;
@@ -73,7 +73,7 @@ export function systemPrompt({ agentName, teamName, timeZone, now, playbooks, lo
   const weekday = new Intl.DateTimeFormat("en", { weekday: "long", timeZone }).format(now);
   const blocks = [
     [
-      teamName === null ? `You are ${agentName}, a personal agent.` : `You are ${agentName}, an agent of the team ${teamName}.`,
+      teamName === null ? `You are ${agentName}, an agent.` : `You are ${agentName}, an agent of the team ${teamName}.`,
       `Today is ${weekday}, ${today}, in your time zone (${timeZone}).`,
       "Your work arrives as messages: what happened at a service, or what a person asks. A summary of where the work stands may come first.",
       "You act only through your tools. Each tool is one of your grants at a service; a refusal is an answer about your permissions, never a fault: do not retry it in another form, say what you could not do.",

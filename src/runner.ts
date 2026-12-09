@@ -394,7 +394,7 @@ export function createRunner(deps: RunnerDependencies) {
       const team = await deps.directory.findTeam(this.teamId);
       if (this.coordinates) {
         // Fresh each run (ADR 0005 §1): what woke it, the records it carries, and the space's agents; no summary of earlier runs.
-        const system = coordinatorPrompt({ teamName: team?.kind === "personal" ? null : (team?.name ?? null), now: now(), roster: await deps.coordination!.roster(this.teamId), loopHours: deps.coordination!.loopHours });
+        const system = coordinatorPrompt({ teamName: team?.name ?? null, now: now(), roster: await deps.coordination!.roster(this.teamId), loopHours: deps.coordination!.loopHours });
         const fresh = (await this.takeTriggers()) ?? "Nothing new arrived.";
         this.transcript = { system, messages: [{ role: "user", content: [{ type: "text", text: fresh }] }], language: this.agent.language };
         await this.save({ model: { format: this.client.format, model: this.client.model }, waitingOn: null });
@@ -403,7 +403,7 @@ export function createRunner(deps: RunnerDependencies) {
       const language = this.agent.language;
       const system = systemPrompt({
         agentName: this.agent.name,
-        teamName: team?.kind === "personal" ? null : (team?.name ?? null),
+        teamName: team?.name ?? null,
         timeZone: this.agent.timeZone,
         now: now(),
         playbooks: playbooks[language],

@@ -95,10 +95,48 @@ describe("migrations (requirement 0002)", () => {
       [own, spaceOwn, shared, team, user, space],
     );
     await db.query(`INSERT INTO ${SERVER_SCHEMA}.agents (id, team_id, name, owner_user_id, profile_id, limits, created_at, updated_at, version) VALUES ($1, $2, 'Helper', $3, $4, '{}', now(), now(), 1)`, [agent, team, user, own]);
-    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0005").map((m) => m.name));
+    expect(await migrate(db, MIGRATIONS.filter((m) => m.name < "0016"), SERVER_SCHEMA)).toEqual(MIGRATIONS.filter((m) => m.name >= "0005" && m.name < "0016").map((m) => m.name));
     expect((await db.query<{ id: string }>(`SELECT id FROM ${SERVER_SCHEMA}.profiles ORDER BY id`)).rows.map((r) => r.id)).toEqual([spaceOwn, shared].sort());
     expect((await db.query(`SELECT profile_id, version FROM ${SERVER_SCHEMA}.agents`)).rows).toEqual([{ profile_id: null, version: 2 }]);
     expect((await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'profiles' AND column_name = 'owner_user_id'", [SERVER_SCHEMA])).rows).toEqual([]);
+    await db.close();
+  });
+
+  it("DS8: no personal space: every record of a space's goes with its directory team and members, then the directory's `kind` and `personal_user_id`; a team's records, a one-member team's too, stay", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0016"), SERVER_SCHEMA);
+    const s = SERVER_SCHEMA;
+    const [user, space, empty, team, solo] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 's', now()), ($2, 'i', 't', now())", [user, randomUUID()]);
+    const other = (await db.query<{ id: string }>("SELECT id FROM directory.users WHERE subject = 't'")).rows[0]!.id;
+    await db.query(
+      "INSERT INTO directory.teams (id, name, kind, personal_user_id, created_at) VALUES ($1, 'Personal', 'personal', $2, now()), ($3, 'Personal', 'personal', $4, now()), ($5, 'Finance', 'team', NULL, now()), ($6, 'Ada', 'team', NULL, now())",
+      [space, user, empty, other, team, solo],
+    );
+    await db.query("INSERT INTO directory.members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'admin', now()), ($3, $4, 'admin', now()), ($5, $2, 'admin', now()), ($6, $2, 'admin', now())", [space, user, empty, other, team, solo]);
+    const seed = async (teamId: string) => {
+      const [profile, agent, session, run] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      await db.query(`INSERT INTO ${s}.profiles (id, team_id, doc, created_at, updated_at, version) VALUES ($1, $2, '{}', now(), now(), 1)`, [profile, teamId]);
+      await db.query(`INSERT INTO ${s}.agents (id, team_id, name, owner_user_id, profile_id, limits, created_at, updated_at, version) VALUES ($1, $2, 'Mine', $3, $4, '{}', now(), now(), 1)`, [agent, teamId, user, profile]);
+      await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, 'own')`, [session, teamId, agent]);
+      await db.query(`INSERT INTO ${s}.runs (id, team_id, session_id, agent_id, state, cause, queued_at, version) VALUES ($1, $2, $3, $4, 'queued', 'trigger', now(), 1)`, [run, teamId, session, agent]);
+      await db.query(`INSERT INTO ${s}.steps (id, team_id, run_id, n, kind, at) VALUES ($1, $2, $3, 1, 'model', now())`, [randomUUID(), teamId, run]);
+      await db.query(`INSERT INTO ${s}.memory_entries (id, team_id, text, sources, origin, confirmed_by, created_at, updated_at) VALUES ($1, $2, '{}', '[]', 'o', $3, now(), now())`, [randomUUID(), teamId, user]);
+    };
+    for (const teamId of [space, team, solo]) await seed(teamId);
+
+    expect(await migrateDatabase(db)).toEqual(["0016-no-personal-spaces"]);
+    const tables = ["profiles", "agents", "sessions", "runs", "steps", "memory_entries"];
+    for (const table of tables) {
+      expect((await db.query(`SELECT 1 FROM ${s}.${table} WHERE team_id = $1`, [space])).rows, table).toEqual([]);
+      for (const kept of [team, solo]) expect((await db.query(`SELECT 1 FROM ${s}.${table} WHERE team_id = $1`, [kept])).rows, table).toHaveLength(1);
+    }
+    expect((await db.query<{ id: string }>("SELECT id FROM directory.teams ORDER BY name")).rows.map((r) => r.id)).toEqual([solo, team]);
+    expect((await db.query("SELECT 1 FROM directory.members WHERE team_id IN ($1, $2)", [space, empty])).rows).toEqual([]);
+    expect((await db.query("SELECT 1 FROM directory.members WHERE user_id = $1", [user])).rows, "their teams' memberships stay").toHaveLength(2);
+    const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
+    expect(rows.map((r) => r.column_name)).toEqual(["created_at", "id", "name", "retention_days"]);
     await db.close();
   });
 

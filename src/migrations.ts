@@ -638,6 +638,23 @@ const MEMORY = [
   `ALTER TABLE credit_reserves ADD COLUMN reserved_at timestamptz NOT NULL DEFAULT now()`,
 ];
 
+/**
+ * No personal space (requirement 0003, *Teams*): every record of a
+ * directory team of kind `personal` goes, children first, then those teams
+ * (their members, invitations and codes with them), then the directory's
+ * `kind` and `personal_user_id` with their check. The directory's columns
+ * are dropped here rather than in its own list: migration 0005 above, and a
+ * sharing product's older migrations, name them, and a new database applies
+ * the directory's list before either.
+ */
+const NO_PERSONAL_SPACES: readonly string[] = [
+  ...["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "profiles", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_keys"].map(
+    (table) => `DELETE FROM ${table} WHERE team_id IN (SELECT id::text FROM directory.teams WHERE kind = 'personal')`,
+  ),
+  `DELETE FROM directory.teams WHERE kind = 'personal'`,
+  `ALTER TABLE directory.teams DROP COLUMN kind, DROP COLUMN personal_user_id`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -654,6 +671,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0013-session-origin", statements: SESSION_ORIGIN },
   { name: "0014-coordinator", statements: COORDINATOR },
   { name: "0015-memory", statements: MEMORY },
+  { name: "0016-no-personal-spaces", statements: NO_PERSONAL_SPACES },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

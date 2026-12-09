@@ -80,26 +80,26 @@ const rowsIn = async (teamId: string, sql: string) => (await inTeam(w.db, teamId
 const userRow = async (subject: string) =>
   (await w.db.query<{ email: string | null; deleted_at: Date | null }>("SELECT email, deleted_at FROM directory.users WHERE issuer = $1 AND subject = $2", [issuer.url, subject])).rows[0];
 
-/** A person with a personal space (an agent, a profile, a session) and, in a team, a personal agent on the team's profile with an open session, owner marks on a team agent's session and as its default owner. */
+/** A person with a one-member team of their own (a team agent on its profile with a session) and, in a team, a personal agent on the team's profile with an open session, owner marks on a team agent's session and as its default owner. */
 async function personWithEverything(admin: Person, teamId: string, teamAgentId: string) {
   const who = await person();
   expect((await request(admin.token, "POST", `/teams/${teamId}/members`, { userId: who.id, role: "member" })).status).toBe(204);
-  const space = (await request(who.token, "POST", "/me/personal-space")).body.id as string;
-  const spaceProfile = await request(who.token, "POST", `/teams/${space}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
-  const spaceAgent = await request(who.token, "POST", `/teams/${space}/agents`, { name: "Mine", personal: true, profileId: spaceProfile.body.id });
-  expect((await request(who.token, "POST", `/teams/${space}/agents/${spaceAgent.body.id}/sessions`, { message: "Sort my mail." })).status).toBe(201);
-  expect((await request(who.token, "PUT", `/teams/${space}/session-settings`, { toolDetails: "team" })).status).toBe(200);
+  const solo = (await request(who.token, "POST", "/teams", { name: "Mine" })).body.id as string;
+  const soloProfile = await request(who.token, "POST", `/teams/${solo}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
+  const soloAgent = await request(who.token, "POST", `/teams/${solo}/agents`, { name: "Mine", profileId: soloProfile.body.id });
+  expect((await request(who.token, "POST", `/teams/${solo}/agents/${soloAgent.body.id}/sessions`, { message: "Sort my mail." })).status).toBe(201);
+  expect((await request(who.token, "PUT", `/teams/${solo}/session-settings`, { toolDetails: "team" })).status).toBe(200);
   const profile = await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
   const agent = await request(who.token, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId: profile.body.id });
   const session = await request(who.token, "POST", `/teams/${teamId}/agents/${agent.body.id}/sessions`, { message: "Draft the minutes." });
   expect(session.status).toBe(201);
   const teamSession = await request(admin.token, "POST", `/teams/${teamId}/agents/${teamAgentId}/sessions`, { message: "Book invoice 7.", ownerUserIds: [admin.id, who.id] });
   expect(teamSession.status).toBe(201);
-  return { who, space, agentId: agent.body.id as string, profileId: profile.body.id as string, sessionId: session.body.sessionId as string, teamSessionId: teamSession.body.sessionId as string };
+  return { who, solo, agentId: agent.body.id as string, profileId: profile.body.id as string, sessionId: session.body.sessionId as string, teamSessionId: teamSession.body.sessionId as string };
 }
 
 describe("deleted accounts (requirement 0003)", () => {
-  it("DL1–DL3: the sign-in service's identity marks the user deleted; their personal space's records, their personal agents in teams and their owner marks go; another user's stay", async () => {
+  it("DL1–DL3: the sign-in service's identity marks the user deleted; their personal agents in teams and their owner marks go; a team's own records stay, a one-member team's too; another user's stay", async () => {
     const admin = await person();
     const teamId = (await request(admin.token, "POST", "/teams", { name: "Finance" })).body.id as string;
     const teamAgent = await request(admin.token, "POST", `/teams/${teamId}/agents`, { name: "Clerk" });
@@ -114,10 +114,10 @@ describe("deleted accounts (requirement 0003)", () => {
     expect(await userRow(ada.who.subject)).toMatchObject({ email: null, deleted_at: w.at });
     expect((await request(ada.who.token, "GET", "/me")).status).toBe(401);
     expect((await request(ada.who.token, "GET", `/teams/${teamId}/agents`)).status).toBe(401);
-    // DL2: nothing of the server's in the personal space; the directory's space stays for a sharing product to remove.
-    for (const table of ["agents", "profiles", "sessions", "session_activity", "team_session_settings", "runs", "triggers", "usage", "team_keys"])
-      expect(await rowsIn(ada.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
-    expect((await w.db.query("SELECT 1 FROM directory.teams WHERE id = $1", [ada.space])).rows).toHaveLength(1);
+    // Negative (DL2): a team the person alone was in is a team like any: its agents, profiles, sessions and settings stay, and so does its directory row.
+    for (const table of ["agents", "profiles", "sessions", "session_activity", "team_session_settings"])
+      expect((await rowsIn(ada.solo, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
+    expect((await w.db.query("SELECT 1 FROM directory.teams WHERE id = $1", [ada.solo])).rows).toHaveLength(1);
     // DL2: the personal agent in the team removed, its session closed; the team's profile it used stays.
     expect((await w.agents.forTeam(teamId).findAgent(ada.agentId))?.removedAt).not.toBeNull();
     expect(await w.store.forTeam(teamId).findSession(ada.sessionId)).toMatchObject({ state: "closed", closeReason: "agent-removed" });
@@ -129,7 +129,7 @@ describe("deleted accounts (requirement 0003)", () => {
     // Negative: another user's records are untouched.
     expect(await userRow(bob.who.subject)).toMatchObject({ deleted_at: null });
     expect((await request(bob.who.token, "GET", "/me")).status).toBe(200);
-    for (const table of ["agents", "session_activity", "team_session_settings"]) expect((await rowsIn(bob.space, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
+    for (const table of ["agents", "session_activity", "team_session_settings"]) expect((await rowsIn(bob.solo, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
     expect((await w.agents.forTeam(teamId).findAgent(bob.agentId))?.removedAt).toBeNull();
     expect(await w.store.forTeam(teamId).findSession(bob.sessionId)).toMatchObject({ state: "open" });
     expect(await w.agents.forTeam(teamId).findProfile(bob.profileId)).toBeDefined();
@@ -142,49 +142,18 @@ describe("deleted accounts (requirement 0003)", () => {
     expect(await userRow(ada.who.subject)).toMatchObject({ deleted_at: first });
   });
 
-  it("DL2: a personal space with a coordinator, its records and hand-overs goes too", async () => {
-    const who = await person();
-    const space = (await request(who.token, "POST", "/me/personal-space")).body.id as string;
-    const profileId = (await request(who.token, "POST", `/teams/${space}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" })).body.id as string;
-    expect((await request(who.token, "PUT", `/teams/${space}/coordinator`, { enabled: true, profileId })).status).toBe(200);
-    const agentId = (await request(who.token, "POST", `/teams/${space}/agents`, { name: "Mine", personal: true, profileId })).body.id as string;
-    const sessionId = (await request(who.token, "POST", `/teams/${space}/agents/${agentId}/sessions`, { message: "Sort my mail." })).body.sessionId as string;
-    const [run] = await w.store.forTeam(space).listRuns({ sessionId });
-    const records = w.coordination.store.forTeam(space);
-    const record = await records.recordFor(sessionId, w.at.toISOString());
-    await records.insertHandOver({
-      id: randomUUID(), teamId: space, recordId: record.id, runId: run!.id, sessionId, agentId, references: [], body: await w.sealer.seal(space, "hand-over", "{}"),
-      outcome: null, answer: null, toAgentId: null, toSessionId: null, createdAt: w.at.toISOString(), answeredAt: null, sources: null,
-    });
-
-    expect((await deletion(who.subject)).status).toBe(204);
-    for (const table of ["hand_overs", "coordination_records", "coordinators", "agents", "sessions", "profiles"])
-      expect(await rowsIn(space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
-  });
-
-  it("DL2: a personal space's memory entries and proposals go; they leave every team proposal's owners, another's proposals untouched", async () => {
+  it("DL2: they leave every team memory proposal's owners; another's marks untouched", async () => {
     const admin = await person();
     const teamId = (await request(admin.token, "POST", "/teams", { name: "Finance" })).body.id as string;
     const teamAgent = await request(admin.token, "POST", `/teams/${teamId}/agents`, { name: "Clerk" });
     const ada = await personWithEverything(admin, teamId, teamAgent.body.id);
     const bob = await personWithEverything(admin, teamId, teamAgent.body.id);
     const stamp = w.at.toISOString();
-    for (const who of [ada, bob]) {
-      const [spaceSession] = await rowsIn(who.space, "SELECT id FROM sessions WHERE team_id = $1");
-      await inTeam(w.db, who.space, async (tx) => {
-        await tx.query("INSERT INTO memory_entries (id, team_id, text, sources, origin, confirmed_by, created_at, updated_at) VALUES ($1, $2, '{}', '[]', 'o', $3, $4, $4)", [randomUUID(), who.space, who.who.id, stamp]);
-        await tx.query("INSERT INTO memory_proposals (id, team_id, session_id, lines, owner_user_ids, created_at, claimed_at) VALUES ($1, $2, $3, NULL, $4, $5, $5)", [randomUUID(), who.space, spaceSession!["id"], [who.who.id], stamp]);
-      });
-    }
     await inTeam(w.db, teamId, (tx) =>
       tx.query("INSERT INTO memory_proposals (id, team_id, session_id, lines, owner_user_ids, created_at, claimed_at) VALUES ($1, $2, $3, NULL, $4, $5, $5)", [randomUUID(), teamId, ada.teamSessionId, [admin.id, ada.who.id, bob.who.id], stamp]),
     );
 
     expect((await deletion(ada.who.subject)).status).toBe(204);
-    for (const table of ["memory_entries", "memory_proposals"]) {
-      expect(await rowsIn(ada.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toEqual([]);
-      expect(await rowsIn(bob.space, `SELECT 1 FROM ${table} WHERE team_id = $1`), table).toHaveLength(1);
-    }
     expect((await rowsIn(teamId, "SELECT owner_user_ids FROM memory_proposals WHERE team_id = $1"))[0]!["owner_user_ids"]).toEqual([admin.id, bob.who.id]);
   });
 

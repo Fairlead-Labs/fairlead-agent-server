@@ -133,10 +133,6 @@ describe("session settings (requirement 0004)", () => {
       maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
 
-    // A personal space's person is its admin.
-    const ada = await person();
-    const space = (await request(ada, "POST", "/me/personal-space")).body.id as string;
-    expect((await request(ada, "PUT", `/teams/${space}/session-settings`, { personalSessions: "team" })).body.personalSessions.value).toBe("team");
   });
 
   it("AS27: an agent works at most the session settings' active sessions, the team's number over the installation's, its own over both; while the installation fixes the number it is the most anyone gets, a lower number of the team's or the agent's still applying", async () => {

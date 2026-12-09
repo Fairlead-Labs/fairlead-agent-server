@@ -9,7 +9,10 @@ import type { TransactionalSqlDatabase } from "../db/sql-database.js";
  * ledger to know the version it finds. No other import of this repository
  * is needed for that (the `./directory` export).
  *
- * A released migration is never edited: a change is a new entry.
+ * A released migration is never edited: a change is a new entry. One
+ * change is the server's: its migration `0016-no-personal-spaces` dropped
+ * `teams.kind` and `teams.personal_user_id` with their check, after the
+ * migrations that name them on both sides ran.
  */
 export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
   {

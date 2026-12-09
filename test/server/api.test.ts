@@ -225,16 +225,9 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).status).toBe(404);
   });
 
-  it("AS2: a personal space is a user's own: their agents there, nobody else's; nobody joins it", async () => {
-    const [ada, bob] = [await person(), await person()];
-    const space = await request(ada, "POST", "/me/personal-space");
-    expect(space.body).toMatchObject({ kind: "personal" });
-    expect((await request(ada, "POST", "/me/personal-space")).body.id).toBe(space.body.id);
-    const agent = await request(ada, "POST", `/teams/${space.body.id}/agents`, { name: "Mine", personal: true });
-    expect(agent.status).toBe(201);
-    expect((await request(bob, "GET", `/teams/${space.body.id}/agents`)).status).toBe(404);
-    expect((await request(ada, "POST", `/teams/${space.body.id}/members`, { userId: bob.id, role: "member" })).status).toBe(400);
-    expect((await request(ada, "POST", `/teams/${space.body.id}/join-codes`, {})).status).toBe(400);
+  it("negative (AS2): there is no personal space: `POST /me/personal-space` is 404, and a person's own agent lives in a team", async () => {
+    const ada = await person();
+    expect((await request(ada, "POST", "/me/personal-space")).status).toBe(404);
   });
 });
 
