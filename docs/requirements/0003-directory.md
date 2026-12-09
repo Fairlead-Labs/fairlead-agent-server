@@ -132,7 +132,9 @@ directory sets it from its own plans.
 
 Every call is a signed-in user's, judged by the caller's own roles:
 
-- `GET /me`: the user, their teams and their open invitations;
+- `GET /me`: the user, their teams, their open invitations and what the
+  host manages (`managed`, [requirement 0002](0002-hosting-and-keys.md),
+  *What a host manages*);
 - teams: create, rename, remove;
 - members: list, assign, change role, remove, leave;
 - invitations: create, list, revoke, accept;
@@ -140,6 +142,12 @@ Every call is a signed-in user's, judged by the caller's own roles:
 
 A non-member gets 404 for a team, a member without the admin role 403 for
 its writes. Anyone may leave a team, the last admin excepted.
+
+Where the host manages `directory`, every write above (teams, members and
+leaving, invitations and accepting one, join codes and joining, a
+personal space) is 403 `Managed by the host`, an installation admin's
+too; the host writes the directory's tables with its own database role.
+The reads stay.
 
 ## Acceptance criteria
 
@@ -169,6 +177,7 @@ its writes. Anyone may leave a team, the last admin excepted.
 | DA5 | The hourly pass deletes an agent removed longer ago than the team's retention, with this server's row, its sessions, runs and steps; memory entries, coordination records and usage stay. Negative: one removed within the retention, and another team's under its own retention, stay | `test/runner.test.ts` |
 | DA6 | A team the directory no longer has loses its agents with it, and every other row of the server's at the hourly pass, its key last. Negative: another team's rows stay | `test/runner.test.ts` |
 | D13 | Every team is a team, one with one member too: it carries no kind, and others join it like any. Negative: nothing makes a personal space (`POST /me/personal-space` 404); the directory's teams have no `kind` or `personal_user_id`; a database that had personal spaces keeps none of their records or directory rows, every team's kept (migration `0016-no-personal-spaces`) | `test/directory.test.ts`, `test/server/api.test.ts` (AS2), `test/migrations.test.ts` (DS8) |
+| HM5 | Where the host manages `directory`, members and invitations are still read. Negative: creating, renaming and removing a team, adding, changing and removing members (leaving too), invitations, join codes and joining are 403 `Managed by the host` and change nothing; where the host manages only other kinds they are people's | `test/server/host-manages.test.ts` |
 
 ## Open items
 

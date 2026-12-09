@@ -203,6 +203,23 @@ describe("the entry point", () => {
     expect((await start(PORTABLE)).output).toContain("host agent caller none");
   }, 20_000);
 
+  it("HM1: HOST_MANAGES lists what the host manages (ADR 0010); unset, nothing (requirement 0002)", async () => {
+    expect((await start({ ...PORTABLE, HOST_MANAGES: "agents, sessions,coordinator,directory,connections" })).output).toContain("the host manages agents, sessions, coordinator, directory, connections");
+    expect((await start(PORTABLE)).output).toContain("the host manages nothing");
+  }, 20_000);
+
+  it.each([
+    ["an unknown kind", { ...PORTABLE, HOST_MANAGES: `agents,${CANARY}` }, "HOST_MANAGES must list kinds of agents, sessions, coordinator, directory, connections"],
+    ["an empty entry", { ...PORTABLE, HOST_MANAGES: "agents,,sessions" }, "HOST_MANAGES must list kinds of"],
+    ["no host credential", { ...PORTABLE, ...NO_HOST, HOST_MANAGES: "agents" }, "HOST_MANAGES needs the host's credential (HOST_TOKEN or HOST_ISSUER)"],
+  ])("negative (HM1): HOST_MANAGES with %s stops the start, its value never echoed", async (_case, env, message) => {
+    const { code, output } = await start(env);
+    expect(code).toBe(1);
+    expect(output).toContain(message);
+    expect(output).not.toContain(CANARY);
+    expect(output).not.toContain("listening");
+  });
+
   it("OA5: COORDINATOR_PARKED_HOURS sets how long a hand-over parked with an agent of the host waits, 72 hours unless set (requirement 0005)", async () => {
     expect((await start(PORTABLE)).output).toContain("a hand-over parked with an agent of the host waits 72 hours");
     expect((await start({ ...PORTABLE, COORDINATOR_PARKED_HOURS: "48" })).output).toContain("a hand-over parked with an agent of the host waits 48 hours");

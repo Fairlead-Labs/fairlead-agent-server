@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { DirectoryError, type Directory, type DirectoryUser, type TeamRole } from "../directory/index.js";
+import { managedGuard, MANAGED_KINDS, type ManagedKind } from "./managed.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 
 export interface DirectoryAppDependencies {
@@ -8,6 +9,8 @@ export interface DirectoryAppDependencies {
   verify: (token: string) => Promise<Caller | undefined>;
   /** Who may create teams: every signed-in user, or installation admins only. */
   teamCreation: "users" | "admins";
+  /** The kinds a host manages (ADR 0010): `directory` refuses a person's writes here; `GET /me` lists them all. None by default. */
+  managed?: readonly ManagedKind[];
 }
 
 type Env = { Variables: { caller: Caller; user: DirectoryUser } };
@@ -24,8 +27,9 @@ const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000);
  * admin is 403. An installation admin may list and remove teams and is not
  * thereby a member of any.
  */
-export function createDirectoryApp({ directory, verify, teamCreation }: DirectoryAppDependencies): Hono<Env> {
+export function createDirectoryApp({ directory, verify, teamCreation, managed = [] }: DirectoryAppDependencies): Hono<Env> {
   const app = new Hono<Env>();
+  const managedKinds = MANAGED_KINDS.filter((kind) => managed.includes(kind));
 
   app.use(async (c, next) => {
     // Mounted after the server's API, whose sign-in already named the caller.
@@ -46,6 +50,8 @@ export function createDirectoryApp({ directory, verify, teamCreation }: Director
     c.set("user", user);
     return next();
   });
+  // What the host manages is never a person's to change (ADR 0010, rule 3).
+  app.use(managedGuard(new Set(managedKinds)));
 
   app.onError((error, c) => {
     if (!(error instanceof DirectoryError)) throw error;
@@ -70,6 +76,7 @@ export function createDirectoryApp({ directory, verify, teamCreation }: Director
       user: { id: user.id, email: user.email },
       admin: caller.admin,
       mayCreateTeams: mayCreate(caller),
+      managed: managedKinds,
       teams: await directory.teamsOf(user.id),
       invitations: user.email ? (await directory.invitationsFor(user.email)).map(({ email: _email, ...invitation }) => invitation) : [],
     });

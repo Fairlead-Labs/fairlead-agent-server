@@ -80,10 +80,13 @@ scheduler in the same process.
   token of a configured OIDC issuer for a configured audience and subject,
   or a configured bearer token (`HOST_ISSUER`, `HOST_AUDIENCE`,
   `HOST_SUBJECT`, or `HOST_TOKEN`). With the same credential it keeps a
-  team's credit ([requirement 0006](0006-instance-models-and-credit.md)),
-  names every agent of a team ([requirement 0004](0004-agents-sessions-connections.md),
-  *Agents a host names*) and speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
-  *Agents of the host*); it may do nothing else through the API.
+  team's credit ([requirement 0006](0006-instance-models-and-credit.md))
+  and its hold ([requirement 0004](0004-agents-sessions-connections.md),
+  *A team's hold*), names every agent of a team ([requirement 0004](0004-agents-sessions-connections.md),
+  *Agents a host names*), speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
+  *Agents of the host*) and, while it manages the coordinator, writes a
+  space's coordinator setting ([requirement 0005](0005-coordinators-and-memory.md));
+  it may do nothing else through the API, and never acts as a person.
 - **The host webhook.** Where one is configured (`HOST_WEBHOOK_URL`), the
   server tells it of each new question, each answer and each run that
   waits or ends, by ids and kinds only (never a question's text), signed by Standard Webhooks (`HOST_WEBHOOK_SECRET`) or carrying a Google
@@ -93,6 +96,37 @@ scheduler in the same process.
 
 A trigger is answered at once; its work is claimed by compare-and-set, so
 work sent twice is done once, and one failing run does not stop the rest.
+
+## What a host manages
+
+An installation may list what its host manages
+([ADR 0010](../adr/0010-what-a-host-manages.md)): `HOST_MANAGES`, a
+comma-separated list of kinds. Unset or empty, the host manages nothing
+and the API is as without it. A kind listed without the host's
+credential (`HOST_TOKEN` or `HOST_ISSUER`), or an unknown kind, stops the
+start.
+
+| Kind | What people no longer change through this API | How the host does it |
+|------|-----------------------------------------------|----------------------|
+| `agents` | Making an agent (a team's or a personal one), its name and description, removing it. Its other settings and its pause stay people's | It names agents by id ([requirement 0004](0004-agents-sessions-connections.md), *Agents a host names*) |
+| `sessions` | Starting a session by hand. A session's messages, owners, close, stop and answers stay people's | A trigger carrying the person's first message ([requirement 0004](0004-agents-sessions-connections.md), *Work intake*) |
+| `coordinator` | A space's coordinator setting | Its credential at the same path ([requirement 0005](0005-coordinators-and-memory.md)) |
+| `directory` | Teams, members (leaving too), invitations and join codes | It writes the directory's tables with its own database role ([requirement 0003](0003-directory.md)) |
+| `connections` | A team's connections and its agents' credentials for them | Nobody adds one: the agents reach the host connection alone |
+
+**One table, one guard.** Every route that changes something (POST, PUT,
+PATCH, DELETE) has one entry in `src/server/managed.ts`: a kind, or none
+(people's alone, or a caller's who is no person: the host, its agent
+caller, the sign-in service). A route whose kind covers only some of its
+body's fields (an agent's `PATCH`: `name`, `description`) is managed when
+the body names one of them. A person's call to a route of a managed kind
+is answered 403 `{ "error": "Managed by the host" }`, before anything
+else is checked and whoever the person is, an installation admin too.
+Reads are never managed. A route the host also calls checks the host's
+credential first and serves it; any other caller is a person, signed in
+as ever, who meets the guard. `GET /me` lists the managed kinds,
+`managed: [...]` (empty when none), so a client leaves out what it cannot
+do.
 
 ## Keys
 
@@ -122,6 +156,10 @@ work sent twice is done once, and one failing run does not stop the rest.
 | HK13 | `CORS_ORIGINS`' origins get their preflights answered and their calls' `Access-Control-Allow-Origin`, on the agents' API and the directory's. Negative: another origin, or any while none is configured, gets no CORS header; a value that is not https (http only on loopback), has a path, a query or an empty entry, or is not a URL stops the start, never echoed | `test/server/api.test.ts`, `test/server/startup-config.test.ts` |
 | HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
+| HM1 | `HOST_MANAGES` lists the kinds the host manages, logged at the start; unset, the host manages nothing. Negative: an unknown kind or an empty entry, or a kind without the host's credential, stops the start, the value never echoed; the package export refuses kinds without `senders` | `test/server/startup-config.test.ts`, `test/server/host-manages.test.ts` |
+| HM2 | Every route that changes something has exactly one entry in the table of kinds, and every entry is a route: held to the router; every kind names routes | `test/server/host-manages.test.ts` |
+| HM3 | Negative: a person's call to every route of a managed kind is 403 `Managed by the host`, the team's admin and an installation admin alike, and changes nothing; a route of no kind is never refused so; with no kinds listed nothing is refused | `test/server/host-manages.test.ts` |
+| HM4 | `GET /me` lists the managed kinds; none without a list | `test/server/host-manages.test.ts` |
 | HK7 | A team's first seal makes its key, wrapped under an AAD naming team and key; later seals and other processes reuse it; two first seals at once store one key. Negative: a value opens only for its team and purpose, untouched, under its key; a wrapped key moved to another team's row does not unwrap; a refusing key service leaves nothing stored or sealed | `test/keys.test.ts`, `test/server/startup-config.test.ts` |
 | HK8 | `KeyWrapper` is the only thing the sealer knows of a key service; Cloud KMS is one adapter | `test/keys.test.ts` |
 | HK9 | A local key is another: no service is called, and another process with the same key opens what one sealed | `test/keys.test.ts` |

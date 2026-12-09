@@ -735,6 +735,22 @@ const AGENTS_IN_DIRECTORY = [
    $$`,
 ];
 
+/**
+ * A team's hold (ADR 0010, rule 6): while its row is there no run of the
+ * team starts. A row needs no other, so `gone_teams()` reads it too.
+ */
+const TEAM_HOLDS = [
+  `CREATE TABLE team_holds (
+        team_id    text PRIMARY KEY,
+        held_since timestamptz NOT NULL
+      )`,
+  ...rls("team_holds"),
+  `CREATE OR REPLACE FUNCTION gone_teams() RETURNS SETOF text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = ${SERVER_SCHEMA}, pg_temp AS $$
+     ${[...ANCHOR_TABLES, "team_holds"].map((table) => `SELECT team_id FROM ${table}`).join(" UNION ")}
+     EXCEPT SELECT id::text FROM directory.teams
+   $$`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -754,6 +770,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0016-no-personal-spaces", statements: NO_PERSONAL_SPACES },
   { name: "0017-outside-agents", statements: OUTSIDE_AGENTS },
   { name: "0018-agents-in-directory", statements: AGENTS_IN_DIRECTORY },
+  { name: "0019-team-holds", statements: TEAM_HOLDS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

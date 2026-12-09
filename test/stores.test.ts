@@ -2,12 +2,13 @@ import type { PGlite } from "@electric-sql/pglite";
 import { randomBytes, randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_SESSION_SETTINGS, dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresCreditStore, PostgresRunStore, PostgresSessionSettingsStore, type Run, type Session } from "../src/index.js";
+import { inTeam } from "../src/db/sql-database.js";
 import { database, directoryTeam, directoryUser, newAgent, newProfile, T0 } from "./support/db.js";
 
 /**
  * The stores on real Postgres semantics (PGlite), as a role row-level
  * security applies to: requirement 0001 (RN1, RN2, RN20) and requirement
- * 0004 (AS1, AS6, AS10, AS14, AS15, AS17, AS21–AS23). Every test works in teams of its own.
+ * 0004 (AS1, AS6, AS10, AS14, AS15, AS17, AS21–AS23, HM11). Every test works in teams of its own.
  */
 
 let db: PGlite;
@@ -82,6 +83,38 @@ describe("the runs store (requirement 0001)", () => {
     expect((a ?? b)!).toMatchObject({ state: "working", claimedAt: T0, sliceStartedAt: T0 });
     await expect(team.insertRun(runOf(session)), "a second open run of the session").rejects.toMatchObject({ code: "23505" });
     expect(await runs.findRun(queued.id)).toEqual({ id: queued.id, teamId, agentId: agent.id, sessionId: session.id, state: "working", sliceStartedAt: T0 });
+  });
+
+  it("HM11: a held team's queued run is not claimed; a second hold keeps the first time; lifted, the run is claimed (ADR 0010, rule 6)", async () => {
+    const { team, session } = await teamWithSession();
+    const queued = runOf(session);
+    await team.insertRun(queued);
+    expect(await team.held()).toBeNull();
+    expect(await team.setHeld(true, T0)).toBe(T0);
+    expect(await team.setHeld(true, later(5))).toBe(T0);
+    expect(await team.claim(queued.id, new Date(later(6)))).toBeUndefined();
+    expect(await team.findRun(queued.id)).toMatchObject({ state: "queued" });
+    expect(await team.setHeld(false, later(7))).toBeNull();
+    expect(await team.setHeld(false, later(7)), "lifted twice").toBeNull();
+    expect(await team.claim(queued.id, new Date(later(8)))).toMatchObject({ state: "working" });
+  });
+
+  it("negative (HM11): one team's hold neither holds, lifts nor shows for another; row-level security keeps its row to its team", async () => {
+    const a = await teamWithSession();
+    const b = await teamWithSession();
+    const queued = runOf(b.session);
+    await b.team.insertRun(queued);
+    await a.team.setHeld(true, T0);
+    expect(await b.team.held()).toBeNull();
+    expect(await b.team.setHeld(false, T0)).toBeNull();
+    expect(await a.team.held(), "b's lift is its own").toBe(T0);
+    expect(await b.team.claim(queued.id, new Date(T0))).toMatchObject({ state: "working" });
+    expect((await db.query("SELECT team_id FROM team_holds")).rows, "no team bound").toEqual([]);
+    expect((await inTeam(db, b.teamId, (tx) => tx.query("SELECT team_id FROM team_holds"))).rows).toEqual([]);
+    await expect(inTeam(db, b.teamId, (tx) => tx.query("INSERT INTO team_holds (team_id, held_since) VALUES ($1, $2)", [a.teamId, T0])), "a hold for another team").rejects.toThrow(/row-level security/);
+    await inTeam(db, b.teamId, (tx) => tx.query("DELETE FROM team_holds WHERE team_id = $1", [a.teamId]));
+    expect(await a.team.held(), "another team's delete reaches nothing").toBe(T0);
+    await a.team.setHeld(false, T0);
   });
 
   it("AS27: a claim holds the cap in force: the session settings' number for an agent naming none, the team's over the installation's, the agent's own over both, and at most the installation's while it fixes it", async () => {

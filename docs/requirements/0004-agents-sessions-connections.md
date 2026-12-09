@@ -161,6 +161,13 @@ host's agent caller may.
   profile and its open sessions close as `agent-removed`; what is parked
   with an agent of the host goes back to the coordinator at the
   scheduler's next pass (requirement 0005, OA5).
+- Where the host manages `agents` ([requirement 0002](0002-hosting-and-keys.md),
+  *What a host manages*), naming is the host's alone: a person's
+  `POST …/agents` (a personal agent too), an agent's `PATCH` naming
+  `name` or `description`, and a person's `DELETE` are 403 `Managed by
+  the host`. An agent's other settings (profile, limits, playbook, owners,
+  time zone, language, cap of active sessions) and its pause stay its
+  people's.
 
 ## Sessions
 
@@ -338,9 +345,28 @@ host's agent caller may.
   `_meta["fairlead/sources"]` (requirement 0005, *Sources per trigger*),
   else `400` and nothing starts; an empty list says the trigger carries
   from nothing, as an approval's decision, while leaving `sources` out
-  binds the session to the agent)
+  binds the session to the agent; `message`: a person's first message,
+  below)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
+- **A person's first message.** Where the host manages `sessions`, people
+  do not start sessions through the API; the host starts one with a
+  trigger carrying `message: { userId, text }`, nothing else in it:
+  `userId` a member of the team, `text` a string not blank after trimming
+  (the body's size limit holds). The trigger starts a new session (no
+  `sessionId`) and carries no `body`, `sources` or `actorUserId`. The
+  text is sealed like any trigger's body. The session is the person's as
+  if they had started it here: they are its starter and, unless the
+  trigger names `ownerUserIds`, its first owner (a personal agent's
+  session its owner's); its history shows the text as their message and
+  its activity their `started`; the model reads it as a person's message,
+  not as the host's work, and it binds no source. The same reference
+  again is `200`, `duplicate: true`. Refused with `400` and nothing
+  started: a user who is not a member of the team, an empty text or one
+  that is no string, another field in `message`, `message` beside a body,
+  sources, an actor or a session, and `message` at all while the host
+  does not manage `sessions`. Messages in a session, its owners, its
+  close and its runs' stop stay people's.
   `queued` is true while the session's run waits for a free session (the
   agent's cap of active sessions); the run's state is then `queued`, in
   the API and in the host's view `host_runs`.
@@ -356,7 +382,35 @@ host's agent caller may.
 - **Who may send.** The installation's host, for any team
   ([ADR 0006](../adr/0006-the-host.md)). A credential per team for other
   senders is a later adapter of the same port. People start and continue
-  sessions through the API with their own sign-in, as the session's owner.
+  sessions through the API with their own sign-in, as the session's owner;
+  where the host manages `sessions`, only continue them.
+
+## A team's hold
+
+The host, or an installation admin, holds a team
+([ADR 0010](../adr/0010-what-a-host-manages.md), rule 6), whatever the
+host manages: a rule about the whole team that no single route could
+carry, since a trigger, a message, an answer and a decided approval all
+start a run.
+
+| Route | Who | Body and answer |
+|-------|-----|-----------------|
+| `PUT /teams/{team}/hold` | The host's credential, or an installation admin's sign-in | `{ held }`, a boolean and nothing else, else `400`. Answers `200` `{ held, since }`: `since` when the hold was set (a second set keeps the first time), null once lifted |
+| `GET /teams/{team}/hold` | The team's members and installation admins | `{ held, since }` |
+
+- While a team is held, no run of the team starts: the scheduler passes
+  it by and a claim is refused, so a run that would start waits `queued`,
+  as a run without credit does, and goes on once the hold is lifted.
+  Triggers, messages, answers and decided approvals are taken as ever and
+  leave their runs `queued`; a waiting run whose service task is due to
+  be asked again is not asked until then. A run already working finishes
+  its slice. Reading stays possible. Another team is never held by it.
+- Refused: a team's admin or member who is no installation admin `403
+  Installation admin required`; someone not in the team `404`; no
+  credential `401`; the host's credential for a team the directory does
+  not have `404`.
+- The hold is kept in `team_holds`, one row per held team under
+  row-level security, and goes with a team the directory no longer has.
 - **Questions are the server's,** and every agent may ask: there is no
   setting that turns asking off. `ask_person` is a server tool: the
   server keeps the question sealed, lists it to the session's owners,
@@ -420,15 +474,21 @@ host's agent caller may.
 - A team may mark one connection as its **task service** and one as its
   **memory** ([requirement 0005](0005-coordinators-and-memory.md); not
   built yet).
+- Where the host manages `connections`, a person's change to a team's
+  connections or to its agents' credentials for them (adding, changing,
+  removing, an OAuth sign-in started) is 403 `Managed by the host`; they
+  are still listed. The agents reach the host connection alone.
 
 ## Managing the server
 
 There is no UI. Signed-in users manage their spaces, agents, model
 profiles and connections through the API, each call judged by the caller's
 own roles: a team's admins for its team agents, profiles and connections,
-an owner for their personal agent. There is no credential that manages
-every team. An installation admin sees that a team exists and what it
-uses, never its sessions.
+an owner for their personal agent. Where the host manages some of it
+([requirement 0002](0002-hosting-and-keys.md), *What a host manages*),
+people change the rest. There is no credential that manages every team.
+An installation admin sees that a team exists and what it uses, never its
+sessions, and may hold it (*A team's hold*).
 
 ## Usage and budgets
 
@@ -482,6 +542,12 @@ the services with the fake MCP server over real HTTP.
 | HN2 | An agent this server runs, named by the host, gets its agent here in the same write, a team's or a member's personal one, listed to people; the host renames it; removed, its sessions close as `agent-removed`. Negative: a change of owner (to another, to none, from none) 409 `Owner fixed`, of where it runs 409 `Where it runs is fixed`, for an agent people made too; nothing changed | `test/server/outside-agents-api.test.ts` |
 | HN3 | People's create, rename and remove write the directory's row with this server's; a removed one is not named again by the host | `test/server/outside-agents-api.test.ts`, `test/server/api.test.ts` |
 | HN4 | Negative: no credential, a wrong one, a person's token or the host's agent caller is 401 at `PUT`; a `DELETE` without the host's credential is a person's (an agent of the host 404, nothing removed); a malformed body or id 400, a name of 101 code points included (100 accepted); an owner who is not the team's member 400; another team's id 409 `Id taken`, and its `DELETE` there changes nothing; the coordinator's 409 at both; an unknown team 404 | `test/server/outside-agents-api.test.ts` |
+| HM6 | Where the host manages `agents`, an agent's other settings and its pause stay people's, and the host names and removes agents. Negative: a person's `POST …/agents` (a personal agent too), a `PATCH` naming `name` or `description` and a `DELETE` are 403 `Managed by the host` and change nothing | `test/server/host-manages.test.ts` |
+| HM7 | Where the host manages `sessions`, its trigger with `message: { userId, text }` starts a session that is the person's: sealed, their message in the history and their `started`, the model reading a person's message, no host event; them as owner unless `ownerUserIds` names others; the reference again `200`. Negative: a person's `POST …/sessions` is 403; a user not in the team (another team's member, an unknown one), an empty or non-string text, no user, a non-object, another field, beside a body, sources, an actor or a session, or while the host does not manage `sessions`: `400` and nothing started | `test/server/host-manages.test.ts` |
+| HM8 | Where the host manages `connections`, a team's connections and its agents' credentials are listed. Negative: adding or changing them is 403 `Managed by the host` | `test/server/host-manages.test.ts` |
+| HM9 | `PUT /teams/{team}/hold` by the host or an installation admin sets and lifts a team's hold, a second set keeping its time; members and installation admins read it, whatever the host manages. Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400, a team the directory lacks 404; another team's hold is its own | `test/server/host-manages.test.ts` |
+| HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts` |
+| HM11 | A held team's queued run is not claimed, and is once lifted; the hold goes with a team the directory no longer has. Negative: one team's hold neither holds, lifts nor shows for another; row-level security keeps its row to its team | `test/stores.test.ts`, `test/runner.test.ts` (DA6) |
 | AS11 | Usage per team for its admins; an installation admin sees each team's totals, never its sessions | `test/server/api.test.ts` |
 | AS12 | The host webhook: each event (`question.created`, `question.answered`, `run.waiting`, `run.ended`, ids and kinds only) POSTed signed by Standard Webhooks, a failed delivery tried again, three times in all; with an identity, each delivery carries a fresh token instead of a signature | `test/notify.test.ts` |
 | AS13 | A new agent names no cap of its own and has the session settings' 3; a team admin sets or clears a team agent's own, its owner a personal agent's, on creating or by `PATCH`. Negative: a member who is neither 403; below 1, above 100 or not an integer 400, nothing changed | `test/server/api.test.ts` |

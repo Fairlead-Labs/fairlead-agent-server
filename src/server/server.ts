@@ -20,11 +20,13 @@ import { createHostSourceCheck, createMemory, PostgresMemoryStore } from "../mem
 import { createApiApp } from "./api.js";
 import { createDirectoryApp } from "./directory-api.js";
 import { createOidcVerifier } from "./oidc.js";
+import type { ManagedKind } from "./managed.js";
 import { noSenders, type TriggerSenders } from "./senders.js";
 
 export { migrateDatabase, SERVER_SCHEMA } from "../migrations.js";
 export { hostIdentitySender, hostTokenSender, noSenders, type TriggerSenders } from "./senders.js";
 export type { Caller } from "./oidc.js";
+export { MANAGED_KINDS, type ManagedKind } from "./managed.js";
 
 /**
  * The server wired as its entry point wires it, without reading the
@@ -51,6 +53,8 @@ export interface ServerOptions {
   hostSourceCheck?: { url: string; token: () => Promise<string> };
   /** Who may send triggers; nobody by default. */
   senders?: TriggerSenders;
+  /** What the host manages (ADR 0010): a person's call to a route of one of these kinds is 403; nothing by default. Needs `senders`. */
+  hostManages?: readonly ManagedKind[];
   /** Who besides the host may act for its agents on their parked hand-overs and recall (requirement 0005, OA10); nobody by default. */
   agentCallers?: TriggerSenders;
   /** Who may tell of a deleted account at `POST /users/deleted`: the sign-in service's identity (`hostIdentitySender`); nobody by default. */
@@ -90,6 +94,9 @@ const noIdentity: TeamIdentity = {
 
 export function createServer(options: ServerOptions): AgentServer {
   const { db } = options;
+  // What the host manages it does with its own credential (ADR 0010, rule 4): without one, nobody could.
+  if ((options.hostManages ?? []).length > 0 && !options.senders) throw new Error("Managing kinds needs the host's credential (senders)");
+  const managed = options.hostManages ?? [];
   const now = options.now ?? (() => new Date());
   const store = new PostgresRunStore(db);
   const agents = new PostgresAgentStore(db);
@@ -122,8 +129,8 @@ export function createServer(options: ServerOptions): AgentServer {
     createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
-      publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
+      managed, publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
   );
-  app.route("/", createDirectoryApp({ directory, verify, teamCreation: options.teamCreation ?? "admins" }));
+  app.route("/", createDirectoryApp({ directory, verify, teamCreation: options.teamCreation ?? "admins", managed }));
   return { app, directory, work, runner, scheduler };
 }

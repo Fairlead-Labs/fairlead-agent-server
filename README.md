@@ -12,7 +12,9 @@ about the work itself: the server has no power of its own.
 Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
-work. A space may switch on a coordinator that takes the agents'
+work, hold a team, and take over what it manages (agents, starting
+sessions, the coordinator setting, the directory, connections), which
+people then no longer change here. A space may switch on a coordinator that takes the agents'
 hand-overs (also for agents that run at the host, parked until it takes them
 or the session's people withdraw them)
 and may ask active sessions a side question. A space keeps a
@@ -24,7 +26,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | Path | What |
 | --- | --- |
 | `src/runner.ts` | The loop: steps, limits, the slice, waiting on questions, services' tasks and credentials, recovery by step id, summaries, the version check, the injection mark, runner questions |
-| `src/work.ts`, `src/scheduler.ts` | Work intake (triggers, answers, owners, stopping, who acted, labels) and the server's own scheduler |
+| `src/work.ts`, `src/scheduler.ts` | Work intake (triggers, answers, owners, stopping, who acted, labels) and the server's own scheduler, which passes a held team by |
 | `src/history.ts` | A session's history, built at read time from its activity, triggers, runs, questions and sealed transcripts |
 | `src/session-settings.ts` | The session settings: the installation's defaults and whether teams may override them, and the teams' overrides |
 | `src/model/` | Model adapters over `fetch`: Anthropic Messages (Claude API, Vertex AI, Bedrock) and OpenAI Responses (OpenAI, Azure); the teams' own cloud identities |
@@ -42,7 +44,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams (in the directory too) and their owner marks removed, every team's own records kept; a team the directory no longer has emptied |
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
-| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers, its naming of agents and its agents' routes |
+| `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers, its naming of agents, its agents' routes and a team's hold; `managed.ts`, every changing route's kind and the guard on what the host manages |
 | `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |
 | `Dockerfile`, `docs/configuration.md` | The container and everything it is configured with |
 

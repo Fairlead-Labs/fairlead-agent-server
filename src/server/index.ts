@@ -3,6 +3,7 @@ import pg from "pg";
 import { CLOUD_KMS_URL, isSecureUrl, KMS_CRYPTO_KEY_PATTERN, metadataAccessToken, metadataIdentityToken } from "../google.js";
 import { poolDatabase } from "../db/sql-database.js";
 import { cloudKmsKeyWrapper, createTeamIdentity, createWebhookNotifier, localKeyWrapper, migrateDatabase, SERVER_SCHEMA, WEBHOOK_SECRET } from "../index.js";
+import { MANAGED_KINDS, type ManagedKind } from "./managed.js";
 import { createServer } from "./server.js";
 import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
 
@@ -36,6 +37,10 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   the host's source check for the memory, signed in to with
  *   HOST_SOURCE_CHECK_TOKEN or HOST_SOURCE_CHECK_AUDIENCE (a Google
  *   identity token).
+ * - HOST_MANAGES (optional): comma-separated kinds of agents, sessions,
+ *   coordinator, directory, connections that the host manages (ADR 0010):
+ *   a person's change to one is refused; needs HOST_TOKEN or HOST_ISSUER.
+ *   Unset or empty, the host manages nothing.
  * - Deleted accounts (optional, all three or none): ACCOUNT_DELETION_ISSUER,
  *   ACCOUNT_DELETION_AUDIENCE and ACCOUNT_DELETION_SUBJECT, the sign-in
  *   service's identity admitted at `POST /users/deleted`.
@@ -116,6 +121,11 @@ const agentCallerSubject = env["HOST_AGENT_CALLER_SUBJECT"] || undefined;
 if (agentCallerToken !== undefined && hostToken === undefined) fail("HOST_AGENT_CALLER_TOKEN needs HOST_TOKEN");
 if (agentCallerSubject !== undefined && hostIssuer === undefined) fail("HOST_AGENT_CALLER_SUBJECT needs HOST_ISSUER");
 if (agentCallerToken !== undefined) sharedToken("HOST_AGENT_CALLER_TOKEN", agentCallerToken);
+const managesText = (env["HOST_MANAGES"] ?? "").trim();
+const managesGiven = managesText === "" ? [] : managesText.split(",").map((entry) => entry.trim());
+if (managesGiven.some((kind) => !(MANAGED_KINDS as readonly string[]).includes(kind))) fail(`HOST_MANAGES must list kinds of ${MANAGED_KINDS.join(", ")}, comma-separated`);
+const hostManages = MANAGED_KINDS.filter((kind) => managesGiven.includes(kind)) as ManagedKind[];
+if (hostManages.length > 0 && hostToken === undefined && hostIssuer === undefined) fail("HOST_MANAGES needs the host's credential (HOST_TOKEN or HOST_ISSUER)");
 const deletion = ["ACCOUNT_DELETION_ISSUER", "ACCOUNT_DELETION_AUDIENCE", "ACCOUNT_DELETION_SUBJECT"].filter((name) => env[name]);
 if (deletion.length !== 0 && deletion.length !== 3) fail("ACCOUNT_DELETION_ISSUER, ACCOUNT_DELETION_AUDIENCE and ACCOUNT_DELETION_SUBJECT are set together or not at all");
 const identityProject = env["TEAM_IDENTITY_PROJECT"] || undefined;
@@ -190,6 +200,7 @@ const { app, scheduler } = createServer({
   ...(hostMcp ? { hostMcp: { url: hostMcp.url, token: tokenFor(hostMcp.way) } } : {}),
   ...(hostSourceCheck ? { hostSourceCheck: { url: hostSourceCheck.url, token: tokenFor(hostSourceCheck.way) } } : {}),
   senders: hostToken !== undefined ? hostTokenSender(hostToken) : hostIssuer !== undefined ? hostIdentitySender({ issuer: hostIssuer, audience: word("HOST_AUDIENCE"), subject: word("HOST_SUBJECT") }) : noSenders,
+  hostManages,
   ...(agentCallerToken !== undefined ? { agentCallers: hostTokenSender(agentCallerToken) } : {}),
   ...(agentCallerSubject !== undefined && hostIssuer !== undefined ? { agentCallers: hostIdentitySender({ issuer: hostIssuer, audience: word("HOST_AUDIENCE"), subject: agentCallerSubject }) } : {}),
   ...(deletion.length === 3
@@ -208,6 +219,7 @@ const { app, scheduler } = createServer({
 await migrateDatabase(db).catch((error: unknown) => fail(`the database could not be migrated (${error instanceof Error ? error.name : "error"})`));
 console.log(`fairlead-agent-server: users sign in at ${oidcIssuer}; teams are created by ${teamCreation}; teams' keys wrapped by ${localKey ? "a local key" : "Cloud KMS"}`);
 console.log(`fairlead-agent-server: host tools ${hostMcp ? `at ${hostMcp.url}` : "none"}; host triggers ${hostToken ? "by a bearer token" : hostIssuer ? `by tokens of ${hostIssuer}` : "none"}; host agent caller ${agentCallerToken ? "by a bearer token" : agentCallerSubject ? `by tokens of ${hostIssuer} naming ${agentCallerSubject}` : "none"}; host webhook ${hostWebhook ? hostWebhook.url : "none"}`);
+console.log(`fairlead-agent-server: the host manages ${hostManages.join(", ") || "nothing"}`);
 console.log(`fairlead-agent-server: host source check ${hostSourceCheck ? hostSourceCheck.url : "none (entries holding the host's sources are not recalled)"}`);
 console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `told by tokens of ${env["ACCOUNT_DELETION_ISSUER"]}` : "not taken"}`);
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);
