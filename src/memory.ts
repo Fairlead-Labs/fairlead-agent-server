@@ -59,7 +59,7 @@ export async function heldConnections(connections: ConnectionStore, teamId: stri
 export function triggerSources(trigger: Pick<Trigger, "sender" | "sources">, agentId: string): Source[] {
   // A choice that may change, kept to this one branch: what a person tells a team's agent is the team's, so a person's message is no source; an entry from it alone has none and is readable by every agent of the space.
   if (trigger.sender === "user") return [];
-  if (trigger.sources && (trigger.sources.length > 0 || trigger.sender === "coordinator")) return trigger.sources;
+  if (trigger.sources) return trigger.sources;
   return [{ connection: TRIGGER_BOUND, agent: agentId }];
 }
 export type Source = HostSource | BoundSource;

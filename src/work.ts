@@ -229,8 +229,8 @@ export function createWork({
         receivedAt: at(),
         runId: null,
         origin: input.origin ?? null,
-        // A host's empty list names nothing (unknown); a hand-over's is known to hold no source, kept as it is.
-        sources: input.sources && (input.sources.length > 0 || input.sender === "coordinator") ? input.sources : null,
+        // A list given is kept as it is, an empty one known to hold no source (a hand-over's, an approval's decision); none given is unknown.
+        sources: input.sources ?? null,
       };
       const stored = await runs.insertTrigger(trigger);
       if (stored.stored === "exists")

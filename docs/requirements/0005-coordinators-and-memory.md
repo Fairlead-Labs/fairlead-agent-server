@@ -308,7 +308,9 @@ teamId, month }` (`YYYY-MM`); a `loop` question is announced as
   0004](0004-agents-sessions-connections.md): `{ feature, kind, id }`
   exactly as an answer's `_meta["fairlead/sources"]`, else `400`); one that
   names none is bound as `{ connection: "@trigger", agent }`, readable by
-  that agent alone. Its labels and `origin` are never read as a source. A
+  that agent alone; an empty list is known to hold no source and binds
+  nothing (the host's `approval.decided`, a decision on the session's own
+  held call). Its labels and `origin` are never read as a source. A
   hand-over the coordinator delegates contributes what the handing
   session, the sessions it consulted and those behind its record read:
   their host sources as they are, and every other source (a binding of any

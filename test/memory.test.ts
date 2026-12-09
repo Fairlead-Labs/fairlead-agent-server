@@ -172,7 +172,7 @@ describe("proposals (requirement 0005, ME1)", () => {
     expect(requestsOf("memory"), "one proposal per session").toHaveLength(1);
   });
 
-  it("ME1: a host trigger contributes the sources it names; one that names none is bound to the agent as `@trigger`, whatever its labels or origin say", async () => {
+  it("ME1: a host trigger contributes the sources it names; one that names none is bound to the agent as `@trigger`, whatever its labels or origin say; an empty list is known to hold none and binds nothing", async () => {
     const { teamId, agent } = await w.team({ name: "Scribe" });
     const [named, read] = [S("dGFzay05"), S("dGFzay0y")];
     const task = await hostTrigger(teamId, agent.id, "task:p0:t0", { task: "The HR offer for Dana is 80k" }, { projectId: "p1", taskId: "t9", sources: [named] });
@@ -184,8 +184,13 @@ describe("proposals (requirement 0005, ME1)", () => {
     expect((await w.store.forTeam(teamId).listTriggers(task.sessionId))[0]!.sources).toEqual([named]);
 
     // No source named: the labels and the origin are never read as one.
-    for (const { sessionId } of [await hostTrigger(teamId, agent.id, "task:p1:t9", undefined, { projectId: "p1", taskId: "t9" }), await hostTrigger(teamId, agent.id), await hostTrigger(teamId, agent.id, undefined, undefined, { sources: [] })])
+    for (const { sessionId } of [await hostTrigger(teamId, agent.id, "task:p1:t9", undefined, { projectId: "p1", taskId: "t9" }), await hostTrigger(teamId, agent.id)])
       expect(await w.memory.sessionSources(teamId, (await w.store.forTeam(teamId).findSession(sessionId))!), sessionId).toEqual([{ connection: TRIGGER_BOUND, agent: agent.id }]);
+
+    // An empty list (an approval's decision on the session's own held call): nothing, no binding either.
+    const decided = await hostTrigger(teamId, agent.id, undefined, undefined, { sources: [] });
+    expect((await w.store.forTeam(teamId).listTriggers(decided.sessionId))[0]!.sources).toEqual([]);
+    expect(await w.memory.sessionSources(teamId, (await w.store.forTeam(teamId).findSession(decided.sessionId))!)).toEqual([]);
   });
 
   it("ME1: a delegated trigger carries the host sources of the handing session and the sessions behind its record; every other source becomes one `@trigger` binding of the receiving agent, never another agent's binding", async () => {
