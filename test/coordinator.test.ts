@@ -4,6 +4,7 @@ import { COORDINATOR_TOOLS, HAND_OVER, type HandOver } from "../src/index.js";
 import type { RecordedRequest, Reply } from "../src/testing/fake-http.js";
 import { coordinatorPrompt } from "../src/coordinator.js";
 import { systemPrompt } from "../src/prompt.js";
+import { inTeam } from "../src/db/sql-database.js";
 import { newAgent } from "./support/db.js";
 import { call, say, startWorld, type World } from "./support/world.js";
 
@@ -664,3 +665,251 @@ describe("a coordinator's run ending (requirement 0005, HO5)", () => {
 });
 
 export type { HandOver };
+
+describe("agents of the host (requirement 0005, OA1–OA5)", () => {
+  /** An agent signed in at the host, not hosted here, as the host names it. */
+  async function outside(teamId: string, name = "Ledger") {
+    const id = randomUUID();
+    expect(await w.coordination.putOutside(teamId, { id, name, description: "Books invoices" })).toMatchObject({ id, name });
+    return id;
+  }
+  const systemOf = (name: string) => JSON.stringify(w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes(`You are ${name}`)).at(-1)?.body.system);
+  const find = async (teamId: string, id: string) => (await w.coordination.store.forTeam(teamId).findHandOver(id))!;
+  /** Clerk hands over, the coordinator parks it with `agentId`. */
+  async function parkedWith(teamId: string, clerkId: string, agentId: string, references = [ref("invoice:7")]) {
+    const handed = await handOver(teamId, clerkId, references);
+    plan("the coordinator", call("delegate", { handOverId: handed.handOver.id, agentId }), say("Parked."));
+    await w.tick();
+    return handed;
+  }
+
+  it("OA1, OA2: the roster names an agent of the host with `host` alone; `delegate` to it parks the hand-over under it for the wait, no session started, the handing run waiting; the coordinator's run ending declines nothing parked", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    expect(systemOf("the coordinator")).toContain(`${ledger}: Ledger (Books invoices); connections: host; not on this server`);
+    expect(lastSentTo("the coordinator")).toContain("parked: Ledger is not on this server");
+    const parked = await find(teamId, given.id);
+    expect(parked).toMatchObject({ outcome: null, parkedAgentId: ledger, parkedUntil: "2026-11-24T09:00:00.000Z", toSessionId: null });
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "input_required", waitingOn: { kind: "coordinator", handOverId: given.id } });
+    expect(await w.store.forTeam(teamId).listSessions({ agentId: ledger })).toEqual([]);
+    const record = await w.coordination.recordView(teamId, (await w.coordination.store.forTeam(teamId).findRecord(parked.recordId))!);
+    expect(record.handOvers).toEqual([expect.objectContaining({ id: given.id, outcome: null, parkedAgentId: ledger, parkedUntil: "2026-11-24T09:00:00.000Z" })]);
+    expect((await w.coordination.waiting(teamId, ledger))!.map((d) => d.id)).toEqual([given.id]);
+  });
+
+  it("negative (OA2): a reference at a team connection, an unknown, removed or other team's agent of the host is a tool error, nothing parked", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const other = await coordinated();
+    const theirs = await outside(other.teamId, "Theirs");
+    const gone = await outside(teamId, "Gone");
+    await w.coordination.removeOutside(teamId, gone);
+    const { handOver: given } = await handOver(teamId, clerk.id, [ref("invoice:7", "ledger")]);
+    plan(
+      "the coordinator",
+      call("delegate", { handOverId: given.id, agentId: ledger }),
+      call("delegate", { handOverId: given.id, agentId: theirs }),
+      call("delegate", { handOverId: given.id, agentId: gone }),
+      call("answer_hand_over", { handOverId: given.id, outcome: "declined", text: "No agent holds the ledger." }),
+      say("Declined."),
+    );
+    plan("Clerk", say("I will ask."), say("Summary."));
+    await w.tick();
+    const sent = w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes("You are the coordinator")).map((r) => JSON.stringify(r.body.messages));
+    expect(sent[1]).toContain("Ledger does not hold the connections the references need (ledger)");
+    expect(sent[2]).toContain("No team agent of that id.");
+    expect(sent[3]).toContain("No team agent of that id.");
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+    expect(await w.coordination.waiting(teamId, gone)).toBeUndefined();
+    expect(await w.coordination.waiting(other.teamId, ledger), "another team's agent of the host is unknown there").toBeUndefined();
+  });
+
+  it("OA3: a parked hand-over is taken once: `started` with that agent and no session, the handing run resuming with it. Negative: taken again, by another agent of the host or in another team, nothing", async () => {
+    const { teamId, clerk } = await coordinated();
+    const [ledger, other] = [await outside(teamId), await outside(teamId, "Other")];
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const stranger = await coordinated();
+    expect(await w.coordination.take(stranger.teamId, ledger, given.id)).toBeUndefined();
+    expect(await w.coordination.take(teamId, other, given.id)).toBeUndefined();
+    const taken = await w.coordination.take(teamId, ledger, given.id);
+    expect(taken).toMatchObject({ id: given.id, references: [ref("invoice:7")] });
+    expect(await w.coordination.take(teamId, ledger, given.id), "taken once").toBeUndefined();
+    expect(await w.coordination.waiting(teamId, ledger)).toEqual([]);
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "started", toAgentId: ledger, toSessionId: null, parkedAgentId: null, parkedUntil: null });
+    plan("Clerk", say("Ledger books it."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("started: Ledger (not on this server) took it on.");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+
+  it("negative (OA4): without a source check the delivery of a session that read anything is in hand: the need not passed on, the references kept", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const [listed] = (await w.coordination.waiting(teamId, ledger))!;
+    expect(listed).toMatchObject({ id: given.id, inHand: true, references: [ref("invoice:7")] });
+    expect(listed!.need).toBe(`in hand: session ${sessionId} has this; its content is not passed on, since your agent does not hold every connection that session used`);
+    expect(JSON.stringify(await w.coordination.take(teamId, ledger, given.id))).not.toContain(NEED);
+  });
+
+  it("OA5: declined by the agent of the host, the hand-over goes back to the coordinator, woken with why; it is never parked with that agent again", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    expect(await w.coordination.declineParked(teamId, ledger, given.id)).toBe(true);
+    expect(await w.coordination.declineParked(teamId, ledger, given.id), "once").toBe(false);
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: null, parkedAgentId: null, notTakenBy: [ledger] });
+    plan("the coordinator", call("delegate", { handOverId: given.id, agentId: ledger }), call("answer_hand_over", { handOverId: given.id, outcome: "declined", text: "Nobody else books." }), say("Declined."));
+    await w.tick();
+    const sent = w.anthropic.requests.filter((r) => JSON.stringify(r.body?.system ?? "").includes("You are the coordinator")).map((r) => JSON.stringify(r.body.messages));
+    expect(sent.at(-2)).toContain("came back: Ledger declined it");
+    expect(sent.at(-1)).toContain("Ledger did not take this hand-over: choose another agent, or decline.");
+    plan("Clerk", say("I will ask."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("Nobody else books.");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+  });
+
+  it("OA5: not taken within the wait it goes back to the coordinator; listed no more once the wait is over, before the scheduler's pass too", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    w.advance(71 * HOUR);
+    expect((await w.coordination.waiting(teamId, ledger))!.map((d) => d.id), "72 hours by default").toEqual([given.id]);
+    w.advance(HOUR);
+    expect(await w.coordination.waiting(teamId, ledger)).toEqual([]);
+    expect(await w.coordination.take(teamId, ledger, given.id)).toBeUndefined();
+    plan("the coordinator", call("answer_hand_over", { handOverId: given.id, outcome: "declined", text: "Not taken." }), say("Declined."));
+    await w.tick();
+    expect(lastSentTo("the coordinator")).toContain("came back: Ledger did not take it within 72 hours");
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined", notTakenBy: [ledger] });
+  });
+
+  it("OA5: its agent removed, a parked hand-over goes back; at the cap it is declined with the cap's text; switched off, declined", async () => {
+    const { teamId, clerk } = await coordinated({ runsPerMonth: 1 });
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    await w.coordination.removeOutside(teamId, ledger);
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+    plan("Clerk", say("Doing it myself."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("the coordinator's limit is reached");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+
+    const off = await coordinated();
+    const keeper = await outside(off.teamId, "Keeper");
+    const parked = await parkedWith(off.teamId, off.clerk.id, keeper);
+    await w.coordination.configure(off.teamId, { enabled: false });
+    expect(await find(off.teamId, parked.handOver.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+    expect(await w.coordination.waiting(off.teamId, keeper)).toEqual([]);
+  });
+
+  it("negative (OA1): another team's store never finds, lists, removes, parks, takes or unparks a team's agents of the host or their parked hand-overs; row-level security holds without the store", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const other = await coordinated();
+    const theirs = w.coordination.store.forTeam(other.teamId);
+    expect(await theirs.findOutsideAgent(ledger)).toBeUndefined();
+    expect(await theirs.listOutsideAgents()).toEqual([]);
+    expect(await theirs.listParked()).toEqual([]);
+    expect(await theirs.takeHandOver(given.id, ledger, w.at.toISOString())).toBeUndefined();
+    expect(await theirs.unparkHandOver(given.id, ledger)).toBeUndefined();
+    expect(await theirs.parkHandOver(given.id, ledger, w.at.toISOString())).toBeUndefined();
+    await theirs.removeOutsideAgent(ledger, w.at.toISOString());
+    expect(await w.coordination.store.forTeam(teamId).findOutsideAgent(ledger)).toMatchObject({ removedAt: null });
+    expect(await find(teamId, given.id)).toMatchObject({ parkedAgentId: ledger, outcome: null });
+    const seen = await inTeam(w.db, other.teamId, (tx) => tx.query("SELECT id FROM outside_agents WHERE id = $1", [ledger]));
+    expect(seen.rows).toEqual([]);
+    await expect(inTeam(w.db, other.teamId, (tx) => tx.query("INSERT INTO outside_agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'X', now(), now())", [randomUUID(), teamId]))).rejects.toThrow();
+  });
+
+  /** The triggers the coordinator was woken with, in the space. */
+  const coordinatorTriggers = async (teamId: string) => {
+    const agentId = (await w.coordination.view(teamId)).agentId!;
+    const out = [];
+    for (const session of await w.store.forTeam(teamId).listSessions({ agentId })) out.push(...(await w.store.forTeam(teamId).listTriggers(session.id)));
+    return out.map((t) => t.reference);
+  };
+
+  it("OA7: stopping the handing run, or closing its session, withdraws what it parked: `withdrawn`, listed and taken no more, nothing back to the coordinator", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const stopped = await parkedWith(teamId, clerk.id, ledger);
+    const closed = await parkedWith(teamId, clerk.id, ledger, [ref("invoice:8")]);
+    const woken = await coordinatorTriggers(teamId);
+    await w.work.stopRun(teamId, (await lastRun(teamId, stopped.sessionId)).id);
+    await w.work.closeSession(teamId, closed.sessionId);
+    for (const { handOver: given } of [stopped, closed]) {
+      expect(await find(teamId, given.id)).toMatchObject({ outcome: "withdrawn", parkedAgentId: null, parkedUntil: null, toAgentId: null, notTakenBy: [] });
+      expect(await w.coordination.take(teamId, ledger, given.id)).toBeUndefined();
+      expect(await w.coordination.declineParked(teamId, ledger, given.id)).toBe(false);
+    }
+    expect(await w.coordination.waiting(teamId, ledger)).toEqual([]);
+    const record = await w.coordination.recordView(teamId, (await w.coordination.store.forTeam(teamId).findRecord((await find(teamId, stopped.handOver.id)).recordId))!);
+    expect(record.handOvers).toEqual([expect.objectContaining({ id: stopped.handOver.id, outcome: "withdrawn", answer: "the run that handed it over ended" })]);
+    await w.tick();
+    expect(await coordinatorTriggers(teamId), "nothing back to the coordinator").toEqual(woken);
+  });
+
+  it("negative (OA7): a handing run ended any other way is never listed or taken from that moment; the scheduler's pass withdraws it, nothing back to the coordinator", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const run = await lastRun(teamId, sessionId);
+    await w.store.forTeam(teamId).updateRun(run.id, run.version, { state: "failed", endedAt: w.at.toISOString(), stopReason: "model-error", waitingOn: null });
+    expect(await w.coordination.waiting(teamId, ledger)).toEqual([]);
+    expect(await w.coordination.take(teamId, ledger, given.id)).toBeUndefined();
+    const woken = await coordinatorTriggers(teamId);
+    await w.tick();
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "withdrawn", parkedAgentId: null });
+    expect(await coordinatorTriggers(teamId)).toEqual(woken);
+  });
+
+  it("OA8: a person's withdraw ends the parking (`withdrawn`, recorded as theirs) and the handing run resumes with the server's text; the agent of the host takes it no more. Negative: another session's, one taken, past its wait or withdrawn: nothing", async () => {
+    const { teamId, clerk, admin } = await coordinated();
+    const ledger = await outside(teamId);
+    const { sessionId, handOver: given } = await parkedWith(teamId, clerk.id, ledger);
+    const other = await parkedWith(teamId, clerk.id, ledger, [ref("invoice:8")]);
+    const woken = await coordinatorTriggers(teamId);
+    expect(await w.coordination.withdraw(teamId, other.sessionId, given.id, admin), "another session's").toBe(false);
+    expect(await w.coordination.withdraw(teamId, sessionId, given.id, admin)).toBe(true);
+    expect(await w.coordination.withdraw(teamId, sessionId, given.id, admin), "once").toBe(false);
+    expect(await find(teamId, given.id)).toMatchObject({ outcome: "withdrawn", parkedAgentId: null });
+    expect(await w.coordination.take(teamId, ledger, given.id)).toBeUndefined();
+    expect((await w.store.forTeam(teamId).listActivity(sessionId)).map((a) => [a.kind, a.userId])).toContainEqual(["withdrawn", admin]);
+    plan("Clerk", say("Then I do it myself."), say("Summary."));
+    await w.tick();
+    expect(lastSentTo("Clerk")).toContain("withdrawn: a person withdrew this hand-over; go on without it.");
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });
+    expect(await coordinatorTriggers(teamId), "nothing back to the coordinator").toEqual(woken);
+
+    await w.coordination.take(teamId, ledger, other.handOver.id);
+    expect(await w.coordination.withdraw(teamId, other.sessionId, other.handOver.id, admin), "taken").toBe(false);
+    plan("Clerk", say("Ledger books it."), say("Summary."));
+    await w.tick();
+    const stranger = await coordinated();
+    const theirs = await outside(stranger.teamId);
+    const elsewhere = await parkedWith(stranger.teamId, stranger.clerk.id, theirs);
+    expect(await w.coordination.withdraw(teamId, elsewhere.sessionId, elsewhere.handOver.id, admin), "another team's").toBe(false);
+    expect(await find(stranger.teamId, elsewhere.handOver.id)).toMatchObject({ outcome: null, parkedAgentId: theirs });
+    const late = await parkedWith(teamId, clerk.id, ledger, [ref("invoice:9")]);
+    w.advance(72 * HOUR);
+    expect(await w.coordination.withdraw(teamId, late.sessionId, late.handOver.id, admin), "past its wait").toBe(false);
+  });
+
+  it("negative (OA2): the loop rule holds for an agent of the host: an item it took within the window is not parked with it again", async () => {
+    const { teamId, clerk } = await coordinated();
+    const ledger = await outside(teamId);
+    const first = await parkedWith(teamId, clerk.id, ledger);
+    await w.coordination.take(teamId, ledger, first.handOver.id);
+    plan("Clerk", say("Ok."), say("Summary."));
+    await w.tick();
+    const second = await handOver(teamId, clerk.id);
+    plan("the coordinator", call("delegate", { handOverId: second.handOver.id, agentId: ledger }), say("Looped."));
+    await w.tick();
+    expect(lastSentTo("the coordinator")).toContain("declined by the loop rule");
+    expect(await find(teamId, second.handOver.id)).toMatchObject({ outcome: "declined", parkedAgentId: null });
+  });
+});

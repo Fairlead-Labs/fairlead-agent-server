@@ -75,7 +75,7 @@ export function sessionStatus(session: Pick<Session, "state">, open: Pick<Run, "
 }
 
 /** What a person did in a session (requirement 0004, *Who acted*): kept as facts, with no content. */
-export const ACTIVITY_KINDS = ["started", "message", "answered", "stopped", "closed", "owners", "approval", "host-action"] as const;
+export const ACTIVITY_KINDS = ["started", "message", "answered", "stopped", "closed", "owners", "approval", "host-action", "withdrawn"] as const;
 export type ActivityKind = (typeof ACTIVITY_KINDS)[number];
 export interface Activity {
   id: string;

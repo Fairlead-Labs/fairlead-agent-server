@@ -139,7 +139,7 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
     log,
     client: (choice, context) => createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: world.anthropic.url } : choice.target, context),
   });
-  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, ...(check ? { memory: world.memory } : {}), now, onError: (error) => { throw error; } });
+  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, ...(check ? { memory: world.memory } : {}), coordination: world.coordination, now, onError: (error) => { throw error; } });
   world.tick = async () => {
     await Promise.all(await world.scheduler.tick());
   };

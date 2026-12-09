@@ -818,18 +818,23 @@ export type Memory = ReturnType<typeof createMemory>;
  * sources at 2,000 with the rest counted as `moreSources`, the entries
  * within `budget`), so the envelope always closes.
  */
+/** One recalled entry as it is shown: its text at 2,000 characters, its sources at 2,000 with the rest counted as `moreSources`. */
+export function recalledEntry({ id, text, sources, origin }: Recalled): Recalled & { moreSources?: number } {
+  const kept: Source[] = [];
+  let chars = 0;
+  for (const source of sources) {
+    chars += JSON.stringify(source).length + 1;
+    if (chars > SOURCES_SHOWN) break;
+    kept.push(source);
+  }
+  return { id, text: text.length > ENTRY_TEXT_MAX ? `${text.slice(0, ENTRY_TEXT_MAX)}…` : text, sources: kept, ...(kept.length < sources.length ? { moreSources: sources.length - kept.length } : {}), origin };
+}
+
 export function recalledText(recalled: readonly Recalled[], budget: number): string {
   const shown: object[] = [];
   let used = 0;
-  for (const { id, text, sources, origin } of recalled) {
-    const kept: Source[] = [];
-    let chars = 0;
-    for (const source of sources) {
-      chars += JSON.stringify(source).length + 1;
-      if (chars > SOURCES_SHOWN) break;
-      kept.push(source);
-    }
-    const entry = { id, text: text.length > ENTRY_TEXT_MAX ? `${text.slice(0, ENTRY_TEXT_MAX)}…` : text, sources: kept, ...(kept.length < sources.length ? { moreSources: sources.length - kept.length } : {}), origin };
+  for (const found of recalled) {
+    const entry = recalledEntry(found);
     const size = JSON.stringify(entry).length + 1;
     if (shown.length > 0 && used + size > budget - 500) break;
     shown.push(entry);

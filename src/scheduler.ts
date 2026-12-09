@@ -4,6 +4,7 @@ import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
 import type { Memory } from "./memory.js";
+import type { Coordination } from "./coordinator.js";
 
 /**
  * The server's own scheduler (requirement 0001, *Decided*; requirement
@@ -25,7 +26,10 @@ import type { Memory } from "./memory.js";
  * up again after 10 minutes; none for a team whose retention is 0 days), at
  * most 2 at a time per team and 4 in all, the summaries it
  * will read kept past the retention until then, and hourly proposals older
- * than 7 days are dropped, writing nothing.
+ * than 7 days are dropped, writing nothing. With the coordinators, each tick
+ * a hand-over parked with an agent of the host whose handing run ended is
+ * withdrawn, and one past its wait goes back to the coordinator
+ * (requirement 0005, OA5, OA7).
  */
 
 /** A team's retention when the directory names none. */
@@ -45,6 +49,7 @@ export function createScheduler({
   runner,
   credit,
   memory,
+  coordination,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
@@ -57,6 +62,8 @@ export function createScheduler({
   credit?: CreditStore;
   /** The spaces' memory; without it no proposal is made. */
   memory?: Memory;
+  /** The spaces' coordinators: each pass, what was parked with an agent of the host is withdrawn or given back as due. */
+  coordination?: Pick<Coordination, "returnUntaken">;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
@@ -69,6 +76,8 @@ export function createScheduler({
   async function team(teamId: string, started: Promise<unknown>[]) {
     const runs = store.forTeam(teamId);
     const at = now();
+    // Requirement 0005, OA5, OA7: parked hand-overs whose handing run ended are withdrawn, those not taken in time go back to the coordinator, before its runs are picked.
+    await coordination?.returnUntaken(teamId);
     const open = await runs.listRuns({ states: ["queued", "working", "input_required", "auth_required"] });
     for (const run of open) {
       if (run.state === "working" && !working.has(run.id) && run.sliceStartedAt && at.getTime() - Date.parse(run.sliceStartedAt) > LOST_AFTER_MS)

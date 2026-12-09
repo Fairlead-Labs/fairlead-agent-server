@@ -193,6 +193,18 @@ describe("the entry point", () => {
     expect((await start({ ...PORTABLE, COORDINATOR_LOOP_HOURS: "6" })).output).toContain("coordinator loop window 6 hours");
   }, 20_000);
 
+  it("OA5: COORDINATOR_PARKED_HOURS sets how long a hand-over parked with an agent of the host waits, 72 hours unless set (requirement 0005)", async () => {
+    expect((await start(PORTABLE)).output).toContain("a hand-over parked with an agent of the host waits 72 hours");
+    expect((await start({ ...PORTABLE, COORDINATOR_PARKED_HOURS: "48" })).output).toContain("a hand-over parked with an agent of the host waits 48 hours");
+  }, 20_000);
+
+  it.each([["0"], ["721"], ["1.5"], ["a day"]])("negative (OA5): COORDINATOR_PARKED_HOURS %s stops the start", async (value) => {
+    const { code, output } = await start({ ...PORTABLE, COORDINATOR_PARKED_HOURS: value });
+    expect(code).toBe(1);
+    expect(output).toContain("COORDINATOR_PARKED_HOURS must be a whole number of hours from 1 to 720");
+    expect(output).not.toContain("listening");
+  });
+
   it.each([["0"], ["721"], ["1.5"], ["a day"]])("negative (LP1): COORDINATOR_LOOP_HOURS %s stops the start", async (value) => {
     const { code, output } = await start({ ...PORTABLE, COORDINATOR_LOOP_HOURS: value });
     expect(code).toBe(1);

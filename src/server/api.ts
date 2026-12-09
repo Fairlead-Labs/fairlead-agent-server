@@ -11,7 +11,7 @@ import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
-import { hostSourcesOf, type Memory, type MemoryProposal } from "../memory.js";
+import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal } from "../memory.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
@@ -394,6 +394,69 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (max !== null && (given["amountMicros"] as number) > max) return c.json({ error: "Grant above the team's maximum" }, 400);
     const { grant, created } = await host.credit.grant({ amountMicros: given["amountMicros"] as number, reference: given["reference"] as string, note: null, grantedBy: "host" }, now());
     return c.json(grant, created ? 201 : 200);
+  });
+
+  // Agents of the host (requirement 0005, OA1, OA3–OA6): the host names its own agents per team, takes or declines what the coordinator parked with them, and recalls as them.
+  const outsideFor = async (c: Context<Env>) => {
+    const admitted = await deps.senders.admit(c.req.header("Authorization"));
+    const teamId = c.req.param("teamId")!;
+    if (!admitted || (admitted.teams !== "any" && !admitted.teams.includes(teamId))) return { response: c.json({ error: "Invalid credential" }, 401) };
+    if (!deps.coordination || !(await directory.findTeam(teamId))) return { response: c.json({ error: "Not found" }, 404) };
+    return { teamId, coordination: deps.coordination, agentId: c.req.param("agentId")! };
+  };
+  /** The host's call for a live agent of its own in the team; else its refusal. */
+  const outsideAgentFor = async (c: Context<Env>) => {
+    const host = await outsideFor(c);
+    if ("response" in host) return host;
+    if (!(await host.coordination.outsideAgent(host.teamId, host.agentId))) return { response: c.json({ error: "Not found" }, 404) };
+    return host;
+  };
+
+  app.put("/teams/:teamId/outside-agents/:agentId", async (c) => {
+    const host = await outsideFor(c);
+    if ("response" in host) return host.response;
+    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
+    const description = given["description"] ?? "";
+    if (!UUID.test(host.agentId) || !only(given, ["name", "description"]) || !NAME(given["name"]) || typeof description !== "string" || description.length > 1000) return c.json({ error: "Invalid request" }, 400);
+    const put = await host.coordination.putOutside(host.teamId, { id: host.agentId, name: given["name"].trim(), description });
+    if (put === "hosted") return c.json({ error: "Agent runs here" }, 409);
+    return c.json({ id: put.id, name: put.name, description: put.description });
+  });
+
+  app.delete("/teams/:teamId/outside-agents/:agentId", async (c) => {
+    const host = await outsideFor(c);
+    if ("response" in host) return host.response;
+    await host.coordination.removeOutside(host.teamId, host.agentId);
+    return c.body(null, 204);
+  });
+
+  app.get("/teams/:teamId/outside-agents/:agentId/hand-overs", async (c) => {
+    const host = await outsideAgentFor(c);
+    if ("response" in host) return host.response;
+    return c.json({ handOvers: (await host.coordination.waiting(host.teamId, host.agentId)) ?? [] });
+  });
+
+  app.post("/teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/take", async (c) => {
+    const host = await outsideAgentFor(c);
+    if ("response" in host) return host.response;
+    const taken = await host.coordination.take(host.teamId, host.agentId, c.req.param("handOverId"));
+    return taken ? c.json(taken) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.post("/teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/decline", async (c) => {
+    const host = await outsideAgentFor(c);
+    if ("response" in host) return host.response;
+    return (await host.coordination.declineParked(host.teamId, host.agentId, c.req.param("handOverId"))) ? c.body(null, 204) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.post("/teams/:teamId/outside-agents/:agentId/recall", async (c) => {
+    const host = await outsideAgentFor(c);
+    if ("response" in host) return host.response;
+    if (!deps.memory) return c.json({ error: "Not found" }, 404);
+    const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
+    const query = given["query"];
+    if (!only(given, ["query"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
+    return c.json({ entries: (await deps.memory.recall(host.teamId, host.agentId, query)).map(recalledEntry) });
   });
 
   app.get("/oauth/client-metadata.json", (c) => c.json(clientMetadata(metadataUrl, redirectUri)));
@@ -1035,6 +1098,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       summary: summarized ? await sealer.open(teamOf(c), "summary", summarized.summary!) : null,
       result: resulted ? await sealer.open(teamOf(c), "result", resulted.result!) : null,
       question: open ? await questionView(teamOf(c), open) : null,
+      // Requirement 0005, OA9: what its run parked with an agent of the host, for its people to withdraw.
+      parkedHandOvers: deps.coordination ? await deps.coordination.parkedOf(teamOf(c), found.session.id) : [],
     });
   });
 
@@ -1061,6 +1126,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (found.response) return found.response;
     if (!found.manages) return forbidden(c, "Not an owner");
     return c.json(await work.closeSession(teamOf(c), found.session.id, "closed", me(c)));
+  });
+
+  // Requirement 0005, OA8: one who may close the session withdraws a hand-over its run parked with an agent of the host.
+  app.post("/teams/:teamId/sessions/:sessionId/hand-overs/:handOverId/withdraw", async (c) => {
+    const found = await sessionOf(c);
+    if (found.response) return found.response;
+    if (!found.manages) return forbidden(c, "Not an owner");
+    const withdrawn = await deps.coordination?.withdraw(teamOf(c), found.session.id, c.req.param("handOverId"), me(c));
+    return withdrawn ? c.body(null, 204) : notFound(c, "Hand-over not found");
   });
 
   app.post("/teams/:teamId/runs/:runId/stop", async (c) => {

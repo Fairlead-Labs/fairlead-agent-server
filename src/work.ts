@@ -139,10 +139,15 @@ export function createWork({
     throw new WorkError("conflict");
   }
 
-  let coordinatorRunEnded: ((teamId: string, run: Run) => Promise<void>) | undefined;
-  /** A run ended here (stopped, its session closed): the host told; the coordinator's, which the host knows nothing of, handed to the coordination (requirement 0005, HO5). */
+  let runEnded: ((teamId: string, run: Run, coordinator: boolean) => Promise<void>) | undefined;
+  /**
+   * A run ended here (stopped, its session closed): handed to the coordination (requirement 0005: a coordinator's, HO5; what a
+   * team agent's parked with an agent of the host, OA7) and the host told, never of the coordinator's, which it knows nothing of.
+   */
   async function ended(teamId: string, run: Run, stopReason: string) {
-    if ((await agents.forTeam(teamId).findAgent(run.agentId))?.kind === "coordinator") return coordinatorRunEnded?.(teamId, run);
+    const coordinator = (await agents.forTeam(teamId).findAgent(run.agentId))?.kind === "coordinator";
+    await runEnded?.(teamId, run, coordinator);
+    if (coordinator) return;
     notifier.notify({ type: "run.ended", teamId, agentId: run.agentId, sessionId: run.sessionId, runId: run.id, state: "cancelled", stopReason });
   }
 
@@ -151,9 +156,9 @@ export function createWork({
   }
 
   return {
-    /** The coordination's handler for a coordinator's run ended here (requirement 0005, HO5); set once, by the coordination. */
-    onCoordinatorRunEnded(handler: (teamId: string, run: Run) => Promise<void>) {
-      coordinatorRunEnded = handler;
+    /** The coordination's handler for a run ended here (requirement 0005, HO5, OA7); set once, by the coordination. */
+    onRunEnded(handler: (teamId: string, run: Run, coordinator: boolean) => Promise<void>) {
+      runEnded = handler;
     },
 
     /**
