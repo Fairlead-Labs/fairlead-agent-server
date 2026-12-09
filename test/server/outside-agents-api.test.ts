@@ -43,6 +43,7 @@ beforeAll(async () => {
       memory: w.memory,
       sessionSettings: w.sessionSettings,
       senders: hostTokenSender(HOST_TOKEN),
+      agentCallers: hostTokenSender(AGENT_CALLER_TOKEN),
       publicUrl: "http://127.0.0.1:9",
       now: () => w.at,
     }),
@@ -62,6 +63,8 @@ beforeEach(() => {
 });
 
 const HOST = `Bearer ${HOST_TOKEN}`;
+const AGENT_CALLER_TOKEN = "the-hosts-agent-calls-token-0123456789";
+const AGENT_CALLER = `Bearer ${AGENT_CALLER_TOKEN}`;
 async function request(authorization: string | undefined, method: string, path: string, body?: unknown) {
   const response = await app.request(path, {
     method,
@@ -134,6 +137,27 @@ describe("the host names its agents (requirement 0005, OA1)", () => {
     expect((await request(HOST, "GET", `/teams/${other.teamId}/outside-agents/${t.ledger}/hand-overs`)).status).toBe(404);
     expect((await request(HOST, "POST", `/teams/${other.teamId}/outside-agents/${t.ledger}/recall`, { query: "invoices" })).status).toBe(404);
     expect((await w.coordination.roster(other.teamId)).map((a) => a.id)).not.toContain(t.ledger);
+  });
+});
+
+describe("the host's agent caller (requirement 0005, OA10)", () => {
+  it("OA10: the agent caller lists, takes and declines an agent's parked hand-overs and recalls as it", async () => {
+    const t = await team();
+    const first = await parked(t.teamId, t.clerk, t.ledger, undefined, "invoice-1");
+    const second = await parked(t.teamId, t.clerk, t.ledger, undefined, "invoice-2");
+    expect((await request(AGENT_CALLER, "GET", `${t.base}/hand-overs`)).body.handOvers.map((h: { id: string }) => h.id)).toEqual([first.handOverId, second.handOverId]);
+    expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${first.handOverId}/take`)).status).toBe(200);
+    expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${second.handOverId}/decline`)).status).toBe(204);
+    expect(await request(AGENT_CALLER, "POST", `${t.base}/recall`, { query: "invoices" })).toEqual({ status: 200, body: { entries: [] } });
+  });
+
+  it("negative (OA10): the agent caller names, renames or removes no agent and sends no trigger", async () => {
+    const t = await team();
+    expect((await request(AGENT_CALLER, "PUT", `/teams/${t.teamId}/outside-agents/${randomUUID()}`, { name: "Ledger" })).status).toBe(401);
+    expect((await request(AGENT_CALLER, "PUT", t.base, { name: "Books" })).status).toBe(401);
+    expect((await request(AGENT_CALLER, "DELETE", t.base)).status).toBe(401);
+    expect((await w.coordination.roster(t.teamId)).filter((a) => a.id === t.ledger).map((a) => a.name)).toEqual(["Ledger"]);
+    expect((await request(AGENT_CALLER, "POST", "/triggers", { teamId: t.teamId, agentId: t.clerk.id, event: "task.assigned", reference: randomUUID(), body: "{}" })).status).toBe(401);
   });
 });
 

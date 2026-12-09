@@ -54,6 +54,8 @@ export interface ApiDependencies {
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
   sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
+  /** Who besides the host may act for the host's agents on their parked hand-overs and recall, never naming agents or sending triggers (requirement 0005, OA10); nobody by default. */
+  agentCallers?: TriggerSenders;
   /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
   instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
   /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
@@ -397,8 +399,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   });
 
   // Agents of the host (requirement 0005, OA1, OA3–OA6): the host names its own agents per team, takes or declines what the coordinator parked with them, and recalls as them.
-  const outsideFor = async (c: Context<Env>) => {
-    const admitted = await deps.senders.admit(c.req.header("Authorization"));
+  const outsideFor = async (c: Context<Env>, agentCallers = false) => {
+    const authorization = c.req.header("Authorization");
+    const admitted = (await deps.senders.admit(authorization)) ?? (agentCallers ? await deps.agentCallers?.admit(authorization) : undefined);
     const teamId = c.req.param("teamId")!;
     if (!admitted || (admitted.teams !== "any" && !admitted.teams.includes(teamId))) return { response: c.json({ error: "Invalid credential" }, 401) };
     if (!deps.coordination || (await directory.findTeam(teamId))?.kind !== "team") return { response: c.json({ error: "Not found" }, 404) };
@@ -406,7 +409,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   };
   /** The host's call for a live agent of its own in the team; else its refusal. */
   const outsideAgentFor = async (c: Context<Env>) => {
-    const host = await outsideFor(c);
+    const host = await outsideFor(c, true);
     if ("response" in host) return host;
     if (!(await host.coordination.outsideAgent(host.teamId, host.agentId))) return { response: c.json({ error: "Not found" }, 404) };
     return host;

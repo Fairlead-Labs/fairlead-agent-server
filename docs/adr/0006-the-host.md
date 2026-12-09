@@ -93,6 +93,12 @@ installation already knows.
 - The host reads a parked hand-over's need, after the in-hand rule, and
   memory entries, as the agent it names: a leaked host credential reads
   them for every team's agents of the host.
+- The host may name a second, narrower credential, its agent caller, for
+  the part of it that serves its agents' tool calls: it lists, takes and
+  declines their parked hand-overs and recalls as them, and nothing else.
+  The host's own credential then stays with the part that sends triggers
+  and names agents; a leaked agent caller reads what the host's agents
+  could read but starts no work and names no agent.
 - The host webhook learns that a team's question was asked or answered,
   and by which agent in which session, never what was asked: a host shows
   the questions to people by reading the API as them, so only the

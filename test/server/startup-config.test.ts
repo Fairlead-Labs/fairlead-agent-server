@@ -136,7 +136,7 @@ describe("the entry point", () => {
   it("starts with no host at all (requirement 0004: a host is optional)", async () => {
     const { output } = await start({ ...PORTABLE, ...NO_HOST });
     expect(output).toContain("fairlead-agent-server listening on port");
-    expect(output).toContain("host tools none; host triggers none; host webhook none");
+    expect(output).toContain("host tools none; host triggers none; host agent caller none; host webhook none");
     expect(output).toContain("host source check none");
   });
 
@@ -158,6 +158,8 @@ describe("the entry point", () => {
     ["HOST_MCP_TOKEN", "HOST_MCP_URL"],
     ["HOST_WEBHOOK_SECRET", "HOST_WEBHOOK_URL"],
     ["HOST_SUBJECT", "HOST_ISSUER"],
+    ["HOST_AGENT_CALLER_SUBJECT", "HOST_ISSUER"],
+    ["HOST_AGENT_CALLER_TOKEN", "HOST_TOKEN"],
     ["HOST_SOURCE_CHECK_TOKEN", "HOST_SOURCE_CHECK_URL"],
   ])("negative (HK6): %s without %s stops the start", async (given, needed) => {
     const { code, output } = await start({ ...PORTABLE, ...NO_HOST, [given]: PORTABLE[given] ?? "host@example.test" });
@@ -192,6 +194,14 @@ describe("the entry point", () => {
     expect((await start(PORTABLE)).output).toContain("coordinator loop window 24 hours");
     expect((await start({ ...PORTABLE, COORDINATOR_LOOP_HOURS: "6" })).output).toContain("coordinator loop window 6 hours");
   }, 20_000);
+
+  it("OA10: HOST_AGENT_CALLER_TOKEN (with HOST_TOKEN) names who may act for the host's agents; never echoed (requirement 0005)", async () => {
+    const token = `caller-${CANARY}-0123456789abcdef`;
+    const { output } = await start({ ...PORTABLE, HOST_AGENT_CALLER_TOKEN: token });
+    expect(output).toContain("host agent caller by a bearer token");
+    expect(output).not.toContain(CANARY);
+    expect((await start(PORTABLE)).output).toContain("host agent caller none");
+  });
 
   it("OA5: COORDINATOR_PARKED_HOURS sets how long a hand-over parked with an agent of the host waits, 72 hours unless set (requirement 0005)", async () => {
     expect((await start(PORTABLE)).output).toContain("a hand-over parked with an agent of the host waits 72 hours");
