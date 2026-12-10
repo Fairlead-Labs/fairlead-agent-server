@@ -20,7 +20,7 @@ teams and their memberships. It has no passwords and no sign-in pages.
   team with one member, joined, invited to and changed like any other.
   There is no personal space.
 - A **member** is a user in a team with the role `admin` or `member`. A
-  team always keeps at least one admin.
+  team always keeps at least one admin whose account is not deleted.
 - People join by **invitation** (a team admin names an email; the user
   whose email matches may accept), by **assignment** (a team admin adds a
   known user), or by a **join code** (a team admin makes one, with a role,
@@ -53,6 +53,12 @@ its members exist once for both and need no sync. The contract:
   agents, and nothing product-specific. Each product keeps its own roles beyond
   `admin` / `member`, its permissions and settings in its own tables,
   pointing at `directory.members`.
+- A product that keeps a deleted team's rows for a while (deleted, or a
+  requested deletion taking effect later) marks it in `teams.gone_at`
+  (directory migration `0004-gone-teams`): when it is or will be gone,
+  none while it is live. That product writes it; the server deletes its own
+  teams' rows instead, and reads it only in the deletion check (*Deleted
+  accounts*).
 - Whether a user may use a product at all is a role in their token, one per
   product. The directory does not record it.
 - Each product has its own database role with rights on the directory and
@@ -123,11 +129,13 @@ Only the sign-in service's own identity is admitted: a token of
 Before it deletes an account, the sign-in service asks at
 `POST /users/deletion-check`, admitted the same way and with the same body,
 which teams the account is the only admin of. The answer is 200
-`{ "onlyAdminOf": [{ "id", "name" }] }`, oldest team first: every team in
-which the account is an admin, no other member whose account is not deleted
-is an admin, and at least one such other member exists. A team the person
-is alone in is not listed (a team is removed as a team, above), and an
-unknown or deleted account, or one that is only a plain member, gets `[]`.
+`{ "onlyAdminOf": [{ "id", "name" }] }`, oldest team first: every team not
+gone (its `gone_at` none or still ahead) in which the account is an admin,
+no other member whose account is not deleted is an admin, and at least one
+such other member exists; an open invitation is no member. A team the
+person is alone in is not listed (a team is removed as a team, above), nor
+a gone one (nobody can be made its admin there), and an unknown or deleted
+account, or one that is only a plain member, gets `[]`.
 The check changes nothing, and makes no row for an account the directory
 does not know. A sign-in service that asks refuses the deletion while the
 list is not empty, so a team with members is not left without an admin.
@@ -168,7 +176,7 @@ The reads stay.
 | D1 | A user is found or created by issuer and subject; the same pair is always the same user, its email updated when the token's changes | `test/directory.test.ts` |
 | D2 | Creating a team makes its creator its first admin, in one step. Negative: an empty or over-long name is refused | `test/directory.test.ts` |
 | D3 | A team's members are listed with their roles; a user's teams are listed. Negative: a team lists no member of another team | `test/directory.test.ts` |
-| D4 | A member's role changes and a member is removed. Negative: the last admin can be neither demoted nor removed (409), whoever asks | `test/directory.test.ts` |
+| D4 | A member's role changes and a member is removed; an admin whose account is deleted may be removed. Negative: the last admin can be neither demoted nor removed (409), whoever asks, nor the last admin whose account is live while another admin's account is deleted | `test/directory.test.ts` |
 | D5 | An invitation names an email and a role; accepted by the user whose email matches, case-insensitively, it makes them a member and cannot be used again. Negative: another email, a revoked or an expired invitation joins nobody | `test/directory.test.ts` |
 | D6 | A join code is shown once and stored as a hash; presenting it joins with its role until its expiry or its uses are spent. Negative: a wrong, expired, spent or revoked code joins nobody; a code never joins as more than the role it was made with | `test/directory.test.ts` |
 | D7 | Joining twice changes nothing: one membership per user and team | `test/directory.test.ts` |
@@ -182,7 +190,7 @@ The reads stay.
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |
 | DL4 | Only the sign-in service's identity is admitted. Negative: the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401 and marks nobody; a body without an issuer and a subject is 400; one of the three settings alone stops the start | `test/server/account-deletion.test.ts`, `test/server/startup-config.test.ts` |
 | DL5 | A team's `retention_days` is the transcripts' cutoff; a team without one keeps 30 days. Negative: a value out of range is refused | `test/runner.test.ts` (AS10) |
-| DL6 | `POST /users/deletion-check` lists the teams the account is the only admin of while another member's account is live, and changes nothing. Negative: a team with a second admin, a team the person is alone in, a team whose other member is deleted, a plain membership, an unknown or a deleted account list nothing; the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401, and so is every caller without the setting; a body without an issuer and a subject is 400 | `test/server/account-deletion.test.ts` |
+| DL6 | `POST /users/deletion-check` lists the teams the account is the only admin of while another member's account is live (a team whose other admin's account is deleted among them, and one whose `gone_at` is still ahead), and changes nothing. Negative: a team with a second admin, a team the person is alone in or with an open invitation only, a team whose other member is deleted, a team whose `gone_at` has passed, a plain membership, an unknown or a deleted account list nothing; the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401, and so is every caller without the setting; a body without an issuer and a subject is 400 | `test/server/account-deletion.test.ts` |
 | DA1 | The migration copies every agent of this server (a team's coordinator included) into `directory.agents`, a description over 1,000 code points shortened; an owner the directory does not know leaves the agent removed and without an owner; an agent of a team the directory lacks is deleted with its sessions; this server's name, description, owner and removal columns are gone, and `host_agents` keeps its grants. Negative: an `agents` row with no directory row, or with another team's, is refused; a name of 101 code points or a description of 1,001 is refused by the table | `test/migrations.test.ts` |
 | DA2 | One read of a team's agents: live ones oldest first, removed ones only when asked, one by id, a person's own by owner, the team's without one. Negative: another team's id finds none of its agents, whatever agent or owner is named; an id that cannot be one finds nothing | `test/directory.test.ts`, `test/coordinator.test.ts` |
 | DA3 | One validation for every product: a name of 1 to 100 code points (trimmed), a description of at most 1,000; a team's removal takes its agents. Negative: 101 code points, an empty name, a long description, an unknown owner or team refused, by the table too | `test/directory.test.ts` |

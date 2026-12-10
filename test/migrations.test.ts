@@ -149,7 +149,7 @@ describe("migrations (requirement 0002)", () => {
     expect((await db.query("SELECT 1 FROM directory.members WHERE team_id IN ($1, $2)", [space, empty])).rows).toEqual([]);
     expect((await db.query("SELECT 1 FROM directory.members WHERE user_id = $1", [user])).rows, "their teams' memberships stay").toHaveLength(2);
     const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
-    expect(rows.map((r) => r.column_name)).toEqual(["created_at", "id", "name", "retention_days"]);
+    expect(rows.map((r) => r.column_name)).toEqual(["created_at", "gone_at", "id", "name", "retention_days"]);
     await db.close();
   });
 

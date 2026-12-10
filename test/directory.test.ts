@@ -64,6 +64,20 @@ describe("the directory (requirement 0003)", () => {
     await expect(directory.addMember(randomUUID(), bob.id, "member")).rejects.toEqual(refused("not-found"));
   });
 
+  it("D4: an admin whose account is deleted keeps no team its admin: the live one may not step down or leave while a live member remains", async () => {
+    const [ada, bob, dee] = [await user(), await user(), await user()];
+    const team = await directory.createTeam(ada.id, "Desk");
+    await directory.addMember(team.id, dee.id, "admin");
+    await directory.addMember(team.id, bob.id, "member");
+    await directory.markDeleted({ issuer: "https://id.example.test", subject: (await db.query<{ subject: string }>("SELECT subject FROM directory.users WHERE id = $1", [dee.id])).rows[0]!.subject });
+    await expect(directory.setRole(team.id, ada.id, "member")).rejects.toEqual(refused("last-admin"));
+    await expect(directory.removeMember(team.id, ada.id)).rejects.toEqual(refused("last-admin"));
+    expect(await directory.roleOf(team.id, ada.id)).toBe("admin");
+    // The deleted admin's own row may go.
+    await directory.removeMember(team.id, dee.id);
+    expect(await directory.roleOf(team.id, dee.id)).toBeUndefined();
+  });
+
   it("D5: an invitation is accepted once, by the user whose email matches; another email, a revoked or an expired one joins nobody", async () => {
     at = new Date("2026-11-16T12:00:00.000Z");
     const [ada, bob, eve] = [await user(), await user("Bob@Example.test"), await user("eve@example.test")];
@@ -157,7 +171,7 @@ describe("the directory (requirement 0003)", () => {
     expect((await directory.members(solo.id)).map((member) => member.userId).sort()).toEqual([ada.id, bob.id].sort());
     expect("personalSpace" in directory).toBe(false);
     const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
-    expect(rows.map((row) => row.column_name)).toEqual(["created_at", "id", "name", "retention_days"]);
+    expect(rows.map((row) => row.column_name)).toEqual(["created_at", "gone_at", "id", "name", "retention_days"]);
   });
 
   /** An agent's directory row, as this server's agent store writes it. */
