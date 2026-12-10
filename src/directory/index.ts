@@ -82,6 +82,12 @@ export interface Directory {
   signIn(identity: { issuer: string; subject: string; email: string | null }): Promise<DirectoryUser>;
   /** Marks the account deleted (its row kept, made when unknown, its email cleared); a second time keeps the first time. Answers the user. */
   markDeleted(identity: { issuer: string; subject: string }): Promise<{ userId: string }>;
+  /**
+   * The teams whose only admin this live account is while another member's
+   * account is live, oldest first: what keeps the account from being
+   * deleted. A team of their own, an unknown or a deleted account: none. Reads only.
+   */
+  onlyAdminOf(identity: { issuer: string; subject: string }): Promise<{ id: string; name: string }[]>;
   /** The team's retention in days (null: none set; the server's records then keep 30). */
   retentionDays(teamId: string): Promise<number | null>;
   createTeam(userId: string, name: string): Promise<DirectoryTeam>;
@@ -170,6 +176,20 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
         [randomUUID(), issuer, subject, now()],
       );
       return { userId: rows[0]!.id };
+    },
+
+    async onlyAdminOf({ issuer, subject }) {
+      const others = (role: string) =>
+        `EXISTS (SELECT 1 FROM directory.members o JOIN directory.users ou ON ou.id = o.user_id WHERE o.team_id = m.team_id AND o.user_id <> u.id AND ou.deleted_at IS NULL${role})`;
+      const { rows } = await db.query<{ id: string; name: string }>(
+        `SELECT t.id, t.name FROM directory.users u
+         JOIN directory.members m ON m.user_id = u.id AND m.role = 'admin'
+         JOIN directory.teams t ON t.id = m.team_id
+         WHERE u.issuer = $1 AND u.subject = $2 AND u.deleted_at IS NULL AND ${others("")} AND NOT ${others(" AND o.role = 'admin'")}
+         ORDER BY t.created_at, t.id`,
+        [issuer, subject],
+      );
+      return rows.map((row) => ({ id: row.id, name: row.name }));
     },
 
     async retentionDays(teamId) {

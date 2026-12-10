@@ -61,7 +61,7 @@ export interface ApiDependencies {
   agentCallers?: TriggerSenders;
   /** The installation's models (requirement 0006), the names of its configured keys (never their values) and whether it has a cloud identity. */
   instance?: { models: PostgresInstanceModelStore; credit: CreditStore; keyNames: readonly string[]; identity?: boolean };
-  /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may tell, and what follows; nobody by default. */
+  /** The sign-in service's deleted accounts (requirement 0003, *Deleted accounts*): who may ask and tell, and what follows; nobody by default. */
   accountDeletion?: { callers: TriggerSenders; deleteUser: DeleteUser };
   /** The kinds a host manages (ADR 0010; requirement 0002, *What a host manages*): a person's call to a route of one is 403; none by default. */
   managed?: readonly ManagedKind[];
@@ -365,13 +365,27 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(result, result.duplicate ? 200 : 202);
   });
 
-  // The sign-in service tells of a deleted account: only its own identity, never the host's credential or a person's token.
-  app.post("/users/deleted", async (c) => {
-    if (!deps.accountDeletion || !(await deps.accountDeletion.callers.admit(c.req.header("Authorization")))) return c.json({ error: "Invalid credential" }, 401);
+  /** The sign-in service's own call: only its identity, never the host's credential or a person's token; answers the account named, or a response. */
+  const signInServiceCall = async (c: Context) => {
+    if (!deps.accountDeletion || !(await deps.accountDeletion.callers.admit(c.req.header("Authorization")))) return { response: c.json({ error: "Invalid credential" }, 401) };
     const given = (await c.req.json().catch(() => undefined)) as Json | undefined;
-    if (!given || !WORD(given["issuer"]) || !WORD(given["subject"])) return c.json({ error: "Invalid request" }, 400);
-    await deps.accountDeletion.deleteUser({ issuer: given["issuer"], subject: given["subject"] });
+    if (!given || !WORD(given["issuer"]) || !WORD(given["subject"])) return { response: c.json({ error: "Invalid request" }, 400) };
+    return { identity: { issuer: given["issuer"], subject: given["subject"] } };
+  };
+
+  // The sign-in service tells of a deleted account.
+  app.post("/users/deleted", async (c) => {
+    const call = await signInServiceCall(c);
+    if (!call.identity) return call.response;
+    await deps.accountDeletion!.deleteUser(call.identity);
     return c.body(null, 204);
+  });
+
+  // The sign-in service asks, before deleting an account, which teams it is the only admin of; nothing changes.
+  app.post("/users/deletion-check", async (c) => {
+    const call = await signInServiceCall(c);
+    if (!call.identity) return call.response;
+    return c.json({ onlyAdminOf: await directory.onlyAdminOf(call.identity) });
   });
 
   /**

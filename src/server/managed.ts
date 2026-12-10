@@ -23,6 +23,7 @@ export const CHANGING_ROUTES: Readonly<Record<string, Entry>> = {
   // Callers who are no person: the host, its agent caller, the sign-in service.
   "POST /triggers": null,
   "POST /users/deleted": null,
+  "POST /users/deletion-check": null,
   "PUT /teams/:teamId/hold": null,
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/take": null,
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/decline": null,

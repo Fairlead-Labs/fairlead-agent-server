@@ -120,6 +120,18 @@ Only the sign-in service's own identity is admitted: a token of
 - Each step is safe to repeat; a call that failed part-way is finished by
   the next one.
 
+Before it deletes an account, the sign-in service asks at
+`POST /users/deletion-check`, admitted the same way and with the same body,
+which teams the account is the only admin of. The answer is 200
+`{ "onlyAdminOf": [{ "id", "name" }] }`, oldest team first: every team in
+which the account is an admin, no other member whose account is not deleted
+is an admin, and at least one such other member exists. A team the person
+is alone in is not listed (a team is removed as a team, above), and an
+unknown or deleted account, or one that is only a plain member, gets `[]`.
+The check changes nothing, and makes no row for an account the directory
+does not know. A sign-in service that asks refuses the deletion while the
+list is not empty, so a team with members is not left without an admin.
+
 ## Retention
 
 A team's `retention_days` (0 to 36,500; none set: 30) is how long every
@@ -170,6 +182,7 @@ The reads stay.
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |
 | DL4 | Only the sign-in service's identity is admitted. Negative: the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401 and marks nobody; a body without an issuer and a subject is 400; one of the three settings alone stops the start | `test/server/account-deletion.test.ts`, `test/server/startup-config.test.ts` |
 | DL5 | A team's `retention_days` is the transcripts' cutoff; a team without one keeps 30 days. Negative: a value out of range is refused | `test/runner.test.ts` (AS10) |
+| DL6 | `POST /users/deletion-check` lists the teams the account is the only admin of while another member's account is live, and changes nothing. Negative: a team with a second admin, a team the person is alone in, a team whose other member is deleted, a plain membership, an unknown or a deleted account list nothing; the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401, and so is every caller without the setting; a body without an issuer and a subject is 400 | `test/server/account-deletion.test.ts` |
 | DA1 | The migration copies every agent of this server (a team's coordinator included) into `directory.agents`, a description over 1,000 code points shortened; an owner the directory does not know leaves the agent removed and without an owner; an agent of a team the directory lacks is deleted with its sessions; this server's name, description, owner and removal columns are gone, and `host_agents` keeps its grants. Negative: an `agents` row with no directory row, or with another team's, is refused; a name of 101 code points or a description of 1,001 is refused by the table | `test/migrations.test.ts` |
 | DA2 | One read of a team's agents: live ones oldest first, removed ones only when asked, one by id, a person's own by owner, the team's without one. Negative: another team's id finds none of its agents, whatever agent or owner is named; an id that cannot be one finds nothing | `test/directory.test.ts`, `test/coordinator.test.ts` |
 | DA3 | One validation for every product: a name of 1 to 100 code points (trimmed), a description of at most 1,000; a team's removal takes its agents. Negative: 101 code points, an empty name, a long description, an unknown owner or team refused, by the table too | `test/directory.test.ts` |

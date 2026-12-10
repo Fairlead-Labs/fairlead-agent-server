@@ -43,7 +43,8 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   Unset or empty, the host manages nothing.
  * - Deleted accounts (optional, all three or none): ACCOUNT_DELETION_ISSUER,
  *   ACCOUNT_DELETION_AUDIENCE and ACCOUNT_DELETION_SUBJECT, the sign-in
- *   service's identity admitted at `POST /users/deleted`.
+ *   service's identity admitted at `POST /users/deletion-check` and
+ *   `POST /users/deleted`.
  * - CORS_ORIGINS (optional): comma-separated https origins whose browsers
  *   may call the API (http only on loopback); none by default.
  * The database is migrated at every start.

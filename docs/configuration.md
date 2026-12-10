@@ -92,12 +92,14 @@ and removes agents in every team: prefer a workload identity to a bearer
 token.
 
 **Deleted accounts** (optional, all three or none): the sign-in service
-tells the server of a deleted account at `POST /users/deleted`
+asks which teams an account is the only admin of at
+`POST /users/deletion-check` before it deletes the account, and tells the
+server of a deleted account at `POST /users/deleted`
 ([requirement 0003](requirements/0003-directory.md), *Deleted accounts*),
-admitted by a token of `ACCOUNT_DELETION_ISSUER` (an https URL) for
+both admitted by a token of `ACCOUNT_DELETION_ISSUER` (an https URL) for
 `ACCOUNT_DELETION_AUDIENCE`, naming `ACCOUNT_DELETION_SUBJECT` (its `sub`, or
 a verified `email`), such as a Google identity token of the sign-in
-service's service account. Unset, the route admits nobody.
+service's service account. Unset, the routes admit nobody.
 
 Bearer tokens are 32 to 512 printable characters without spaces. A team's
 own MCP services are configured through the API, not here

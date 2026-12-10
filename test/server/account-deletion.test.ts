@@ -11,8 +11,9 @@ import { startFakeOidcIssuer, type FakeOidcIssuer } from "../../src/testing/inde
 import { HOST_TOKEN, startWorld, type World } from "../support/world.js";
 
 /**
- * Deleted accounts (requirement 0003, DL1–DL4): the sign-in service's
- * `POST /users/deleted`, over a real loopback issuer and PGlite.
+ * Deleted accounts (requirement 0003, DL1–DL4, DL6): the sign-in service's
+ * `POST /users/deleted` and `POST /users/deletion-check`, over a real
+ * loopback issuer and PGlite.
  */
 
 const AUDIENCE = "https://agents.example.test";
@@ -184,5 +185,81 @@ describe("deleted accounts (requirement 0003)", () => {
     const service = issuer.token({ sub: SIGN_IN_SERVICE, aud: DELETION_AUDIENCE });
     for (const body of [{}, { issuer: issuer.url }, { subject: ada.subject }, { issuer: issuer.url, subject: "with space" }])
       expect((await request(service, "POST", "/users/deleted", body)).status).toBe(400);
+  });
+});
+
+describe("the deletion check (requirement 0003, DL6)", () => {
+  const check = (subject: string, token: string | undefined) => request(token, "POST", "/users/deletion-check", { issuer: issuer.url, subject });
+  const asked = (subject: string) => check(subject, issuer.token({ sub: SIGN_IN_SERVICE, aud: DELETION_AUDIENCE }));
+  /** The directory's rows as a person's deletion would touch them, to show the check changes none. */
+  const directoryRows = async () => [
+    (await w.db.query("SELECT id, email, deleted_at FROM directory.users ORDER BY id")).rows,
+    (await w.db.query("SELECT team_id, user_id, role FROM directory.members ORDER BY team_id, user_id")).rows,
+    (await w.db.query("SELECT id, name FROM directory.teams ORDER BY id")).rows,
+    (await w.db.query("SELECT id, removed_at FROM directory.agents ORDER BY id")).rows,
+  ];
+
+  it("lists each team the user is the only admin of while another member's account is live; a second admin, a team of their own, a deleted other member, a plain membership, an unknown or a deleted user list nothing; nothing changes", async () => {
+    const ada = await person();
+    const bob = await person();
+    const cy = await person();
+    const finance = await w.directory.createTeam(ada.id, "Finance");
+    await w.directory.addMember(finance.id, bob.id, "member");
+    const legal = await w.directory.createTeam(ada.id, "Legal");
+    await w.directory.addMember(legal.id, bob.id, "member");
+    await w.directory.setRole(legal.id, bob.id, "admin");
+    await w.directory.createTeam(ada.id, "Mine");
+    const audit = await w.directory.createTeam(ada.id, "Audit");
+    await w.directory.addMember(audit.id, cy.id, "member");
+    // Cy is the only admin of Desk, with Bob in it, when Cy's account is deleted.
+    await w.directory.addMember((await w.directory.createTeam(cy.id, "Desk")).id, bob.id, "member");
+    expect((await deletion(cy.subject)).status).toBe(204);
+    const before = await directoryRows();
+
+    // Finance alone: Legal has a second admin, Mine is Ada's alone, Audit's other member is deleted.
+    expect(await asked(ada.subject)).toEqual({ status: 200, body: { onlyAdminOf: [{ id: finance.id, name: "Finance" }] } });
+    // Negative: Bob, a plain member of Finance and Desk and an admin beside Ada in Legal; Cy, deleted though Desk's only admin; someone never seen.
+    expect(await asked(bob.subject)).toEqual({ status: 200, body: { onlyAdminOf: [] } });
+    expect(await asked(cy.subject)).toEqual({ status: 200, body: { onlyAdminOf: [] } });
+    expect(await asked(randomUUID())).toEqual({ status: 200, body: { onlyAdminOf: [] } });
+    // Negative: the check changes nothing, and makes no row for a subject it never saw.
+    expect(await directoryRows()).toEqual(before);
+    expect((await request(ada.token, "GET", "/me")).status).toBe(200);
+  });
+
+  it("negative (DL6): the host's credential, a person's token, a token for another audience or subject, a forged one or none is 401; without the sign-in service configured it is 401 too; a body without an issuer or subject is 400", async () => {
+    const ada = await person();
+    await w.directory.addMember((await w.directory.createTeam(ada.id, "Finance")).id, (await person()).id, "member");
+    for (const token of [
+      HOST_TOKEN,
+      ada.token,
+      issuer.token({ sub: SIGN_IN_SERVICE, aud: AUDIENCE }),
+      issuer.token({ sub: "someone@example.test", aud: DELETION_AUDIENCE }),
+      issuer.forged({ sub: SIGN_IN_SERVICE, aud: DELETION_AUDIENCE }),
+      undefined,
+    ])
+      expect(await check(ada.subject, token)).toEqual({ status: 401, body: { error: "Invalid credential" } });
+    const service = issuer.token({ sub: SIGN_IN_SERVICE, aud: DELETION_AUDIENCE });
+    for (const body of [{}, { issuer: issuer.url }, { subject: ada.subject }, { issuer: issuer.url, subject: "with space" }])
+      expect(await request(service, "POST", "/users/deletion-check", body)).toEqual({ status: 400, body: { error: "Invalid request" } });
+
+    const unconfigured = createApiApp({
+      directory: w.directory,
+      verify: createOidcVerifier({ issuer: issuer.url, audience: AUDIENCE, rolesClaim: "groups", adminRole: "agent-server-admin" }),
+      store: w.store,
+      agents: w.agents,
+      connections: w.connections,
+      sealer: w.sealer,
+      work: w.work,
+      sessionSettings: w.sessionSettings,
+      senders: hostTokenSender(HOST_TOKEN),
+      publicUrl: "http://127.0.0.1:9",
+    });
+    const response = await unconfigured.request("/users/deletion-check", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${service}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ issuer: issuer.url, subject: ada.subject }),
+    });
+    expect(response.status).toBe(401);
   });
 });
