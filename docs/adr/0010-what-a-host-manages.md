@@ -63,8 +63,9 @@ it.
 6. **A team's hold.** The host, or an installation admin, sets and lifts
    a hold on a team (`PUT /teams/{team}/hold`). While it is set, no run
    of the team starts: a run that would waits `queued`, as a run without
-   credit does, and goes on when the hold is lifted. Reading stays
-   possible. The hold is for a rule about the whole team, which no
+   credit does, and goes on when the hold is lifted. No model is called
+   for the team either: a waiting run's summary and a closed session's
+   memory proposal wait for the lift too. Reading stays possible. The hold is for a rule about the whole team, which no
    single route could carry: a message, an answer and a decided approval
    all start a run.
 7. **Everything else stays people's,** judged by this server from their

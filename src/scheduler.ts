@@ -84,17 +84,19 @@ export function createScheduler({
     const at = now();
     // Requirement 0005, OA5, OA7: parked hand-overs whose handing run ended are withdrawn, those not taken in time go back to the coordinator, before its runs are picked.
     await coordination?.returnUntaken(teamId);
+    // A held team (ADR 0010, rule 6) calls no model: its runs, summaries and memory proposals wait until it is lifted.
+    const held = (await runs.held()) !== null;
     const open = await runs.listRuns({ states: ["queued", "working", "input_required", "auth_required"] });
     for (const run of open) {
       if (run.state === "working" && !working.has(run.id) && run.sliceStartedAt && at.getTime() - Date.parse(run.sliceStartedAt) > LOST_AFTER_MS)
         await runs.updateRun(run.id, run.version, { state: "queued", queuedAt: at.toISOString(), sliceStartedAt: null });
       if (run.state === "input_required" && run.waitingOn?.kind === "task" && Date.parse(run.waitingOn.nextPollAt) <= at.getTime()) await runs.updateRun(run.id, run.version, { state: "queued", queuedAt: at.toISOString() });
-      if ((run.state === "input_required" || run.state === "auth_required") && run.cacheUntil && Date.parse(run.cacheUntil) - at.getTime() <= SUMMARY_LEAD_MS)
+      if (!held && (run.state === "input_required" || run.state === "auth_required") && run.cacheUntil && Date.parse(run.cacheUntil) - at.getTime() <= SUMMARY_LEAD_MS)
         await runner.summarize(teamId, run.id).catch(onError);
     }
     await runs.closeFinishedSessions(at);
     // ME1: a session's end makes its one proposal (closed, idle or its agent removed: every way a session closes).
-    if (memory) {
+    if (memory && !held) {
       let retention: Promise<number | undefined> | undefined;
       for (const sessionId of await memory.endedSessions(teamId)) {
         if (proposing.size >= PROPOSALS_IN_ALL || (proposingIn.get(teamId) ?? 0) >= PROPOSALS_PER_TEAM) break;
@@ -116,8 +118,8 @@ export function createScheduler({
         );
       }
     }
-    // A held team's runs wait queued (ADR 0010, rule 6), taking no slot from another team's; the claim refuses them too.
-    if ((await runs.held()) !== null) return;
+    // A held team's runs wait queued, taking no slot from another team's; the claim refuses them too.
+    if (held) return;
     const team = agents.forTeam(teamId);
     const caps = new Map((await team.listAgents()).map((agent) => [agent.id, agent.effective.maxActiveSessions]));
     // Runs whose pool is still short are left out before the picking, so they take none of the agent's slots; the reserve at the call stays the guard.
