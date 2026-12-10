@@ -57,7 +57,7 @@ export interface ServerOptions {
   hostManages?: readonly ManagedKind[];
   /** Who besides the host may act for its agents on their parked hand-overs and recall (requirement 0005, OA10); nobody by default. */
   agentCallers?: TriggerSenders;
-  /** Who may tell of a deleted account at `POST /users/deleted`: the sign-in service's identity (`hostIdentitySender`); nobody by default. */
+  /** Who may ask before deleting an account (`POST /users/deletion-check`) and tell of a deleted one (`POST /users/deleted`): the sign-in service's identity (`hostIdentitySender`); nobody by default. */
   accountDeletionCallers?: TriggerSenders;
   /** Where the work is announced; nowhere by default. */
   notifier?: Notifier;

@@ -40,7 +40,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
-| `src/directory/` | Users, teams, members, invitations, join codes and agents, in the Postgres schema `directory` that another product may share (agents written by this server alone); deleted users and each team's retention |
+| `src/directory/` | Users, teams, members, invitations, join codes and agents, in the Postgres schema `directory` that another product may share (agents written by this server alone); deleted users, the teams an account is the only admin of, and each team's retention |
 | `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams (in the directory too) and their owner marks removed, every team's own records kept; a team the directory no longer has emptied |
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
