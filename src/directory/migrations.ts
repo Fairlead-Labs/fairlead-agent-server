@@ -93,6 +93,13 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX agents_removed ON directory.agents (team_id, removed_at) WHERE removed_at IS NOT NULL`,
     ],
   },
+  {
+    // A team gone in a product sharing the directory that keeps its row for a while (deleted, or a requested deletion
+    // taking effect then): when it is or will be gone, null while it is live. That product writes it; this server deletes
+    // its own teams' rows instead. A gone team blocks no account deletion (requirement 0003, DL6).
+    name: "0004-gone-teams",
+    statements: [`ALTER TABLE directory.teams ADD COLUMN gone_at timestamptz`],
+  },
 ];
 
 /** Brings the `directory` schema to this version. */

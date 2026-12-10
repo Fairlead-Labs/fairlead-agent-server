@@ -227,6 +227,28 @@ describe("the deletion check (requirement 0003, DL6)", () => {
     expect((await request(ada.token, "GET", "/me")).status).toBe(200);
   });
 
+  it("DL6: a team whose other admin's account is deleted is listed while a live member remains; an open invitation is no member; a team gone in a product sharing the directory is not listed, one whose deletion is still ahead is", async () => {
+    const ada = await person();
+    const bob = await person();
+    const dee = await person();
+    const desk = await w.directory.createTeam(ada.id, "Desk");
+    await w.directory.addMember(desk.id, dee.id, "admin");
+    await w.directory.addMember(desk.id, bob.id, "member");
+    expect((await deletion(dee.subject)).status).toBe(204);
+    const invited = await w.directory.createTeam(ada.id, "Invited");
+    await w.directory.invite(invited.id, { email: "cy@example.test", role: "member", expiresAt: new Date(w.at.getTime() + 86_400_000) });
+    const gone = await w.directory.createTeam(ada.id, "Gone");
+    await w.directory.addMember(gone.id, bob.id, "member");
+    const closing = await w.directory.createTeam(ada.id, "Closing");
+    await w.directory.addMember(closing.id, bob.id, "member");
+    await w.db.query("UPDATE directory.teams SET gone_at = $2 WHERE id = $1", [gone.id, new Date(w.at.getTime() - 1)]);
+    await w.db.query("UPDATE directory.teams SET gone_at = $2 WHERE id = $1", [closing.id, new Date(w.at.getTime() + 3_600_000)]);
+
+    const { status, body } = await asked(ada.subject);
+    expect(status).toBe(200);
+    expect((body as { onlyAdminOf: { name: string }[] }).onlyAdminOf.map((team) => team.name).sort()).toEqual(["Closing", "Desk"]);
+  });
+
   it("negative (DL6): the host's credential, a person's token, a token for another audience or subject, a forged one or none is 401; without the sign-in service configured it is 401 too; a body without an issuer or subject is 400", async () => {
     const ada = await person();
     await w.directory.addMember((await w.directory.createTeam(ada.id, "Finance")).id, (await person()).id, "member");

@@ -146,13 +146,18 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
   const lockTeam = async (tx: SqlDatabase, teamId: string) => found((await tx.query("SELECT id FROM directory.teams WHERE id = $1 FOR UPDATE", [teamId])).rows);
   const insertMember = (tx: SqlDatabase, teamId: string, userId: string, role: TeamRole) =>
     tx.query("INSERT INTO directory.members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4) ON CONFLICT (team_id, user_id) DO NOTHING", [teamId, userId, role, now()]);
-  /** Refuses when `userId` is the team's only admin; answers its role. */
+  /** Refuses when `userId` is the team's only admin whose account is live (a deleted account is no admin, as in `onlyAdminOf`). */
   const mayLoseAdmin = async (tx: SqlDatabase, teamId: string, userId: string) => {
     await lockTeam(tx, teamId);
-    const { rows } = await tx.query<{ user_id: string; role: TeamRole }>("SELECT user_id, role FROM directory.members WHERE team_id = $1 AND (user_id = $2 OR role = 'admin')", [teamId, userId]);
+    const { rows } = await tx.query<{ user_id: string; role: TeamRole; live: boolean }>(
+      `SELECT m.user_id, m.role, u.deleted_at IS NULL AS live FROM directory.members m JOIN directory.users u ON u.id = m.user_id
+        WHERE m.team_id = $1 AND (m.user_id = $2 OR m.role = 'admin')`,
+      [teamId, userId],
+    );
     const self = rows.find((row) => row.user_id === userId);
     if (!self) throw new DirectoryError("not-found");
-    if (self.role === "admin" && rows.filter((row) => row.role === "admin").length === 1) throw new DirectoryError("last-admin");
+    const liveAdmins = rows.filter((row) => row.role === "admin" && row.live);
+    if (self.role === "admin" && self.live && liveAdmins.length === 1) throw new DirectoryError("last-admin");
   };
 
   return {
@@ -184,10 +189,10 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
       const { rows } = await db.query<{ id: string; name: string }>(
         `SELECT t.id, t.name FROM directory.users u
          JOIN directory.members m ON m.user_id = u.id AND m.role = 'admin'
-         JOIN directory.teams t ON t.id = m.team_id
+         JOIN directory.teams t ON t.id = m.team_id AND (t.gone_at IS NULL OR t.gone_at > $3)
          WHERE u.issuer = $1 AND u.subject = $2 AND u.deleted_at IS NULL AND ${others("")} AND NOT ${others(" AND o.role = 'admin'")}
          ORDER BY t.created_at, t.id`,
-        [issuer, subject],
+        [issuer, subject, now()],
       );
       return rows.map((row) => ({ id: row.id, name: row.name }));
     },
