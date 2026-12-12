@@ -67,7 +67,9 @@ it.
    installation admin, for example to look into a team. The team is held
    while either is set. The host never lifts a manual hold, and an
    installation admin never lifts the host's: a hold set for one reason
-   stays until that reason is gone. While the team is held, no run of the
+   stays until that reason is gone. A manual hold keeps who set it, and
+   its set and lift are announced to the host with that admin, so the
+   host can keep the record where its people read their team's history. While the team is held, no run of the
    team starts: a run that would waits `queued`, as a run without credit
    does, and goes on when both holds are lifted. No model is called for
    the team either: a waiting run's summary and a closed session's memory

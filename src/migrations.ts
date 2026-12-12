@@ -774,6 +774,14 @@ const HOST_CREDIT = [
           LEFT JOIN credit c ON c.team_id = t.team_id`,
 ];
 
+/**
+ * Who set a manual hold (ADR 0010, rule 6): the installation admin's
+ * directory user, kept for the record and named to the host when the hold
+ * is set or lifted (`hold.set`, `hold.lifted`). The host's hold names no
+ * one; a manual hold from before names no one either.
+ */
+const HOLD_BY = [`ALTER TABLE team_holds ADD COLUMN held_by text CHECK (held_by IS NULL OR kind = 'manual')`];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -795,6 +803,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0018-agents-in-directory", statements: AGENTS_IN_DIRECTORY },
   { name: "0019-team-holds", statements: TEAM_HOLDS },
   { name: "0020-host-credit", statements: HOST_CREDIT },
+  { name: "0021-hold-by", statements: HOLD_BY },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

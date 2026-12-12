@@ -5,7 +5,8 @@ import type { CreditEvent } from "./credit.js";
  * What the server announces (requirement 0004, *Work intake*; ADR 0006):
  * a new question for a session's owners, an answered one, a run that
  * waits, a run that ended, a coordinator's loop declined or its run cap
- * reached (requirement 0005), and a team's credit at 80 % and 100 % of a pool
+ * reached (requirement 0005), a team's manual hold set or lifted by an
+ * installation admin (ADR 0010, rule 6), and a team's credit at 80 % and 100 % of a pool
  * or its prepaid balance low or empty (requirement 0006). Ids and kinds only, never content: a question's
  * text and its answer are read through the API by the people who may. The
  * destination is a port; the host webhook is one adapter, a webhook per
@@ -36,6 +37,8 @@ export type WorkEvent =
   | { type: "coordinator.loop"; teamId: string; at: string; handOvers: number }
   /** The coordinator reached its runs for the month (requirement 0005, LP2): once per space and month. */
   | { type: "coordinator.capped"; teamId: string; month: string }
+  /** An installation admin set or lifted a team's manual hold (ADR 0010, rule 6): the team and that admin's directory user; a repeat is not announced, nor the host's own hold. */
+  | { type: "hold.set" | "hold.lifted"; teamId: string; hold: "manual"; userId: string }
   | CreditEvent;
 
 export interface Notifier {
