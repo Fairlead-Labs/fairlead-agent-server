@@ -397,7 +397,7 @@ is held while either is set.
 | Route | Who | Body and answer |
 |-------|-----|-----------------|
 | `PUT /teams/{team}/hold` | The host's credential: its own hold; an installation admin's sign-in: the manual hold | `{ held }`, a boolean and nothing else, else `400`. Sets or lifts the caller's hold alone, the other left as it is; a second set keeps the first time. Answers `200` with the team's holds, as `GET` |
-| `GET /teams/{team}/hold` | The team's members and installation admins | `{ held, since, host: { held, since }, manual: { held, since } }`: each hold with when it was set (null when it is not); `held` true while either is set, `since` the earlier time of those set, null when neither is |
+| `GET /teams/{team}/hold` | The team's members and installation admins | `{ held, since, host: { held, since }, manual: { held, since, by } }`: each hold with when it was set (null when it is not), the manual one with the directory user who set it (null when it is not set or names no one); `held` true while either is set, `since` the earlier time of those set, null when neither is |
 
 - While a team is held, no run of the team starts: the scheduler passes
   it by and a claim is refused, so a run that would start waits `queued`,
@@ -417,11 +417,13 @@ is held while either is set.
   `held`, is `400`.
 - A manual hold names the installation admin who set it (their
   directory user, `held_by`), kept with the hold; a second set keeps the
-  first setter. The host's hold names no one. Each time the manual hold
-  is set or lifted, the host webhook hears `hold.set` or `hold.lifted`
-  `{ teamId, hold: "manual", userId }`, the admin who did it, so a host
-  can keep the record in its own log; a repeat, a refused call and the
-  host's own hold announce nothing.
+  first setter; the hold's answer names them (`manual.by`). The host's
+  hold names no one. Each time a call's own write sets or lifts the
+  manual hold, the host webhook hears `hold.set` or `hold.lifted`
+  `{ teamId, hold: "manual", userId }`, the admin who made that change,
+  so a host can keep the record in its own log; a repeat, a refused call
+  and the host's own hold announce nothing, and two admins changing the
+  hold at once each announce only the change their own write made.
 - The holds are kept in `team_holds`, one row per team and kind (`host`,
   `manual`) under row-level security, and go with a team the directory
   no longer has. A host on the same database reads both in the view
@@ -564,7 +566,7 @@ the services with the fake MCP server over real HTTP.
 | HM9 | `PUT /teams/{team}/hold` by the host sets and lifts the host's hold, by an installation admin the manual hold, a second set keeping its time; members and installation admins read both, `held` and `since` the team's, whatever the host manages (with `hostManages` listing every kind too). Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400 (one naming a hold included), a team the directory lacks 404; another team's holds are its own | `test/server/host-manages.test.ts` |
 | HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary and a closed session's memory proposal wait too, under either hold alone) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/memory.test.ts` › ADR 0010, rule 6 |
 | HM11 | A held team's queued run is not claimed, and is once lifted; both holds go with a team the directory no longer has. Negative: one team's holds neither hold, lift nor show for another; row-level security keeps their rows to their team | `test/stores.test.ts`, `test/runner.test.ts` (DA6) |
-| HM14 | A manual hold names the installation admin who set it, a second set keeping the first; its set and lift are announced to the host webhook as `hold.set` / `hold.lifted` with the team and that admin's user. Negative: a repeated set or lift, the host's own set and lift and a refused call announce nothing; the host's hold names no one (the table refuses it); a manual hold from before names no one | `test/server/host-manages.test.ts`, `test/migrations.test.ts` |
+| HM14 | A manual hold names the installation admin who set it, a second set keeping the first, and the hold's answer says so (`manual.by`); each change a call's own write made is announced to the host webhook as `hold.set` / `hold.lifted` with the team and the user of the admin who made it, the server's entry point handing its notifier to the API. Negative: a repeated set or lift, the host's own set and lift and a refused call announce nothing; the host's hold names no one (the table refuses it); a manual hold from before names no one | `test/server/host-manages.test.ts`, `test/migrations.test.ts` |
 | HM13 | A team has two holds, the host's and the manual one, set and lifted apart; it is held while either is set, `since` the earlier; a claim is refused under either alone; a hold from before the two became the host's; a team keeps one hold of each kind. Negative: the host's lift leaves a manual hold and an installation admin's lift the host's, the team held; another team's holds and lifts reach neither; a second hold of a kind, another kind or none is refused by the table; row-level security keeps both to their team | `test/stores.test.ts`, `test/server/host-manages.test.ts`, `test/migrations.test.ts`, `test/runner.test.ts` (DA6) |
 | AS11 | Usage per team for its admins; an installation admin sees each team's totals, never its sessions | `test/server/api.test.ts` |
 | AS12 | The host webhook: each event (`question.created`, `question.answered`, `run.waiting`, `run.ended`, ids and kinds only) POSTed signed by Standard Webhooks, a failed delivery tried again, three times in all; with an identity, each delivery carries a fresh token instead of a signature | `test/notify.test.ts` |

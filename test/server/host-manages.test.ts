@@ -9,6 +9,7 @@ import { CHANGING_ROUTES, MANAGED_KINDS, type ManagedKind } from "../../src/serv
 import { createOidcVerifier } from "../../src/server/oidc.js";
 import { hostTokenSender } from "../../src/server/senders.js";
 import { createServer } from "../../src/server/server.js";
+import type { WorkEvent } from "../../src/notify.js";
 import { DEFAULT_SESSION_SETTINGS } from "../../src/session-settings.js";
 import { startFakeOidcIssuer, type FakeOidcIssuer } from "../../src/testing/index.js";
 import { call, HOST_TOKEN, say, sentTo, startWorld, type World } from "../support/world.js";
@@ -288,10 +289,10 @@ describe("a session started by the host's trigger (ADR 0010, rule 5; requirement
 });
 
 describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
-  /** The answer for a team held by the host since `host` and manually since `manual` (null: not). */
-  const holdOf = (host: string | null, manual: string | null) => {
+  /** The answer for a team held by the host since `host` and manually since `manual` by the directory's user `by` (null: not). */
+  const holdOf = (host: string | null, manual: string | null, by: string | null = null) => {
     const since = [host, manual].filter((at) => at !== null).sort()[0] ?? null;
-    return { held: since !== null, since, host: { held: host !== null, since: host }, manual: { held: manual !== null, since: manual } };
+    return { held: since !== null, since, host: { held: host !== null, since: host }, manual: { held: manual !== null, since: manual, by } };
   };
   const NOT_HELD = holdOf(null, null);
 
@@ -308,26 +309,31 @@ describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
     expect((await request(open, root, "GET", `/teams/${teamId}/hold`)).body).toEqual(held.body);
     expect(await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).toEqual({ status: 200, body: NOT_HELD });
     const manual = w.at.toISOString();
-    expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).toEqual({ status: 200, body: holdOf(null, manual) });
+    expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).toEqual({ status: 200, body: holdOf(null, manual, root.id) });
     w.advance(60_000);
-    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "set twice keeps the first time").toEqual(holdOf(null, manual));
-    expect((await request(open, admin, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(null, manual));
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "set twice keeps the first time").toEqual(holdOf(null, manual, root.id));
+    expect((await request(open, admin, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(null, manual, root.id));
     expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).toEqual({ status: 200, body: NOT_HELD });
     // Whatever the host manages (every kind listed): the host's call, and an installation admin's.
     expect((await request(managed, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "the host, whatever it manages").toEqual(holdOf(w.at.toISOString(), null));
-    expect((await request(managed, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "an installation admin, whatever the host manages").toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
-    expect((await request(managed, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    expect((await request(managed, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "an installation admin, whatever the host manages").toEqual(holdOf(w.at.toISOString(), w.at.toISOString(), root.id));
+    expect((await request(managed, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString(), root.id));
     expect((await request(managed, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(w.at.toISOString(), null));
     expect((await request(managed, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(NOT_HELD);
     // The server as its entry point wires it, `hostManages` listing every kind.
-    const server = createServer({ db: w.db, keyWrapper: localKeyWrapper(randomBytes(32)), publicUrl: "http://127.0.0.1:9", oidc: { issuer: issuer.url, audience: AUDIENCE }, senders: hostTokenSender(HOST_TOKEN), hostManages: MANAGED_KINDS, now: () => w.at });
-    expect((await request(server.app, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, w.at.toISOString()));
-    expect((await request(server.app, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    const told: WorkEvent[] = [];
+    const server = createServer({ db: w.db, keyWrapper: localKeyWrapper(randomBytes(32)), publicUrl: "http://127.0.0.1:9", oidc: { issuer: issuer.url, audience: AUDIENCE }, senders: hostTokenSender(HOST_TOKEN), hostManages: MANAGED_KINDS, now: () => w.at, notifier: { notify: (event) => void told.push(event) } });
+    expect((await request(server.app, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, w.at.toISOString(), root.id));
+    expect((await request(server.app, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString(), root.id));
     expect((await request(server.app, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(w.at.toISOString(), null));
     expect((await request(server.app, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(NOT_HELD);
+    expect(told, "the entry point hands its notifier to the API (HM14)").toEqual([
+      { type: "hold.set", teamId, hold: "manual", userId: root.id },
+      { type: "hold.lifted", teamId, hold: "manual", userId: root.id },
+    ]);
   });
 
-  it("HM14: a manual hold names the installation admin who set it, and its set and lift are announced to the host with them; negative: a repeat, the host's own hold and a refused call announce nothing, and the host's hold names no one", async () => {
+  it("HM14: a manual hold names the installation admin who set it, in the hold's answer too, and each change is announced to the host with the admin who made it; negative: a repeat, the host's own hold and a refused call announce nothing, and the host's hold names no one", async () => {
     const { teamId, admin } = await team();
     const root = await person([ROOT_ROLE]);
     const announced = () => w.events.filter((event) => (event.type === "hold.set" || event.type === "hold.lifted") && event.teamId === teamId);
@@ -342,10 +348,11 @@ describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
       { kind: "manual", held_by: root.id },
     ]);
     expect(announced()).toEqual([{ type: "hold.set", teamId, hold: "manual", userId: root.id }]);
+    expect((await request(open, root, "GET", `/teams/${teamId}/hold`)).body, "the hold's answer names who set it").toMatchObject({ manual: { held: true, by: root.id }, host: { held: true } });
 
     // Negative: a repeat by another admin keeps the first setter and announces nothing.
     const other = await person([ROOT_ROLE]);
-    expect((await request(open, other, "PUT", `/teams/${teamId}/hold`, { held: true })).status).toBe(200);
+    expect((await request(open, other, "PUT", `/teams/${teamId}/hold`, { held: true })).body.manual).toMatchObject({ by: root.id });
     expect(await heldBy()).toEqual([
       { kind: "host", held_by: null },
       { kind: "manual", held_by: root.id },
@@ -368,15 +375,15 @@ describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
     const { teamId, member } = await team();
     const root = await person([ROOT_ROLE]);
     const manual = w.at.toISOString();
-    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, manual));
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, manual, root.id));
     w.advance(60_000);
     const host = w.at.toISOString();
-    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "since the earlier").toEqual(holdOf(host, manual));
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "since the earlier").toEqual(holdOf(host, manual, root.id));
     // Negative: the host never lifts a manual hold; the team stays held.
-    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(null, manual));
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(null, manual, root.id));
     expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toMatchObject({ held: true, since: manual });
     expect(await w.store.forTeam(teamId).held()).toBe(manual);
-    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(host, manual));
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(host, manual, root.id));
     // Negative: an installation admin never lifts the host's hold; the team stays held.
     expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(host, null));
     expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toMatchObject({ held: true, since: host });
@@ -414,9 +421,9 @@ describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
     // Another team's lifts reach neither of this team's holds.
     expect((await put(HOST, { held: true })).status).toBe(200);
     expect((await put(root, { held: true })).status).toBe(200);
-    expect((await put(HOST, { held: false }, other.teamId)).body).toEqual(holdOf(null, w.at.toISOString()));
+    expect((await put(HOST, { held: false }, other.teamId)).body).toEqual(holdOf(null, w.at.toISOString(), root.id));
     expect((await put(root, { held: false }, other.teamId)).body).toEqual(NOT_HELD);
-    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString(), root.id));
   });
 
   it("HM10: while held no run of the team starts: a trigger, a message, an answer and a decided approval leave their runs queued, another team works on, and once lifted they go on", async () => {
