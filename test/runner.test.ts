@@ -505,7 +505,7 @@ describe("controls (requirement 0004)", () => {
     w.anthropic.script(say("Done."), say("Summary."), say("Done."), say("Summary."));
     await w.tick();
     await w.coordination.configure(gone.teamId, { enabled: true, profileId: gone.agent.profileId! });
-    for (const { teamId } of [gone, kept]) await w.store.forTeam(teamId).setHeld(true, w.at.toISOString());
+    for (const { teamId } of [gone, kept]) for (const kind of ["host", "manual"] as const) await w.store.forTeam(teamId).setHeld(kind, true, w.at.toISOString());
     expect(await countIn(gone.teamId, "team_keys")).toBe(1);
     await w.directory.removeTeam(gone.teamId);
     expect(await w.agents.forTeam(gone.teamId).listAgents(), "its agents went with the directory's").toEqual([]);
@@ -515,7 +515,8 @@ describe("controls (requirement 0004)", () => {
     for (const table of ["agents", "profiles", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_holds", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
     expect((await w.db.query("SELECT team_id FROM gone_teams() AS team_id")).rows).toEqual([]);
     for (const table of ["agents", "profiles", "sessions", "runs", "usage", "team_holds", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
-    await w.store.forTeam(kept.teamId).setHeld(false, w.at.toISOString());
+    expect(await countIn(kept.teamId, "team_holds"), "both of its holds").toBe(2);
+    for (const kind of ["host", "manual"] as const) await w.store.forTeam(kept.teamId).setHeld(kind, false, w.at.toISOString());
   });
 });
 

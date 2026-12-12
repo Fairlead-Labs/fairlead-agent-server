@@ -24,7 +24,7 @@ export const CHANGING_ROUTES: Readonly<Record<string, Entry>> = {
   "POST /triggers": null,
   "POST /users/deleted": null,
   "POST /users/deletion-check": null,
-  "PUT /teams/:teamId/hold": null,
+  "PUT /teams/:teamId/hold": null, // the host's hold, or an installation admin's manual one: never a managed kind
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/take": null,
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/decline": null,
   "POST /teams/:teamId/outside-agents/:agentId/recall": null,

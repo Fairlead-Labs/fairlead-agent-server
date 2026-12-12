@@ -2,7 +2,8 @@
 
 - Status: **built**: instance models, prices and the cost of every call
   (phase 1); credit and its enforcement (phase 2).
-- Architecture: [ADR 0007](../adr/0007-instance-models-and-credit.md).
+- Architecture: [ADR 0007](../adr/0007-instance-models-and-credit.md);
+  [ADR 0006](../adr/0006-the-host.md) §5 for the host's view of credit.
 - Amends [requirement 0001](0001-runs.md) (*Limits*: a call on an instance
   model is priced and paid from the team's credit) and
   [requirement 0004](0004-agents-sessions-connections.md) (*Model
@@ -99,7 +100,8 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   which it hears `prepaid.low`, and `grantMaxMicros`, the most one of its
   grants may add, each left as it is when absent and lifted by `null`).
   The host reads its team's credit too (`GET /teams/:teamId/credit`), the
-  balance its recharges watch. An installation admin may set an
+  balance its recharges watch; on the same database it reads the view
+  `host_credit` instead (*The host's view* below). An installation admin may set an
   `overrideMicros` (null: none) through the same route with their own
   sign-in; the override, when set, is the month's budget. A team has
   credit while its budget is set or a grant was ever made.
@@ -152,6 +154,20 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   at zero or below, once until a grant.
 - **Profiles.** A team without credit cannot make or switch a profile to
   an instance model (409 `No model credit`).
+- **The host's view.** A host on the same database reads each team's
+  credit and holds in the view `agent_server.host_credit`
+  ([ADR 0006](../adr/0006-the-host.md) §5), granted to its role by the
+  installation: a row per team with a credit row or a hold, `team_id`,
+  `monthly_micros` (the budget the host set, null for none; never an
+  installation admin's override), `low_micros`, `grant_max_micros`,
+  `prepaid_micros` (the prepaid balance, 0 without a credit row),
+  `host_held` and `manual_held` ([requirement 0004](0004-agents-sessions-connections.md),
+  *A team's hold*). A team with neither has no row, which reads as no
+  budget, nothing prepaid and not held. The host compares the row with
+  what it would push and calls `PUT …/credit` or `PUT …/hold` only for a
+  change, and reads the prepaid balance there; the server reads nothing
+  of the host's. Like the other host views it reads as its owner, across
+  teams, and holds no content.
 
 ## Acceptance criteria
 
@@ -181,3 +197,4 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | CR9 | Negative: another team's credit, grants, caps and months are never read or changed (row-level security) | `test/stores.test.ts` |
 | CR10 | Reserves are kept per call: one released or charged leaves the run's others; a charge whose reserve is gone still charges, once; an ended run's reserve no longer counts; a call of no run keeps its reserve whatever runs end | `test/stores.test.ts` |
 | CR11 | The host reads its team's credit and sets the largest grant it may add. Negative: a new host grant above it is 400 (an installation admin's is not held to it), while a reference already granted answers its grant with 200 whatever the maximum is now; another credential reads nothing, an unknown team is 404, a maximum below zero is 400 | `test/server/credit-api.test.ts` |
+| CR12 | `host_credit` has a row per team with a credit row or a hold: the host's monthly budget (an override never in its place), threshold, largest grant, prepaid balance (0 without a credit row) and each hold; read across teams by a role granted only it. Negative: a team with neither has no row; the view's grant reads no table of the schema and no other view | `test/migrations.test.ts` |

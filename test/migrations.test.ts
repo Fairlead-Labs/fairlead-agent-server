@@ -5,7 +5,7 @@ import { migrate, MigrationError } from "../src/index.js";
 import { migrateDatabase, MIGRATIONS, SERVER_SCHEMA } from "../src/migrations.js";
 import { DIRECTORY_MIGRATIONS, migrateDirectory } from "../src/directory/migrations.js";
 
-/** Requirement 0002 (HK11, HK12, HK14): the migrations the server applies at every start, and the host views they add. */
+/** Requirement 0002 (HK11, HK12, HK14): the migrations the server applies at every start, and the host views they add (requirement 0004, HM13; requirement 0006, CR12). */
 
 /** The migrations before agents moved to the directory (ADR 0009): the older ones' tests read their own effect on these tables. */
 const BEFORE_DIRECTORY_AGENTS = MIGRATIONS.filter((m) => m.name < "0018");
@@ -51,6 +51,7 @@ describe("migrations (requirement 0002)", () => {
       (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [SERVER_SCHEMA, view])).rows.map((r) => r.column_name);
     expect(await columns("host_runs")).toEqual(["id", "team_id", "agent_id", "state", "slice_ends_at", "step_id", "session_id", "session_origin"]);
     expect(await columns("host_agents")).toEqual(["id", "team_id", "coordinator"]);
+    expect(await columns("host_credit")).toEqual(["team_id", "monthly_micros", "low_micros", "grant_max_micros", "prepaid_micros", "host_held", "manual_held"]);
 
     const [teamA, teamB, agentA, agentB, coordinatorB, owner, session, run, idle, firstStep, lastStep] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const limits = JSON.stringify({ steps: 30, inputTokens: null, runsPerTrigger: 10 });
@@ -310,6 +311,78 @@ describe("migrations (requirement 0002)", () => {
     await db.exec("SET ROLE host");
     expect((await db.query(`SELECT * FROM ${s}.host_agents WHERE id = $1`, [coordinator])).rows, "the grant kept").toEqual([{ id: coordinator, team_id: team, coordinator: true }]);
     await expect(db.query("SELECT 1 FROM directory.agents"), "the directory's grants are the installation's").rejects.toThrow(/permission denied/);
+    await db.close();
+  });
+
+  it("HM13: an existing hold becomes the host's; a team keeps one hold of each kind under row-level security, and `gone_teams()` still reads them", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0020"), SERVER_SCHEMA);
+    const s = SERVER_SCHEMA;
+    const [team, gone] = [randomUUID(), randomUUID()];
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Finance', now())", [team]);
+    await db.query(`INSERT INTO ${s}.team_holds (team_id, held_since) VALUES ($1, '2026-12-01T09:00:00Z'), ($2, '2026-12-02T09:00:00Z')`, [team, gone]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0020").map((m) => m.name));
+    expect((await db.query(`SELECT team_id, kind, held_since FROM ${s}.team_holds ORDER BY held_since`)).rows).toEqual([
+      { team_id: team, kind: "host", held_since: new Date("2026-12-01T09:00:00Z") },
+      { team_id: gone, kind: "host", held_since: new Date("2026-12-02T09:00:00Z") },
+    ]);
+    await db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'manual', now())`, [team]);
+    expect((await db.query(`SELECT kind FROM ${s}.team_holds WHERE team_id = $1 ORDER BY kind`, [team])).rows).toEqual([{ kind: "host" }, { kind: "manual" }]);
+    // Negative: one hold of each kind, and no other kind or none.
+    await expect(db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'host', now())`, [team]), "a second host hold").rejects.toMatchObject({ code: "23505" });
+    await expect(db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'manual', now())`, [team]), "a second manual hold").rejects.toMatchObject({ code: "23505" });
+    await expect(db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'plan', now())`, [randomUUID()]), "another kind").rejects.toMatchObject({ code: "23514" });
+    await expect(db.query(`INSERT INTO ${s}.team_holds (team_id, held_since) VALUES ($1, now())`, [randomUUID()]), "no kind").rejects.toMatchObject({ code: "23502" });
+    expect((await db.query("SELECT relrowsecurity FROM pg_class WHERE oid = $1::regclass", [`${s}.team_holds`])).rows, "row-level security stays").toEqual([{ relrowsecurity: true }]);
+    expect((await db.query("SELECT policyname FROM pg_policies WHERE schemaname = $1 AND tablename = 'team_holds'", [s])).rows).toEqual([{ policyname: "team_holds_team" }]);
+    expect((await db.query(`SELECT team_id FROM ${s}.gone_teams() AS team_id`)).rows, "a team the directory lacks, by its hold alone").toEqual([{ team_id: gone }]);
+    await db.close();
+  });
+
+  it("CR12: `host_credit` has a row per team with credit or a hold: the host's monthly budget (never the override), threshold, largest grant, prepaid balance (0 without credit) and each hold; read across teams by a role granted only it", async () => {
+    const db = new PGlite();
+    await migrateDatabase(db);
+    const s = SERVER_SCHEMA;
+    const types = (await db.query("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'host_credit' ORDER BY ordinal_position", [s])).rows;
+    expect(types).toEqual([
+      { column_name: "team_id", data_type: "text" },
+      { column_name: "monthly_micros", data_type: "bigint" },
+      { column_name: "low_micros", data_type: "bigint" },
+      { column_name: "grant_max_micros", data_type: "bigint" },
+      { column_name: "prepaid_micros", data_type: "bigint" },
+      { column_name: "host_held", data_type: "boolean" },
+      { column_name: "manual_held", data_type: "boolean" },
+    ]);
+    const [credited, overridden, hostHeld, manualHeld, both, neither] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.query(
+      `INSERT INTO ${s}.credit (team_id, monthly_micros, override_micros, low_micros, grant_max_micros, prepaid_micros, updated_at) VALUES
+         ($1, 5000000, NULL, 1000000, 50000000, 2500000, now()),
+         ($2, 1000000, 9000000, NULL, NULL, -300, now()),
+         ($3, NULL, 7000000, NULL, NULL, 0, now())`,
+      [credited, overridden, both],
+    );
+    await db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'host', now()), ($2, 'manual', now()), ($3, 'host', now()), ($3, 'manual', now())`, [hostHeld, manualHeld, both]);
+    // A team with other rows but neither credit nor a hold.
+    await db.query(`INSERT INTO ${s}.credit_months (team_id, month, subject, spent_micros) VALUES ($1, '2026-12', 'team', 10)`, [neither]);
+    await db.query(`INSERT INTO ${s}.team_keys (team_id, key_id, wrapped, kms_version, created_at) VALUES ($1, 'k1', 'w', 'local', now())`, [neither]);
+
+    await db.exec(`CREATE ROLE host NOSUPERUSER; GRANT USAGE ON SCHEMA ${s} TO host; GRANT SELECT ON ${s}.host_credit TO host; SET ROLE host`);
+    const rows = (await db.query<{ team_id: string }>(`SELECT * FROM ${s}.host_credit`)).rows;
+    const none = { monthly_micros: null, low_micros: null, grant_max_micros: null, prepaid_micros: 0 };
+    expect(rows.sort((a, b) => a.team_id.localeCompare(b.team_id))).toEqual(
+      [
+        { team_id: credited, monthly_micros: 5_000_000, low_micros: 1_000_000, grant_max_micros: 50_000_000, prepaid_micros: 2_500_000, host_held: false, manual_held: false },
+        { team_id: overridden, monthly_micros: 1_000_000, low_micros: null, grant_max_micros: null, prepaid_micros: -300, host_held: false, manual_held: false },
+        { team_id: hostHeld, ...none, host_held: true, manual_held: false },
+        { team_id: manualHeld, ...none, host_held: false, manual_held: true },
+        { team_id: both, ...none, host_held: true, manual_held: true },
+      ].sort((a, b) => a.team_id.localeCompare(b.team_id)),
+    );
+    expect(rows.map((row) => row.team_id), "a team with neither credit nor a hold has no row").not.toContain(neither);
+    // Negative: the view's grant reads no table of the schema, nor the other views.
+    const tables = ["credit", "team_holds", "credit_grants", "credit_months", "team_keys", "host_runs", "host_agents"];
+    for (const table of tables) await expect(db.query(`SELECT 1 FROM ${s}.${table} LIMIT 1`), table).rejects.toThrow(/permission denied/);
     await db.close();
   });
 });
