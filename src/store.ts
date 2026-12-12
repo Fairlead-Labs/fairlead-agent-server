@@ -293,8 +293,8 @@ export type QuestionChanges = Partial<Pick<Question, "state" | "answer" | "answe
 
 /** A team's two holds (ADR 0010, rule 6): the host's, set and lifted by the host alone, and the manual one, an installation admin's alone. */
 export type HoldKind = "host" | "manual";
-/** Since when each hold is set; null when it is not. */
-export type TeamHolds = Record<HoldKind, string | null>;
+/** Since when each hold is set, null when it is not; and the installation admin's directory user who set the manual one (null while it is not set, or when it names no one). */
+export type TeamHolds = Record<HoldKind, string | null> & { manualBy: string | null };
 
 /** A team's sessions, triggers, runs, steps, questions and usage. */
 export interface TeamRunStore {
@@ -342,8 +342,8 @@ export interface TeamRunStore {
   held(): Promise<string | null>;
   /** Each hold apart: since when it is set, null when it is not. */
   holds(): Promise<TeamHolds>;
-  /** Sets that hold from `at` (a manual one naming who set it, `by`), one already set keeping its own time and setter, or lifts it; the other hold is left as it is. Answers `holds()` after. */
-  setHeld(kind: HoldKind, held: boolean, at: string, by?: string): Promise<TeamHolds>;
+  /** Sets that hold from `at` (a manual one naming who set it, `by`), one already set keeping its own time and setter, or lifts it; the other hold is left as it is. True when this call's own statement set or lifted it, false when it already was so. */
+  setHeld(kind: HoldKind, held: boolean, at: string, by?: string): Promise<boolean>;
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
@@ -1013,18 +1013,18 @@ class PostgresTeamRunStore implements TeamRunStore {
   }
 
   async holds() {
-    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT kind, held_since FROM team_holds WHERE team_id = $1", [this.teamId]));
-    const since = (kind: HoldKind) => iso(rows.find((row) => row["kind"] === kind)?.["held_since"]);
-    return { host: since("host"), manual: since("manual") };
+    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT kind, held_since, held_by FROM team_holds WHERE team_id = $1", [this.teamId]));
+    const of = (kind: HoldKind) => rows.find((row) => row["kind"] === kind);
+    return { host: iso(of("host")?.["held_since"]), manual: iso(of("manual")?.["held_since"]), manualBy: (of("manual")?.["held_by"] as string | null | undefined) ?? null };
   }
 
   async setHeld(kind: HoldKind, held: boolean, at: string, by?: string) {
-    await this.tx((tx) =>
+    const { rows } = await this.tx((tx) =>
       held
-        ? tx.query("INSERT INTO team_holds (team_id, kind, held_since, held_by) VALUES ($1, $2, $3, $4) ON CONFLICT (team_id, kind) DO NOTHING", [this.teamId, kind, at, by ?? null])
-        : tx.query("DELETE FROM team_holds WHERE team_id = $1 AND kind = $2", [this.teamId, kind]),
+        ? tx.query("INSERT INTO team_holds (team_id, kind, held_since, held_by) VALUES ($1, $2, $3, $4) ON CONFLICT (team_id, kind) DO NOTHING RETURNING team_id", [this.teamId, kind, at, by ?? null])
+        : tx.query("DELETE FROM team_holds WHERE team_id = $1 AND kind = $2 RETURNING team_id", [this.teamId, kind]),
     );
-    return this.holds();
+    return rows.length === 1;
   }
 
   async insertStep(step: NewStep) {

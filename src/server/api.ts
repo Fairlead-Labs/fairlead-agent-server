@@ -277,7 +277,7 @@ const credentialView = (c: AgentCredential, name: string | undefined) => ({ conn
 /** A team's holds (ADR 0010, rule 6): held while either is set, since the earlier of those set; each apart. */
 const holdView = (holds: TeamHolds) => {
   const since = [holds.host, holds.manual].filter((at) => at !== null).sort()[0] ?? null;
-  return { held: since !== null, since, host: { held: holds.host !== null, since: holds.host }, manual: { held: holds.manual !== null, since: holds.manual } };
+  return { held: since !== null, since, host: { held: holds.host !== null, since: holds.host }, manual: { held: holds.manual !== null, since: holds.manual, by: holds.manualBy } };
 };
 const runView = (r: Run) => ({
   id: r.id,
@@ -413,18 +413,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   /**
    * A team's hold of the caller's kind (ADR 0010, rule 6): exactly `{ held }`; set twice, it keeps the first time; the
-   * other kind's is never touched. A manual hold names the installation admin who set it (`by`), and its change is
-   * announced to the host with them; a repeat is not.
+   * other kind's is never touched. A manual hold names the installation admin who set it (`by`); each change of it (this
+   * call's own write set or lifted it) is announced to the host with the admin who made it, a repeat is not.
    */
   const setHold = async (teamId: string, kind: HoldKind, given: unknown, by?: string) => {
     check(isJson(given) && only(given, ["held"]) && typeof given["held"] === "boolean");
     const held = (given as { held: boolean }).held;
     const team = store.forTeam(teamId);
-    // ponytail: read, then write; two admins at the same instant may both announce one change. A changed-row count from the write if that matters.
-    const before = by === undefined ? undefined : (await team.holds())[kind];
-    const after = await team.setHeld(kind, held, now().toISOString(), by);
-    if (by !== undefined && (before === null) !== (after[kind] === null)) notifier.notify({ type: held ? "hold.set" : "hold.lifted", teamId, hold: "manual", userId: by });
-    return holdView(after);
+    const changed = await team.setHeld(kind, held, now().toISOString(), kind === "manual" ? by : undefined);
+    if (changed && kind === "manual" && by !== undefined) notifier.notify({ type: held ? "hold.set" : "hold.lifted", teamId, hold: kind, userId: by });
+    return holdView(await team.holds());
   };
 
   // The host's credit for a team (requirement 0006): its monthly budget and prepaid threshold, and prepaid grants. An installation admin's own calls go on below the sign-in.
