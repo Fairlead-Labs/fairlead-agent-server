@@ -2,7 +2,8 @@
 
 - Status: **proposed**.
 - Amends: [ADR 0006](0006-the-host.md) (the host's powers: every agent of
-  its teams, a team's hold, a trigger that carries a person's message).
+  its teams, its own hold of a team, a trigger that carries a person's
+  message).
 - With: [ADR 0009](0009-agents-in-the-directory.md) (agents in the shared
   directory).
 - Requirements: [0002](../requirements/0002-hosting-and-keys.md),
@@ -60,14 +61,19 @@ it.
    it needs (an agent's owner, a session's owners, who asked), and the
    server checks that each is a member of the team, as it does for a
    trigger's owners.
-6. **A team's hold.** The host, or an installation admin, sets and lifts
-   a hold on a team (`PUT /teams/{team}/hold`). While it is set, no run
-   of the team starts: a run that would waits `queued`, as a run without
-   credit does, and goes on when the hold is lifted. No model is called
-   for the team either: a waiting run's summary and a closed session's
-   memory proposal wait for the lift too. Reading stays possible. The hold is for a rule about the whole team, which no
-   single route could carry: a message, an answer and a decided approval
-   all start a run.
+6. **A team's holds.** A team has two holds, each set and lifted only by
+   its own side at `PUT /teams/{team}/hold`: the host's hold by the
+   host, for its own rules about the team, and the manual hold by an
+   installation admin, for example to look into a team. The team is held
+   while either is set. The host never lifts a manual hold, and an
+   installation admin never lifts the host's: a hold set for one reason
+   stays until that reason is gone. While the team is held, no run of the
+   team starts: a run that would waits `queued`, as a run without credit
+   does, and goes on when both holds are lifted. No model is called for
+   the team either: a waiting run's summary and a closed session's memory
+   proposal wait for the lift too. Reading stays possible. A hold is for
+   a rule about the whole team, which no single route could carry: a
+   message, an answer and a decided approval all start a run.
 7. **Everything else stays people's,** judged by this server from their
    own sign-in: every read, the messages of a session, answers to
    questions, memory, model profiles, an agent's settings and pause,
@@ -95,6 +101,9 @@ it.
   person's message would pass through the host, and answers and decided
   approvals would start runs all the same. The hold stops every start
   in one place.
+- **One hold that either side sets and lifts:** the host's next push
+  would lift a hold an installation admin set to look into a team, and
+  an admin's lift would undo the host's rule until the host set it again.
 
 ## Consequences
 
@@ -106,7 +115,8 @@ it.
   agents, start sessions and manage their teams through the API.
 - [ADR 0006](0006-the-host.md)'s powers grow by three: the agents of
   every team under `agents` (its fifth power ended at the host's own
-  agents), a team's hold beside its credit, and a trigger's message.
+  agents), its own hold of a team beside its credit, and a trigger's
+  message.
 - A client reads `GET /me` and hides what the host manages, as it hides
   team creation today.
 - `docs/configuration.md` gains `HOST_MANAGES`; requirements 0003, 0004

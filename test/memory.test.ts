@@ -172,34 +172,37 @@ describe("proposals (requirement 0005, ME1)", () => {
     expect(requestsOf("memory"), "one proposal per session").toHaveLength(1);
   });
 
-  it("ADR 0010, rule 6: while the team is held, neither a closed session's proposal nor a waiting run's summary calls the model; lifted, both are made", async () => {
+  it("ADR 0010, rule 6: while the team is held, by the host's hold or the manual one alone, neither a closed session's proposal nor a waiting run's summary calls the model; lifted, both are made", async () => {
     const { teamId, agent } = await w.team({ name: "Holder" });
-    const closed = (await hostTrigger(teamId, agent.id)).sessionId;
-    plan("Holder", say("Booked."), say("Summary: booked."));
-    await w.tick();
-    const waiting = (await hostTrigger(teamId, agent.id)).sessionId;
-    plan("Holder", call("ask_person", { question: "Which?" }, undefined, { input: 40_000, output: 10 }));
-    await w.tick();
-    const lastRun = async () => (await w.store.forTeam(teamId).listRuns({ sessionId: waiting })).at(-1)!;
-    expect(await lastRun()).toMatchObject({ state: "input_required" });
-    expect((await lastRun()).cacheUntil).not.toBeNull();
+    for (const kind of ["host", "manual"] as const) {
+      const closed = (await hostTrigger(teamId, agent.id)).sessionId;
+      plan("Holder", say("Booked."), say("Summary: booked."));
+      await w.tick();
+      const waiting = (await hostTrigger(teamId, agent.id)).sessionId;
+      plan("Holder", call("ask_person", { question: "Which?" }, undefined, { input: 40_000, output: 10 }));
+      await w.tick();
+      const lastRun = async () => (await w.store.forTeam(teamId).listRuns({ sessionId: waiting })).at(-1)!;
+      expect(await lastRun()).toMatchObject({ state: "input_required" });
+      expect((await lastRun()).cacheUntil).not.toBeNull();
+      const proposed = async () => (await w.memory.store.forTeam(teamId).listOpenProposals()).map((proposal) => proposal.sessionId);
 
-    await w.store.forTeam(teamId).setHeld(true, w.at.toISOString());
-    await w.work.closeSession(teamId, closed);
-    const before = w.anthropic.requests.length;
-    w.advance(4 * 60_000);
-    await w.tick();
-    await w.tick();
-    expect(w.anthropic.requests.slice(before), "no model call for a held team").toEqual([]);
-    expect(await w.memory.store.forTeam(teamId).listOpenProposals()).toEqual([]);
-    expect((await lastRun()).summary).toBeNull();
+      await w.store.forTeam(teamId).setHeld(kind, true, w.at.toISOString());
+      await w.work.closeSession(teamId, closed);
+      const before = w.anthropic.requests.length;
+      w.advance(4 * 60_000);
+      await w.tick();
+      await w.tick();
+      expect(w.anthropic.requests.slice(before), `no model call under the ${kind} hold`).toEqual([]);
+      expect(await proposed()).not.toContain(closed);
+      expect((await lastRun()).summary).toBeNull();
 
-    await w.store.forTeam(teamId).setHeld(false, w.at.toISOString());
-    plan("memory", say(JSON.stringify({ lines: [{ op: "add", text: "Booked" }] })));
-    plan("Holder", say("Waiting for which."));
-    await w.tick();
-    expect(await w.memory.store.forTeam(teamId).listOpenProposals()).toEqual([expect.objectContaining({ sessionId: closed })]);
-    expect((await lastRun()).summary).not.toBeNull();
+      await w.store.forTeam(teamId).setHeld(kind, false, w.at.toISOString());
+      plan("memory", say(JSON.stringify({ lines: [{ op: "add", text: "Booked" }] })));
+      plan("Holder", say("Waiting for which."));
+      await w.tick();
+      expect(await proposed()).toContain(closed);
+      expect((await lastRun()).summary).not.toBeNull();
+    }
   });
 
   it("ME1: a host trigger contributes the sources it names; one that names none is bound to the agent as `@trigger`, whatever its labels or origin say; an empty list is known to hold none and binds nothing", async () => {

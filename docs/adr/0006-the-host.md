@@ -2,11 +2,13 @@
 
 - Status: **accepted**, built.
 - Requirements: [0002](../requirements/0002-hosting-and-keys.md),
-  [0004](../requirements/0004-agents-sessions-connections.md).
+  [0004](../requirements/0004-agents-sessions-connections.md),
+  [0006](../requirements/0006-instance-models-and-credit.md).
 - Amends [ADR 0002](0002-one-container.md) §6.
 - Amended by [ADR 0009](0009-agents-in-the-directory.md) and
   [ADR 0010](0010-what-a-host-manages.md) (both proposed): the host names
-  every agent of its teams, holds a team, starts a person's session with
+  every agent of its teams, holds a team (its own hold, beside an
+  installation admin's manual one), starts a person's session with
   their first message, and takes over the kinds an installation lists.
 
 ## Context
@@ -49,8 +51,9 @@ installation already knows.
      the agent it names;
    - **naming every agent of its teams**, its own and those run here
      ([ADR 0009](0009-agents-in-the-directory.md), rule 5);
-   - **a team's hold**, beside its credit: while set, no run of the team
-     starts ([ADR 0010](0010-what-a-host-manages.md), rule 6);
+   - **its own hold of a team**, beside its credit: while set, no run of
+     the team starts. An installation admin's manual hold is not the
+     host's to lift ([ADR 0010](0010-what-a-host-manages.md), rule 6);
    - **what it manages**, where the installation lists it
      ([ADR 0010](0010-what-a-host-manages.md)): starting a person's
      session by a trigger that carries their first message, and a space's
@@ -69,16 +72,25 @@ installation already knows.
 4. **A host is optional.** Without one the server runs on its own: people
    start sessions through the API, and teams configure their own
    connections.
-5. **A host on the same database reads two views, nothing else.** The
+5. **A host on the same database reads three views, nothing else.** The
    server's migrations add `agent_server.host_runs` (a run's id, team,
    agent, state, slice end and latest step: what admitting a call as the
-   run takes; and its session, to address a trigger to it) and `agent_server.host_agents` (an agent's id, team, owner
-   and removal; since [ADR 0009](0009-agents-in-the-directory.md) the
-   id and team of the agents this server runs, each space's coordinator
-   marked, owner and removal read in `directory.agents`). The installation grants the host's role `SELECT` on them
-   alone. A view reads as its owner, so across teams, and holds no content
-   column: no transcript, summary, question or setting. The host reads the
-   current row at every check, with no cache and no call to the server.
+   run takes; and its session, to address a trigger to it),
+   `agent_server.host_agents` (the id and team of the agents this server
+   runs, each space's coordinator marked; owner and removal are read in
+   `directory.agents`, [ADR 0009](0009-agents-in-the-directory.md)) and
+   `agent_server.host_credit` (per team with credit or a hold: the
+   monthly budget, threshold and largest grant the host set, the prepaid
+   balance, and whether the host's hold and the manual hold are set). The
+   installation grants the host's role `SELECT` on them alone. A view
+   reads as its owner, so across teams, and holds no content column: no
+   transcript, summary, question or setting. The host reads the current
+   row at every check, with no cache and no call to the server. It
+   compares `host_credit` with what it would push before it pushes a
+   team's credit or hold, and reads the prepaid balance there: the server
+   is called only for a change, so an installation that scales it to zero
+   is not woken to be told what it holds already. The server never
+   reads anything of the host's.
 
 ## Rejected
 
@@ -90,6 +102,12 @@ installation already knows.
 - **A read of runs and agents over HTTP:** a credential and an endpoint for
   what the shared database already answers, and a cache whose staleness
   would admit a stopped run.
+- **Pushing credit and holds on a timer without comparing:** every push
+  is a call, and on an installation that scales the server to zero, a
+  start, to store what it already holds.
+- **The server reading the host's own records** to learn a team's
+  credit or hold: the server would depend on another product's tables.
+  The host keeps them and pushes what changed.
 - **Grants on the tables themselves:** the host would read transcripts,
   sealed or not, and every setting; row-level security cannot hide columns.
 - **A host that answers questions or acts as a person:** it would be a
@@ -123,3 +141,6 @@ installation already knows.
   session's owners read the text.
 - The views are a contract: their columns change only by a new migration,
   and a host's checks follow.
+- A host that compares before it pushes depends on the view's row being
+  current: a missing row is a team with no budget, nothing prepaid and
+  not held, which is what the server assumes too.

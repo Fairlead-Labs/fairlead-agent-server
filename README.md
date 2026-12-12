@@ -12,7 +12,7 @@ about the work itself: the server has no power of its own.
 Apache-2.0. A first version runs end to end: people sign in, keep spaces,
 agents, model profiles and MCP connections through the API, start and steer
 work, answer the agents' questions; a host may push triggers and hear of the
-work, hold a team, and take over what it manages (agents, starting
+work, hold a team (beside an installation admin's own hold), and take over what it manages (agents, starting
 sessions, the coordinator setting, the directory, connections), which
 people then no longer change here. A space may switch on a coordinator that takes the agents'
 hand-overs (also for agents that run at the host, parked until it takes them
@@ -42,7 +42,7 @@ memory its people confirm and its agents recall. Usage limits are next
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |
 | `src/directory/` | Users, teams, members, invitations, join codes and agents, in the Postgres schema `directory` that another product may share (agents written by this server alone); deleted users, the teams an account is the only admin of, and each team's retention |
 | `src/deletion.ts` | A deleted account, told by the sign-in service: their personal agents in teams (in the directory too) and their owner marks removed, every team's own records kept; a team the directory no longer has emptied |
-| `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the two read-only views for a host on the same database; the SQL port, transactions, team scoping |
+| `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the three read-only views for a host on the same database (its runs, agents, and each team's credit and holds); the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
 | `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers, its naming of agents, its agents' routes and a team's hold; `managed.ts`, every changing route's kind and the guard on what the host manages |
 | `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |

@@ -14,7 +14,7 @@ import { startFakeOidcIssuer, type FakeOidcIssuer } from "../../src/testing/inde
 import { call, HOST_TOKEN, say, sentTo, startWorld, type World } from "../support/world.js";
 
 /**
- * What a host manages (ADR 0010; requirements 0002–0005, HM1–HM12): an
+ * What a host manages (ADR 0010; requirements 0002–0005, HM1–HM13): an
  * installation lists kinds, a person's call to a route of a listed kind is
  * 403 `Managed by the host`, reads never; the host does those things with
  * its own credential (agents by id, a session by a trigger carrying a
@@ -74,7 +74,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   for (const { id } of await w.directory.allTeams()) {
-    await w.store.forTeam(id).setHeld(false, w.at.toISOString());
+    for (const kind of ["host", "manual"] as const) await w.store.forTeam(id).setHeld(kind, false, w.at.toISOString());
     for (const run of await w.store.forTeam(id).listRuns({ states: ["queued", "working", "input_required", "auth_required"] })) await w.work.stopRun(id, run.id);
   }
   await w.sessionSettings.setInstallation(DEFAULT_SESSION_SETTINGS);
@@ -287,41 +287,98 @@ describe("a session started by the host's trigger (ADR 0010, rule 5; requirement
 });
 
 describe("a team's hold (ADR 0010, rule 6; requirement 0004)", () => {
-  it("HM9: the host and an installation admin set and lift it; the team's members and installation admins read it", async () => {
+  /** The answer for a team held by the host since `host` and manually since `manual` (null: not). */
+  const holdOf = (host: string | null, manual: string | null) => {
+    const since = [host, manual].filter((at) => at !== null).sort()[0] ?? null;
+    return { held: since !== null, since, host: { held: host !== null, since: host }, manual: { held: manual !== null, since: manual } };
+  };
+  const NOT_HELD = holdOf(null, null);
+
+  it("HM9: the host sets and lifts its hold, an installation admin the manual hold; the team's members and installation admins read both, whatever the host manages", async () => {
     const { teamId, admin, member } = await team();
     const root = await person([ROOT_ROLE]);
-    expect(await request(open, member, "GET", `/teams/${teamId}/hold`)).toEqual({ status: 200, body: { held: false, since: null } });
+    expect(await request(open, member, "GET", `/teams/${teamId}/hold`)).toEqual({ status: 200, body: NOT_HELD });
+    const first = w.at.toISOString();
     const held = await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true });
-    expect(held).toEqual({ status: 200, body: { held: true, since: w.at.toISOString() } });
+    expect(held).toEqual({ status: 200, body: holdOf(first, null) });
     w.advance(60_000);
     expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "set twice keeps the first time").toEqual(held.body);
     expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(held.body);
     expect((await request(open, root, "GET", `/teams/${teamId}/hold`)).body).toEqual(held.body);
-    expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).toEqual({ status: 200, body: { held: false, since: null } });
-    expect((await request(open, admin, "GET", `/teams/${teamId}/hold`)).body).toEqual({ held: false, since: null });
-    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toMatchObject({ held: true });
-    expect((await request(managed, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body, "whatever the host manages").toEqual({ held: false, since: null });
+    expect(await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).toEqual({ status: 200, body: NOT_HELD });
+    const manual = w.at.toISOString();
+    expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).toEqual({ status: 200, body: holdOf(null, manual) });
+    w.advance(60_000);
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "set twice keeps the first time").toEqual(holdOf(null, manual));
+    expect((await request(open, admin, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(null, manual));
+    expect(await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).toEqual({ status: 200, body: NOT_HELD });
+    // Whatever the host manages (every kind listed): the host's call, and an installation admin's.
+    expect((await request(managed, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "the host, whatever it manages").toEqual(holdOf(w.at.toISOString(), null));
+    expect((await request(managed, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "an installation admin, whatever the host manages").toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    expect((await request(managed, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    expect((await request(managed, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(w.at.toISOString(), null));
+    expect((await request(managed, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(NOT_HELD);
+    // The server as its entry point wires it, `hostManages` listing every kind.
+    const server = createServer({ db: w.db, keyWrapper: localKeyWrapper(randomBytes(32)), publicUrl: "http://127.0.0.1:9", oidc: { issuer: issuer.url, audience: AUDIENCE }, senders: hostTokenSender(HOST_TOKEN), hostManages: MANAGED_KINDS, now: () => w.at });
+    expect((await request(server.app, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, w.at.toISOString()));
+    expect((await request(server.app, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
+    expect((await request(server.app, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(w.at.toISOString(), null));
+    expect((await request(server.app, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(NOT_HELD);
   });
 
-  it("negative (HM9): a team's admin or member 403, an outsider 404, no credential 401; a malformed body 400; a team the directory lacks 404; another team is never held by it", async () => {
+  it("HM13: the two holds are each their own side's: the team is held while either is set, since the earlier; the host's lift leaves a manual hold, an installation admin's lift the host's", async () => {
+    const { teamId, member } = await team();
+    const root = await person([ROOT_ROLE]);
+    const manual = w.at.toISOString();
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(null, manual));
+    w.advance(60_000);
+    const host = w.at.toISOString();
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body, "since the earlier").toEqual(holdOf(host, manual));
+    // Negative: the host never lifts a manual hold; the team stays held.
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(null, manual));
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toMatchObject({ held: true, since: manual });
+    expect(await w.store.forTeam(teamId).held()).toBe(manual);
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: true })).body).toEqual(holdOf(host, manual));
+    // Negative: an installation admin never lifts the host's hold; the team stays held.
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(holdOf(host, null));
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toMatchObject({ held: true, since: host });
+    expect(await w.store.forTeam(teamId).held()).toBe(host);
+    expect((await request(open, root, "PUT", `/teams/${teamId}/hold`, { held: false })).body, "lifted twice").toEqual(holdOf(host, null));
+    expect((await request(open, HOST, "PUT", `/teams/${teamId}/hold`, { held: false })).body).toEqual(NOT_HELD);
+    expect(await w.store.forTeam(teamId).held()).toBeNull();
+  });
+
+  it("negative (HM9, HM13): a team's admin or member 403, an outsider 404, no credential 401; a malformed body 400; a team the directory lacks 404; another team is never held by either hold", async () => {
     const { teamId, admin, member, outsider } = await team();
     const other = await team();
     const root = await person([ROOT_ROLE]);
-    const put = (who: Person | string | undefined, body: unknown = { held: true }, team = teamId) => request(open, who, "PUT", `/teams/${team}/hold`, body);
-    expect(await put(admin)).toEqual({ status: 403, body: { error: "Installation admin required" } });
-    expect(await put(member)).toEqual({ status: 403, body: { error: "Installation admin required" } });
-    expect((await put(outsider)).status).toBe(404);
-    expect((await put(undefined)).status).toBe(401);
+    const put = (who: Person | string | undefined, body: unknown = { held: true }, team = teamId, app = open) => request(app, who, "PUT", `/teams/${team}/hold`, body);
+    for (const app of [open, managed]) {
+      expect(await put(admin, { held: true }, teamId, app)).toEqual({ status: 403, body: { error: "Installation admin required" } });
+      expect(await put(member, { held: false }, teamId, app)).toEqual({ status: 403, body: { error: "Installation admin required" } });
+      expect((await put(outsider, { held: true }, teamId, app)).status).toBe(404);
+      expect((await put(undefined, { held: true }, teamId, app)).status).toBe(401);
+    }
     expect((await request(open, outsider, "GET", `/teams/${teamId}/hold`)).status).toBe(404);
-    for (const body of [{}, { held: "yes" }, { held: null }, { held: true, reason: "plan" }, []]) {
+    expect((await request(open, undefined, "GET", `/teams/${teamId}/hold`)).status).toBe(401);
+    for (const body of [{}, { held: "yes" }, { held: null }, { held: true, reason: "plan" }, { held: true, kind: "host" }, { held: false, kind: "manual" }, []]) {
       expect((await put(HOST, body)).status, JSON.stringify(body)).toBe(400);
       expect((await put(root, body)).status, JSON.stringify(body)).toBe(400);
     }
     expect((await put(HOST, { held: true }, randomUUID())).status).toBe(404);
     expect((await put(root, { held: true }, randomUUID())).status).toBe(404);
-    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toEqual({ held: false, since: null });
+    expect((await request(open, root, "GET", `/teams/${randomUUID()}/hold`)).status).toBe(404);
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body, "nothing set by a refusal").toEqual(NOT_HELD);
     expect((await put(HOST, { held: true }, other.teamId)).status).toBe(200);
-    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body, "another team's hold is its own").toEqual({ held: false, since: null });
+    expect((await put(root, { held: true }, other.teamId)).status).toBe(200);
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body, "another team's holds are its own").toEqual(NOT_HELD);
+    expect(await w.store.forTeam(teamId).held()).toBeNull();
+    // Another team's lifts reach neither of this team's holds.
+    expect((await put(HOST, { held: true })).status).toBe(200);
+    expect((await put(root, { held: true })).status).toBe(200);
+    expect((await put(HOST, { held: false }, other.teamId)).body).toEqual(holdOf(null, w.at.toISOString()));
+    expect((await put(root, { held: false }, other.teamId)).body).toEqual(NOT_HELD);
+    expect((await request(open, member, "GET", `/teams/${teamId}/hold`)).body).toEqual(holdOf(w.at.toISOString(), w.at.toISOString()));
   });
 
   it("HM10: while held no run of the team starts: a trigger, a message, an answer and a decided approval leave their runs queued, another team works on, and once lifted they go on", async () => {

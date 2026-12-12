@@ -62,9 +62,14 @@ scheduler in the same process.
   `coordinator` (true for a space's coordinator, which a host shows
   nowhere) ([ADR 0006](../adr/0006-the-host.md) §5, [ADR 0009](../adr/0009-agents-in-the-directory.md)).
   An agent's name, owner and removal are in `directory.agents`
-  ([requirement 0003](0003-directory.md), *Agents*). The installation
-  grants its role those views and `SELECT` on the directory's agents, on
-  this server's schema nothing else.
+  ([requirement 0003](0003-directory.md), *Agents*). A team's credit and
+  holds are in `agent_server.host_credit`: `team_id`, `monthly_micros`,
+  `low_micros`, `grant_max_micros`, `prepaid_micros`, `host_held`,
+  `manual_held`, which the host compares before it pushes a team's credit
+  or hold ([requirement 0006](0006-instance-models-and-credit.md),
+  *The host's view*). The installation grants its role those views and
+  `SELECT` on the directory's agents, on this server's schema nothing
+  else.
 - **What a compromised server holds.** It can act as the agents of the runs
   it works right now at the host, within their grants and slices, and as
   any agent at a team's own connection, within that agent's credential.
@@ -81,7 +86,7 @@ scheduler in the same process.
   or a configured bearer token (`HOST_ISSUER`, `HOST_AUDIENCE`,
   `HOST_SUBJECT`, or `HOST_TOKEN`). With the same credential it keeps a
   team's credit ([requirement 0006](0006-instance-models-and-credit.md))
-  and its hold ([requirement 0004](0004-agents-sessions-connections.md),
+  and its own hold of a team ([requirement 0004](0004-agents-sessions-connections.md),
   *A team's hold*), names every agent of a team ([requirement 0004](0004-agents-sessions-connections.md),
   *Agents a host names*), speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
   *Agents of the host*) and, while it manages the coordinator, writes a
@@ -154,7 +159,7 @@ do.
 | HK11 | The database is migrated at the start, each migration once and recorded; the server starts with no host at all. Negative: a migration changed after it was applied, an unknown one or a failing one stops it and changes nothing; a database that cannot be reached stops the start, its URL never echoed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK12 | The server's tables and ledger are in the schema `agent_server`, the directory's in `directory`, each connection finding the server's own. Negative: another product's tables in `public`, `agents` and `schema_migrations` among them, are neither read nor changed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK13 | `CORS_ORIGINS`' origins get their preflights answered and their calls' `Access-Control-Allow-Origin`, on the agents' API and the directory's. Negative: another origin, or any while none is configured, gets no CORS header; a value that is not https (http only on loopback), has a path, a query or an empty entry, or is not a URL stops the start, never echoed | `test/server/api.test.ts`, `test/server/startup-config.test.ts` |
-| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
+| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; `host_credit` team, monthly budget, threshold, largest grant, prepaid balance and the two holds (its rows: requirement 0006, CR12); read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
 | HM1 | `HOST_MANAGES` lists the kinds the host manages, logged at the start; unset, the host manages nothing. Negative: an unknown kind or an empty entry, or a kind without the host's credential, stops the start, the value never echoed; the package export refuses kinds without `senders` | `test/server/startup-config.test.ts`, `test/server/host-manages.test.ts` |
 | HM2 | Every route that changes something has exactly one entry in the table of kinds, and every entry is a route: held to the router; every kind names routes | `test/server/host-manages.test.ts` |

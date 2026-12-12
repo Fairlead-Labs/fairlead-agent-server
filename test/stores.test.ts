@@ -8,7 +8,7 @@ import { database, directoryTeam, directoryUser, newAgent, newProfile, T0 } from
 /**
  * The stores on real Postgres semantics (PGlite), as a role row-level
  * security applies to: requirement 0001 (RN1, RN2, RN20) and requirement
- * 0004 (AS1, AS6, AS10, AS14, AS15, AS17, AS21–AS23, HM11). Every test works in teams of its own.
+ * 0004 (AS1, AS6, AS10, AS14, AS15, AS17, AS21–AS23, HM11, HM13). Every test works in teams of its own.
  */
 
 let db: PGlite;
@@ -90,31 +90,61 @@ describe("the runs store (requirement 0001)", () => {
     const queued = runOf(session);
     await team.insertRun(queued);
     expect(await team.held()).toBeNull();
-    expect(await team.setHeld(true, T0)).toBe(T0);
-    expect(await team.setHeld(true, later(5))).toBe(T0);
+    expect(await team.setHeld("host", true, T0)).toEqual({ host: T0, manual: null });
+    expect(await team.setHeld("host", true, later(5))).toEqual({ host: T0, manual: null });
+    expect(await team.held()).toBe(T0);
     expect(await team.claim(queued.id, new Date(later(6)))).toBeUndefined();
     expect(await team.findRun(queued.id)).toMatchObject({ state: "queued" });
-    expect(await team.setHeld(false, later(7))).toBeNull();
-    expect(await team.setHeld(false, later(7)), "lifted twice").toBeNull();
+    expect(await team.setHeld("host", false, later(7))).toEqual({ host: null, manual: null });
+    expect(await team.setHeld("host", false, later(7)), "lifted twice").toEqual({ host: null, manual: null });
+    expect(await team.held()).toBeNull();
     expect(await team.claim(queued.id, new Date(later(8)))).toMatchObject({ state: "working" });
   });
 
-  it("negative (HM11): one team's hold neither holds, lifts nor shows for another; row-level security keeps its row to its team", async () => {
+  it("HM13: the host's hold and the manual hold are set and lifted apart; the team is held while either is, since the earlier; a manual hold alone refuses the claim (ADR 0010, rule 6)", async () => {
+    const { team, session } = await teamWithSession();
+    const queued = runOf(session);
+    await team.insertRun(queued);
+    expect(await team.holds()).toEqual({ host: null, manual: null });
+    expect(await team.setHeld("manual", true, later(2))).toEqual({ host: null, manual: later(2) });
+    expect(await team.held()).toBe(later(2));
+    expect(await team.claim(queued.id, new Date(later(3))), "a manual hold alone").toBeUndefined();
+    expect(await team.setHeld("host", true, later(4))).toEqual({ host: later(4), manual: later(2) });
+    expect(await team.held(), "the earlier of the two").toBe(later(2));
+    // Negative: lifting one leaves the other, and the team held.
+    expect(await team.setHeld("manual", false, later(5))).toEqual({ host: later(4), manual: null });
+    expect(await team.held()).toBe(later(4));
+    expect(await team.claim(queued.id, new Date(later(5))), "the host's hold alone").toBeUndefined();
+    expect(await team.setHeld("manual", true, later(6))).toEqual({ host: later(4), manual: later(6) });
+    expect(await team.setHeld("host", false, later(7))).toEqual({ host: null, manual: later(6) });
+    expect(await team.held()).toBe(later(6));
+    expect(await team.claim(queued.id, new Date(later(7))), "the manual hold still").toBeUndefined();
+    expect(await team.findRun(queued.id)).toMatchObject({ state: "queued" });
+    expect(await team.setHeld("manual", false, later(8))).toEqual({ host: null, manual: null });
+    expect(await team.claim(queued.id, new Date(later(8)))).toMatchObject({ state: "working" });
+  });
+
+  it("negative (HM11, HM13): one team's holds neither hold, lift nor show for another; row-level security keeps their rows to their team", async () => {
     const a = await teamWithSession();
     const b = await teamWithSession();
     const queued = runOf(b.session);
     await b.team.insertRun(queued);
-    await a.team.setHeld(true, T0);
+    await a.team.setHeld("host", true, T0);
+    await a.team.setHeld("manual", true, later(1));
     expect(await b.team.held()).toBeNull();
-    expect(await b.team.setHeld(false, T0)).toBeNull();
-    expect(await a.team.held(), "b's lift is its own").toBe(T0);
+    expect(await b.team.holds()).toEqual({ host: null, manual: null });
+    expect(await b.team.setHeld("host", false, T0)).toEqual({ host: null, manual: null });
+    expect(await b.team.setHeld("manual", false, T0)).toEqual({ host: null, manual: null });
+    expect(await a.team.holds(), "b's lifts are its own").toEqual({ host: T0, manual: later(1) });
     expect(await b.team.claim(queued.id, new Date(T0))).toMatchObject({ state: "working" });
     expect((await db.query("SELECT team_id FROM team_holds")).rows, "no team bound").toEqual([]);
     expect((await inTeam(db, b.teamId, (tx) => tx.query("SELECT team_id FROM team_holds"))).rows).toEqual([]);
-    await expect(inTeam(db, b.teamId, (tx) => tx.query("INSERT INTO team_holds (team_id, held_since) VALUES ($1, $2)", [a.teamId, T0])), "a hold for another team").rejects.toThrow(/row-level security/);
+    for (const kind of ["host", "manual"])
+      await expect(inTeam(db, b.teamId, (tx) => tx.query("INSERT INTO team_holds (team_id, kind, held_since) VALUES ($1, $2, $3)", [a.teamId, kind, T0])), `a ${kind} hold for another team`).rejects.toThrow(/row-level security/);
     await inTeam(db, b.teamId, (tx) => tx.query("DELETE FROM team_holds WHERE team_id = $1", [a.teamId]));
-    expect(await a.team.held(), "another team's delete reaches nothing").toBe(T0);
-    await a.team.setHeld(false, T0);
+    expect(await a.team.holds(), "another team's delete reaches nothing").toEqual({ host: T0, manual: later(1) });
+    await a.team.setHeld("host", false, T0);
+    await a.team.setHeld("manual", false, T0);
   });
 
   it("AS27: a claim holds the cap in force: the session settings' number for an agent naming none, the team's over the installation's, the agent's own over both, and at most the installation's while it fixes it", async () => {

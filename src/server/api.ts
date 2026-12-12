@@ -17,7 +17,7 @@ import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceM
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
 import { parseHistoryCursor, sessionHistory } from "../history.js";
 import { isSessionSettingValue, SESSION_SETTING_NAMES, teamMayStore, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
-import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus } from "../store.js";
+import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type HoldKind, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus, type TeamHolds } from "../store.js";
 import { WorkError, type Work } from "../work.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 import type { DeleteUser } from "../deletion.js";
@@ -37,8 +37,9 @@ import { managedGuard, type ManagedKind } from "./managed.js";
  * space's memory is read by what each person could recall and changed only
  * by applying a proposal (requirement 0005, ME1, ME4). A space the caller is not in
  * is 404. Secrets are write-only. The host's triggers come in by its own
- * credential, and the OAuth callback by its state. A team's hold is the
- * host's or an installation admin's; a person's call to what the host
+ * credential, and the OAuth callback by its state. A team has two holds,
+ * the host's and an installation admin's manual one, each set and lifted
+ * by its own side alone; a person's call to what the host
  * manages (ADR 0010) is refused before anything else.
  */
 
@@ -270,7 +271,11 @@ const instanceModelView = ({ keyName: _key, project: _project, retiredAt: _retir
 const profileView = ({ apiKey, teamId: _team, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
 const connectionView = ({ teamId: _team, oauthClient, ...rest }: Connection) => ({ ...rest, oauthClientId: oauthClient?.clientId ?? null });
 const credentialView = (c: AgentCredential, name: string | undefined) => ({ connectionId: c.connectionId, connection: name ?? null, kind: c.kind, state: c.state, scope: c.scope, updatedAt: c.updatedAt });
-const holdView = (since: string | null) => ({ held: since !== null, since });
+/** A team's holds (ADR 0010, rule 6): held while either is set, since the earlier of those set; each apart. */
+const holdView = (holds: TeamHolds) => {
+  const since = [holds.host, holds.manual].filter((at) => at !== null).sort()[0] ?? null;
+  return { held: since !== null, since, host: { held: holds.host !== null, since: holds.host }, manual: { held: holds.manual !== null, since: holds.manual } };
+};
 const runView = (r: Run) => ({
   id: r.id,
   state: r.state,
@@ -402,10 +407,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return { teamId };
   };
 
-  /** A team's hold (ADR 0010, rule 6): exactly `{ held }`; set twice, it keeps the first time. */
-  const setHold = async (teamId: string, given: unknown) => {
+  /** A team's hold of the caller's kind (ADR 0010, rule 6): exactly `{ held }`; set twice, it keeps the first time; the other kind's is never touched. */
+  const setHold = async (teamId: string, kind: HoldKind, given: unknown) => {
     check(isJson(given) && only(given, ["held"]) && typeof given["held"] === "boolean");
-    return holdView(await store.forTeam(teamId).setHeld((given as { held: boolean }).held, now().toISOString()));
+    return holdView(await store.forTeam(teamId).setHeld(kind, (given as { held: boolean }).held, now().toISOString()));
   };
 
   // The host's credit for a team (requirement 0006): its monthly budget and prepaid threshold, and prepaid grants. An installation admin's own calls go on below the sign-in.
@@ -503,12 +508,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(await deps.coordination.view(host.teamId));
   });
 
-  // A team's hold (ADR 0010, rule 6): the host sets and lifts it, whatever it manages; an installation admin's call goes on below the sign-in.
+  // A team's hold (ADR 0010, rule 6): the host sets and lifts its own, whatever it manages; an installation admin's call, the manual hold, goes on below the sign-in.
   app.put("/teams/:teamId/hold", async (c, next) => {
     const host = await hostCall(c);
     if (!host) return next();
     if (host.response) return host.response;
-    return c.json(await setHold(host.teamId, await c.req.json().catch(() => undefined)));
+    return c.json(await setHold(host.teamId, "host", await c.req.json().catch(() => undefined)));
   });
 
   // Agents of the host (requirement 0005, OA3–OA6, OA10): the host, or its agent caller, takes or declines what the coordinator parked with one, and recalls as it.
@@ -1583,15 +1588,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(await team.read());
   });
 
-  // ---- a team's hold (ADR 0010, rule 6): its members and installation admins read it; an installation admin sets and lifts it, as the host does above
+  // ---- a team's hold (ADR 0010, rule 6): its members and installation admins read both holds; an installation admin sets and lifts the manual one, the host its own above
 
   /** 404 unless the caller is in the team or an installation admin, and the directory has it. */
   const holdRefused = async (c: Context<Env>) =>
     (!(await roleIn(c)) && !c.get("caller").admin) || !(await directory.findTeam(teamOf(c))) ? notFound(c, "Team not found") : undefined;
 
-  app.get("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? c.json(holdView(await store.forTeam(teamOf(c)).held())));
+  app.get("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? c.json(holdView(await store.forTeam(teamOf(c)).holds())));
 
-  app.put("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? installationAdmin(c) ?? c.json(await setHold(teamOf(c), await c.req.json().catch(() => undefined))));
+  app.put("/teams/:teamId/hold", async (c) => (await holdRefused(c)) ?? installationAdmin(c) ?? c.json(await setHold(teamOf(c), "manual", await c.req.json().catch(() => undefined))));
 
   // ---- credit (requirement 0006): every member reads the team's; an installation admin overrides the budget and adds or corrects grants; the team's admins set caps
 

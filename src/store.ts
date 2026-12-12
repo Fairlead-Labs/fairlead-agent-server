@@ -291,6 +291,11 @@ export type RunChanges = Partial<
 >;
 export type QuestionChanges = Partial<Pick<Question, "state" | "answer" | "answeredBy" | "answeredAt">>;
 
+/** A team's two holds (ADR 0010, rule 6): the host's, set and lifted by the host alone, and the manual one, an installation admin's alone. */
+export type HoldKind = "host" | "manual";
+/** Since when each hold is set; null when it is not. */
+export type TeamHolds = Record<HoldKind, string | null>;
+
 /** A team's sessions, triggers, runs, steps, questions and usage. */
 export interface TeamRunStore {
   insertSession(session: Session): Promise<void>;
@@ -331,12 +336,14 @@ export interface TeamRunStore {
   /** Compare-and-set on `version`; undefined when it changed meanwhile, or would be a second open run of its session. */
   /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction. */
   updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[]): Promise<Run | undefined>;
-  /** Queued → working at `now`, its slice starting; undefined when another claim won, its agent's working runs are at its cap of active sessions or the team is held (requirement 0004). */
+  /** Queued → working at `now`, its slice starting; undefined when another claim won, its agent's working runs are at its cap of active sessions or the team is held by either hold (requirement 0004). */
   claim(id: string, now: Date): Promise<Run | undefined>;
-  /** Since when the team is held (ADR 0010, rule 6); null when it is not. */
+  /** Since when the team is held (ADR 0010, rule 6): the earlier of its holds set; null when neither is. */
   held(): Promise<string | null>;
-  /** Holds the team from `at`, a hold already set keeping its own time, or lifts it; answers `held()` after. */
-  setHeld(held: boolean, at: string): Promise<string | null>;
+  /** Each hold apart: since when it is set, null when it is not. */
+  holds(): Promise<TeamHolds>;
+  /** Sets that hold from `at`, one already set keeping its own time, or lifts it; the other hold is left as it is. Answers `holds()` after. */
+  setHeld(kind: HoldKind, held: boolean, at: string): Promise<TeamHolds>;
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
@@ -1002,16 +1009,22 @@ class PostgresTeamRunStore implements TeamRunStore {
   }
 
   async held() {
-    return this.tx(async (tx) => iso((await tx.query<Row>("SELECT held_since FROM team_holds WHERE team_id = $1", [this.teamId])).rows[0]?.["held_since"] ?? null));
+    return this.tx(async (tx) => iso((await tx.query<Row>("SELECT min(held_since) AS held_since FROM team_holds WHERE team_id = $1", [this.teamId])).rows[0]?.["held_since"]));
   }
 
-  async setHeld(held: boolean, at: string) {
+  async holds() {
+    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT kind, held_since FROM team_holds WHERE team_id = $1", [this.teamId]));
+    const since = (kind: HoldKind) => iso(rows.find((row) => row["kind"] === kind)?.["held_since"]);
+    return { host: since("host"), manual: since("manual") };
+  }
+
+  async setHeld(kind: HoldKind, held: boolean, at: string) {
     await this.tx((tx) =>
       held
-        ? tx.query("INSERT INTO team_holds (team_id, held_since) VALUES ($1, $2) ON CONFLICT (team_id) DO NOTHING", [this.teamId, at])
-        : tx.query("DELETE FROM team_holds WHERE team_id = $1", [this.teamId]),
+        ? tx.query("INSERT INTO team_holds (team_id, kind, held_since) VALUES ($1, $2, $3) ON CONFLICT (team_id, kind) DO NOTHING", [this.teamId, kind, at])
+        : tx.query("DELETE FROM team_holds WHERE team_id = $1 AND kind = $2", [this.teamId, kind]),
     );
-    return this.held();
+    return this.holds();
   }
 
   async insertStep(step: NewStep) {

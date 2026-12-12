@@ -387,30 +387,39 @@ host's agent caller may.
 
 ## A team's hold
 
-The host, or an installation admin, holds a team
-([ADR 0010](../adr/0010-what-a-host-manages.md), rule 6), whatever the
-host manages: a rule about the whole team that no single route could
-carry, since a trigger, a message, an answer and a decided approval all
-start a run.
+A team has two holds ([ADR 0010](../adr/0010-what-a-host-manages.md),
+rule 6), whatever the host manages: a rule about the whole team that no
+single route could carry, since a trigger, a message, an answer and a
+decided approval all start a run. The host's hold is set and lifted by
+the host alone, the manual hold by an installation admin alone. The team
+is held while either is set.
 
 | Route | Who | Body and answer |
 |-------|-----|-----------------|
-| `PUT /teams/{team}/hold` | The host's credential, or an installation admin's sign-in | `{ held }`, a boolean and nothing else, else `400`. Answers `200` `{ held, since }`: `since` when the hold was set (a second set keeps the first time), null once lifted |
-| `GET /teams/{team}/hold` | The team's members and installation admins | `{ held, since }` |
+| `PUT /teams/{team}/hold` | The host's credential: its own hold; an installation admin's sign-in: the manual hold | `{ held }`, a boolean and nothing else, else `400`. Sets or lifts the caller's hold alone, the other left as it is; a second set keeps the first time. Answers `200` with the team's holds, as `GET` |
+| `GET /teams/{team}/hold` | The team's members and installation admins | `{ held, since, host: { held, since }, manual: { held, since } }`: each hold with when it was set (null when it is not); `held` true while either is set, `since` the earlier time of those set, null when neither is |
 
 - While a team is held, no run of the team starts: the scheduler passes
   it by and a claim is refused, so a run that would start waits `queued`,
-  as a run without credit does, and goes on once the hold is lifted.
-  Triggers, messages, answers and decided approvals are taken as ever and
-  leave their runs `queued`; a waiting run whose service task is due to
-  be asked again is not asked until then. A run already working finishes
-  its slice. Reading stays possible. Another team is never held by it.
+  as a run without credit does, and goes on once both holds are lifted.
+  No model is called for the team: a waiting run's summary and a closed
+  session's memory proposal wait too. Triggers, messages, answers and
+  decided approvals are taken as ever and leave their runs `queued`; a
+  waiting run whose service task is due to be asked again is not asked
+  until then. A run already working finishes its slice. Reading stays
+  possible. Another team is never held by either hold.
 - Refused: a team's admin or member who is no installation admin `403
   Installation admin required`; someone not in the team `404`; no
-  credential `401`; the host's credential for a team the directory does
-  not have `404`.
-- The hold is kept in `team_holds`, one row per held team under
-  row-level security, and goes with a team the directory no longer has.
+  credential `401`; the host's credential or an installation admin for a
+  team the directory does not have `404`. The host's `{ held: false }`
+  never lifts the manual hold, and an installation admin's never lifts
+  the host's: the team stays held. A body naming a hold, or anything but
+  `held`, is `400`.
+- The holds are kept in `team_holds`, one row per team and kind (`host`,
+  `manual`) under row-level security, and go with a team the directory
+  no longer has. A host on the same database reads both in the view
+  `host_credit` ([requirement 0006](0006-instance-models-and-credit.md),
+  *Credit*).
 - **Questions are the server's,** and every agent may ask: there is no
   setting that turns asking off. `ask_person` is a server tool: the
   server keeps the question sealed, lists it to the session's owners,
@@ -488,7 +497,7 @@ an owner for their personal agent. Where the host manages some of it
 ([requirement 0002](0002-hosting-and-keys.md), *What a host manages*),
 people change the rest. There is no credential that manages every team.
 An installation admin sees that a team exists and what it uses, never its
-sessions, and may hold it (*A team's hold*).
+sessions, and may set and lift its manual hold (*A team's hold*).
 
 ## Usage and budgets
 
@@ -545,9 +554,10 @@ the services with the fake MCP server over real HTTP.
 | HM6 | Where the host manages `agents`, an agent's other settings and its pause stay people's, and the host names and removes agents. Negative: a person's `POST …/agents` (a personal agent too), a `PATCH` naming `name` or `description` and a `DELETE` are 403 `Managed by the host` and change nothing | `test/server/host-manages.test.ts` |
 | HM7 | Where the host manages `sessions`, its trigger with `message: { userId, text }` starts a session that is the person's: sealed, their message in the history and their `started`, the model reading a person's message, no host event; them as owner unless `ownerUserIds` names others; the reference again `200`. Negative: a person's `POST …/sessions` is 403; a user not in the team (another team's member, an unknown one), an empty or non-string text, no user, a non-object, another field, beside a body, sources, an actor or a session, or while the host does not manage `sessions`: `400` and nothing started | `test/server/host-manages.test.ts` |
 | HM8 | Where the host manages `connections`, a team's connections and its agents' credentials are listed. Negative: adding or changing them is 403 `Managed by the host` | `test/server/host-manages.test.ts` |
-| HM9 | `PUT /teams/{team}/hold` by the host or an installation admin sets and lifts a team's hold, a second set keeping its time; members and installation admins read it, whatever the host manages. Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400, a team the directory lacks 404; another team's hold is its own | `test/server/host-manages.test.ts` |
-| HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary and a closed session's memory proposal wait too) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/memory.test.ts` › ADR 0010, rule 6 |
-| HM11 | A held team's queued run is not claimed, and is once lifted; the hold goes with a team the directory no longer has. Negative: one team's hold neither holds, lifts nor shows for another; row-level security keeps its row to its team | `test/stores.test.ts`, `test/runner.test.ts` (DA6) |
+| HM9 | `PUT /teams/{team}/hold` by the host sets and lifts the host's hold, by an installation admin the manual hold, a second set keeping its time; members and installation admins read both, `held` and `since` the team's, whatever the host manages (with `hostManages` listing every kind too). Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400 (one naming a hold included), a team the directory lacks 404; another team's holds are its own | `test/server/host-manages.test.ts` |
+| HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary and a closed session's memory proposal wait too, under either hold alone) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/memory.test.ts` › ADR 0010, rule 6 |
+| HM11 | A held team's queued run is not claimed, and is once lifted; both holds go with a team the directory no longer has. Negative: one team's holds neither hold, lift nor show for another; row-level security keeps their rows to their team | `test/stores.test.ts`, `test/runner.test.ts` (DA6) |
+| HM13 | A team has two holds, the host's and the manual one, set and lifted apart; it is held while either is set, `since` the earlier; a claim is refused under either alone; a hold from before the two became the host's; a team keeps one hold of each kind. Negative: the host's lift leaves a manual hold and an installation admin's lift the host's, the team held; another team's holds and lifts reach neither; a second hold of a kind, another kind or none is refused by the table; row-level security keeps both to their team | `test/stores.test.ts`, `test/server/host-manages.test.ts`, `test/migrations.test.ts`, `test/runner.test.ts` (DA6) |
 | AS11 | Usage per team for its admins; an installation admin sees each team's totals, never its sessions | `test/server/api.test.ts` |
 | AS12 | The host webhook: each event (`question.created`, `question.answered`, `run.waiting`, `run.ended`, ids and kinds only) POSTed signed by Standard Webhooks, a failed delivery tried again, three times in all; with an identity, each delivery carries a fresh token instead of a signature | `test/notify.test.ts` |
 | AS13 | A new agent names no cap of its own and has the session settings' 3; a team admin sets or clears a team agent's own, its owner a personal agent's, on creating or by `PATCH`. Negative: a member who is neither 403; below 1, above 100 or not an integer 400, nothing changed | `test/server/api.test.ts` |

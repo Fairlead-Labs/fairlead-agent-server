@@ -84,7 +84,7 @@ export function createScheduler({
     const at = now();
     // Requirement 0005, OA5, OA7: parked hand-overs whose handing run ended are withdrawn, those not taken in time go back to the coordinator, before its runs are picked.
     await coordination?.returnUntaken(teamId);
-    // A held team (ADR 0010, rule 6) calls no model: its runs, summaries and memory proposals wait until it is lifted.
+    // A held team (ADR 0010, rule 6: the host's hold or the manual one) calls no model: its runs, summaries and memory proposals wait until both are lifted.
     const held = (await runs.held()) !== null;
     const open = await runs.listRuns({ states: ["queued", "working", "input_required", "auth_required"] });
     for (const run of open) {

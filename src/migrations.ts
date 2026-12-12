@@ -243,12 +243,12 @@ const SERVER: readonly string[] = [
 ];
 
 /**
- * A host on the same database (ADR 0006) reads two views, each granted to
- * it alone by the installation: `host_runs`, what admitting a run's call
- * takes (its slice's end, `RUN_SLICE_MS` after its claim, its latest
- * step and, since 0004, its session), and `host_agents`, whether
- * an agent exists, where, whose, and whether it was removed. Neither has a
- * content column. A view reads as its owner, so across teams: the one
+ * A host on the same database (ADR 0006) reads views, each granted to it
+ * alone by the installation (`host_credit` comes with 0020): `host_runs`,
+ * what admitting a run's call takes (its slice's end, `RUN_SLICE_MS` after
+ * its claim, its latest step and, since 0004, its session), and
+ * `host_agents`, whether an agent exists, where, whose, and whether it was
+ * removed. Neither has a content column. A view reads as its owner, so across teams: the one
  * crossing a host has, and the reason they hold nothing more.
  */
 const HOST: readonly string[] = [
@@ -751,6 +751,29 @@ const TEAM_HOLDS = [
    $$`,
 ];
 
+/**
+ * Two holds and the host's view of credit (ADR 0010, rule 6; ADR 0006 §5):
+ * a team keeps one hold of each kind, the host's and an installation
+ * admin's manual one, a hold from before becoming the host's. `host_credit`
+ * has a row per team with credit or a hold: the host's monthly budget (not
+ * an installation admin's override), threshold, largest grant and prepaid
+ * balance (0 without credit), and each hold. A host compares it before it
+ * pushes a team's credit or hold, so it calls only for a change. Like the
+ * other host views it reads as its owner, across teams, with no content
+ * column; the installation grants it.
+ */
+const HOST_CREDIT = [
+  `ALTER TABLE team_holds ADD COLUMN kind text NOT NULL DEFAULT 'host' CHECK (kind IN ('host', 'manual'))`,
+  `ALTER TABLE team_holds ALTER COLUMN kind DROP DEFAULT`,
+  `ALTER TABLE team_holds DROP CONSTRAINT team_holds_pkey, ADD PRIMARY KEY (team_id, kind)`,
+  `CREATE VIEW host_credit AS
+        SELECT t.team_id, c.monthly_micros, c.low_micros, c.grant_max_micros, coalesce(c.prepaid_micros, 0) AS prepaid_micros,
+               EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = t.team_id AND h.kind = 'host') AS host_held,
+               EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = t.team_id AND h.kind = 'manual') AS manual_held
+          FROM (SELECT team_id FROM credit UNION SELECT team_id FROM team_holds) t
+          LEFT JOIN credit c ON c.team_id = t.team_id`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -771,6 +794,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0017-outside-agents", statements: OUTSIDE_AGENTS },
   { name: "0018-agents-in-directory", statements: AGENTS_IN_DIRECTORY },
   { name: "0019-team-holds", statements: TEAM_HOLDS },
+  { name: "0020-host-credit", statements: HOST_CREDIT },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */
