@@ -340,6 +340,23 @@ describe("migrations (requirement 0002)", () => {
     await db.close();
   });
 
+  it("HM14: a manual hold may name who set it, the host's never; a hold from before names no one", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0021"), SERVER_SCHEMA);
+    const s = SERVER_SCHEMA;
+    const [before, team] = [randomUUID(), randomUUID()];
+    await db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since) VALUES ($1, 'manual', now())`, [before]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0021").map((m) => m.name));
+    expect((await db.query(`SELECT held_by FROM ${s}.team_holds WHERE team_id = $1`, [before])).rows).toEqual([{ held_by: null }]);
+    const admin = randomUUID();
+    await db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since, held_by) VALUES ($1, 'manual', now(), $2)`, [team, admin]);
+    expect((await db.query(`SELECT held_by FROM ${s}.team_holds WHERE team_id = $1`, [team])).rows).toEqual([{ held_by: admin }]);
+    // Negative: the host's hold names no one.
+    await expect(db.query(`INSERT INTO ${s}.team_holds (team_id, kind, held_since, held_by) VALUES ($1, 'host', now(), $2)`, [team, admin]), "a host hold naming someone").rejects.toMatchObject({ code: "23514" });
+    await db.close();
+  });
+
   it("CR12: `host_credit` has a row per team with credit or a hold: the host's monthly budget (never the override), threshold, largest grant, prepaid balance (0 without credit) and each hold; read across teams by a role granted only it", async () => {
     const db = new PGlite();
     await migrateDatabase(db);
