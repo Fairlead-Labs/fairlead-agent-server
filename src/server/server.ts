@@ -129,7 +129,7 @@ export function createServer(options: ServerOptions): AgentServer {
     createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
-      managed, publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
+      managed, notifier, publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
   );
   app.route("/", createDirectoryApp({ directory, verify, teamCreation: options.teamCreation ?? "admins", managed }));
   return { app, directory, work, runner, scheduler };

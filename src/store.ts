@@ -342,8 +342,8 @@ export interface TeamRunStore {
   held(): Promise<string | null>;
   /** Each hold apart: since when it is set, null when it is not. */
   holds(): Promise<TeamHolds>;
-  /** Sets that hold from `at`, one already set keeping its own time, or lifts it; the other hold is left as it is. Answers `holds()` after. */
-  setHeld(kind: HoldKind, held: boolean, at: string): Promise<TeamHolds>;
+  /** Sets that hold from `at` (a manual one naming who set it, `by`), one already set keeping its own time and setter, or lifts it; the other hold is left as it is. Answers `holds()` after. */
+  setHeld(kind: HoldKind, held: boolean, at: string, by?: string): Promise<TeamHolds>;
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
@@ -1018,10 +1018,10 @@ class PostgresTeamRunStore implements TeamRunStore {
     return { host: since("host"), manual: since("manual") };
   }
 
-  async setHeld(kind: HoldKind, held: boolean, at: string) {
+  async setHeld(kind: HoldKind, held: boolean, at: string, by?: string) {
     await this.tx((tx) =>
       held
-        ? tx.query("INSERT INTO team_holds (team_id, kind, held_since) VALUES ($1, $2, $3) ON CONFLICT (team_id, kind) DO NOTHING", [this.teamId, kind, at])
+        ? tx.query("INSERT INTO team_holds (team_id, kind, held_since, held_by) VALUES ($1, $2, $3, $4) ON CONFLICT (team_id, kind) DO NOTHING", [this.teamId, kind, at, by ?? null])
         : tx.query("DELETE FROM team_holds WHERE team_id = $1 AND kind = $2", [this.teamId, kind]),
     );
     return this.holds();
