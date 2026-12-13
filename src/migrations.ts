@@ -782,6 +782,13 @@ const HOST_CREDIT = [
  */
 const HOLD_BY = [`ALTER TABLE team_holds ADD COLUMN held_by text CHECK (held_by IS NULL OR kind = 'manual')`];
 
+/**
+ * A trigger's instruction (requirement 0004, *Work intake*): the host's
+ * text from a person of the team for that work, sealed like the body and
+ * purged with it.
+ */
+const TRIGGER_INSTRUCTION = [`ALTER TABLE triggers ADD COLUMN instruction jsonb`];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -804,6 +811,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0019-team-holds", statements: TEAM_HOLDS },
   { name: "0020-host-credit", statements: HOST_CREDIT },
   { name: "0021-hold-by", statements: HOLD_BY },
+  { name: "0022-trigger-instruction", statements: TRIGGER_INSTRUCTION },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

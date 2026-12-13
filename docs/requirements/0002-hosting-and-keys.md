@@ -138,9 +138,10 @@ do.
 - **A key per team**. 32 random bytes per
   team, made at its first seal and kept wrapped in `team_keys`. It seals
   the team's transcripts, summaries, results, model API keys, triggers'
-  bodies, questions, answers and service credentials with AES-256-GCM,
-  bound to the team and the value's purpose, so a sealed value opens only
-  for its team and purpose. An unwrapped key is cached in the process.
+  bodies and instructions, questions, answers and service credentials
+  with AES-256-GCM, bound to the team and the value's purpose, so a
+  sealed value opens only for its team and purpose. An unwrapped key is
+  cached in the process.
 - **What wraps it is a port,** `KeyWrapper` (`wrap`, `unwrap`, each bound to
   the team and key id), the only thing the sealer knows of a key service.
   Two adapters: Cloud KMS (`KMS_KEY`), and a local key (`LOCAL_KEY`, 32

@@ -336,6 +336,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (given["close"] !== undefined && typeof given["close"] !== "boolean") return c.json({ error: "Invalid request" }, 400);
     if (given["actorUserId"] !== undefined && typeof given["actorUserId"] !== "string") return c.json({ error: "Invalid request" }, 400);
     if (given["origin"] !== undefined && typeof given["origin"] !== "string") return c.json({ error: "Invalid request" }, 400);
+    if (given["instruction"] !== undefined && typeof given["instruction"] !== "string") return c.json({ error: "Invalid request" }, 400);
     // What the trigger carries from, for the memory: checked exactly as a host answer's `fairlead/sources`.
     const sources = given["sources"] === undefined ? undefined : hostSourcesOf(given["sources"]);
     if (sources === null) return c.json({ error: "Invalid request" }, 400);
@@ -351,7 +352,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (message !== undefined) {
       const fine =
         managed.has("sessions") && isJson(message) && only(message, ["userId", "text"]) && typeof message["userId"] === "string" && typeof message["text"] === "string" && message["text"].trim().length >= 1 &&
-        ["body", "sources", "actorUserId", "sessionId"].every((key) => given[key] === undefined);
+        ["body", "sources", "actorUserId", "sessionId", "instruction"].every((key) => given[key] === undefined);
       if (!fine || !(await directory.roleOf(given["teamId"], message["userId"] as string))) return c.json({ error: "Invalid request" }, 400);
     }
     const result = await work.receive({
@@ -368,6 +369,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       ...(given["close"] === true ? { close: true } : {}),
       ...(typeof given["actorUserId"] === "string" ? { actorUserId: given["actorUserId"] } : {}),
       ...(typeof given["origin"] === "string" ? { origin: given["origin"] } : {}),
+      ...(typeof given["instruction"] === "string" ? { instruction: given["instruction"] } : {}),
       ...(sources ? { sources } : {}),
       ...labels,
     });

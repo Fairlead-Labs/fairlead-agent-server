@@ -51,11 +51,14 @@ export interface TriggerInput {
   origin?: string;
   /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects (checked as `hostSourcesOf` checks them), a hand-over's record's. */
   sources?: Source[];
+  /** The host's instruction for this work, written by a person of the team: 1–4,000 characters, not blank, no control character but line breaks. */
+  instruction?: string;
 }
 
 const EVENT = /^[\x21-\x7e]{1,200}$/;
 export const MAX_BODY = 64 * 1024;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const instructionText = (text: string) => [...text].length <= 4_000 && text.trim() !== "" && !/\p{Cc}/u.test(text.replace(/\r?\n/g, ""));
 const LABEL_KEYS = ["title", "projectId", "projectName", "taskId"] as const;
 /** A title or project name: 1–200 characters after trimming, no control characters. */
 const labelText = (value: string) => {
@@ -171,6 +174,7 @@ export function createWork({
     async receive(input: TriggerInput): Promise<{ sessionId: string; triggerId: string; duplicate: boolean; queued: boolean }> {
       if (!EVENT.test(input.event) || !EVENT.test(input.reference) || Buffer.byteLength(input.body) > MAX_BODY) throw new WorkError("invalid");
       if (input.origin !== undefined && !EVENT.test(input.origin)) throw new WorkError("invalid");
+      if (input.instruction !== undefined && !instructionText(input.instruction)) throw new WorkError("invalid");
       if (input.dueOn !== undefined && (!DAY.test(input.dueOn) || Number.isNaN(Date.parse(input.dueOn)))) throw new WorkError("invalid");
       const labels = labelsOf(input);
       if (input.actorUserId !== undefined) await members(input.teamId, [input.actorUserId]);
@@ -236,6 +240,7 @@ export function createWork({
         origin: input.origin ?? null,
         // A list given is kept as it is, an empty one known to hold no source (a hand-over's, an approval's decision); none given is unknown.
         sources: input.sources ?? null,
+        instruction: input.instruction === undefined ? null : await sealer.seal(input.teamId, "instruction", input.instruction),
       };
       const stored = await runs.insertTrigger(trigger);
       if (stored.stored === "exists")

@@ -133,6 +133,8 @@ export interface Trigger {
   origin: string | null;
   /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects as it named them, a hand-over's record's; null when none. */
   sources: Source[] | null;
+  /** The host's instruction for this work, a person of the team's text, sealed (`instruction`); null when none or once purged. */
+  instruction: SealedValue | null;
 }
 
 /** What a run in `input_required` or `auth_required` waits for. `connection` null is the host connection. */
@@ -459,7 +461,7 @@ const SESSION_COLUMNS =
 const RUN_COLUMNS = `id, team_id, session_id, agent_id, state, cause, priority, due_on, queued_at, claimed_at, slice_started_at, ended_at, stop_reason, model,
   steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at`;
 const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros, sources";
-const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin, sources";
+const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin, sources, instruction";
 const QUESTION_COLUMNS = "id, team_id, session_id, run_id, kind, cause, body, state, answer, answered_by, created_at, answered_at, version";
 
 const sessionOf = (row: Row): Session => ({
@@ -561,6 +563,7 @@ const triggerOf = (row: Row): Trigger => ({
   runId: (row["run_id"] as string | null) ?? null,
   origin: (row["origin"] as string | null) ?? null,
   sources: (row["sources"] as Source[] | null) ?? null,
+  instruction: (row["instruction"] as SealedValue | null) ?? null,
 });
 
 const questionOf = (row: Row): Question => ({
@@ -887,9 +890,9 @@ class PostgresTeamRunStore implements TeamRunStore {
   async insertTrigger(value: Trigger): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }> {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<Row>(
-        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (team_id, agent_id, sender, reference) DO NOTHING RETURNING id`,
-        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin, json(value.sources)],
+        [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin, json(value.sources), json(value.instruction)],
       );
       if (rows.length === 1) return { stored: "ok" as const };
       const before = await tx.query<Row>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE team_id = $1 AND agent_id = $2 AND sender = $3 AND reference = $4`, [
@@ -1159,8 +1162,8 @@ class PostgresTeamRunStore implements TeamRunStore {
         [this.teamId, before.toISOString(), at.toISOString()],
       );
       await tx.query(
-        `UPDATE triggers t SET body = NULL FROM runs r
-         WHERE t.team_id = $1 AND r.team_id = $1 AND r.id = t.run_id AND r.state IN ('completed', 'cancelled', 'failed') AND r.ended_at < $2 AND t.body IS NOT NULL`,
+        `UPDATE triggers t SET body = NULL, instruction = NULL FROM runs r
+         WHERE t.team_id = $1 AND r.team_id = $1 AND r.id = t.run_id AND r.state IN ('completed', 'cancelled', 'failed') AND r.ended_at < $2 AND (t.body IS NOT NULL OR t.instruction IS NOT NULL)`,
         [this.teamId, before.toISOString()],
       );
       await tx.query(
