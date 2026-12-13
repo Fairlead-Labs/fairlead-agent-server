@@ -57,7 +57,9 @@ npm run typecheck
 ```
 
 Node 24 or newer. GitHub Actions runs both on every pull request and push to
-`main` (`.github/workflows/test.yml`). To run it: `docs/configuration.md`. It needs a container
+`main` (`.github/workflows/test.yml`); on a pull request it also refuses a
+dependency with a known vulnerability of moderate severity or above, and
+Dependabot proposes updates weekly (`.github/dependabot.yml`). To run it: `docs/configuration.md`. It needs a container
 runtime and Postgres, no particular cloud.
 
 ## Not built yet
