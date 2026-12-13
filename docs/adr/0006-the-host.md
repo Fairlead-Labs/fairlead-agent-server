@@ -29,7 +29,10 @@ installation already knows.
    - **sending triggers** for any team, admitted by the host's own
      credential: a token of a configured OIDC issuer for a configured
      audience and subject (a workload identity, which expires within the
-     hour), or a configured bearer token;
+     hour), or a configured bearer token. A trigger's body is data for the
+     agent, in the untrusted envelope; the instruction a trigger may carry
+     is the text a person of the team set for that work at the host, which
+     the agent reads outside the envelope as theirs;
    - **the host connection**, one MCP service every team's agents reach
      with the server's own sign-in, bound to the run
      ([ADR 0001](0001-architecture.md) §2), without a connection per team;
@@ -122,7 +125,8 @@ installation already knows.
 
 ## Consequences
 
-- A leaked host credential sends work to every team, and holds it; where
+- A leaked host credential sends work to every team, with an instruction
+  its agents read as a person's of the team, and holds it; where
   the host manages agents, it makes and removes agents in every team. A workload identity
   keeps that window under an hour; a bearer token lasts until it is
   changed, so the configuration reference recommends the identity.

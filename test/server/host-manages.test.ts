@@ -262,7 +262,7 @@ describe("a session started by the host's trigger (ADR 0010, rule 5; requirement
     expect((await w.store.forTeam(teamId).findSession(named.body.sessionId))!.ownerUserIds).toEqual([admin.id]);
   });
 
-  it("negative (HM7): a message from no member of the team, an empty or malformed one, one beside a body, sources, an actor or a session, and one while the host does not manage sessions are 400 and start nothing", async () => {
+  it("negative (HM7): a message from no member of the team, an empty or malformed one, one beside a body, sources, an actor, a session or an instruction, and one while the host does not manage sessions are 400 and start nothing", async () => {
     const { teamId, member, outsider, agentId } = await team();
     const other = await team();
     const before = (await w.store.forTeam(teamId).listSessions()).length;
@@ -281,6 +281,7 @@ describe("a session started by the host's trigger (ADR 0010, rule 5; requirement
       ["sources", { message: { userId: member.id, text }, sources: [] }],
       ["an actor", { message: { userId: member.id, text }, actorUserId: member.id }],
       ["a session", { message: { userId: member.id, text }, sessionId: session }],
+      ["an instruction", { message: { userId: member.id, text }, instruction: "Sort invoices into Accounting." }],
     ] as const) expect((await trigger(managed, teamId, agentId, extra)).status, what).toBe(400);
     expect((await trigger(open, teamId, agentId, { message: { userId: member.id, text } })).status, "sessions not managed").toBe(400);
     expect((await trigger(agentsOnly, teamId, agentId, { message: { userId: member.id, text } })).status, "sessions not managed").toBe(400);

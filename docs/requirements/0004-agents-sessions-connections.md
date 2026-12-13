@@ -289,7 +289,7 @@ host's agent caller may.
   - `message`: a person's message, `userId`, `text`;
   - `event`: a host's or the coordinator's trigger by its event name only
     (the coordinator's `coordinator.started`, `coordinator.joined`,
-    `hand_over`), never its body;
+    `hand_over`), never its body or instruction;
   - `run`: `id`, `n`, `cause`, `state`, `stopReason`, `queuedAt`,
     `endedAt`, at the time it was made;
   - `text`: the agent's own text between its calls, `runId`;
@@ -332,10 +332,22 @@ host's agent caller may.
   to continue, its owners, a priority, a due date and `close` (close the
   session after this trigger's run). Its body is data for the agent,
   sealed at rest. The server pulls work from nowhere.
+- **A trigger's instruction.** A host trigger may carry `instruction`: the
+  text a person of the team set for this work at the host (an
+  automation's instruction, sent with each of its triggers), 1 to 4,000
+  characters, not blank, line breaks (`\n`, `\r\n`) kept and no other
+  control character, else `400` and nothing starts. It is sealed at rest
+  for its own purpose (never opened as a body) and purged with the body.
+  The model reads it outside the envelope, as the instruction a person of
+  the team set for the work, before the body, which stays in its envelope
+  as data: `New work: {event} (reference {reference}, {received}). The
+  instruction a person of the team set for this work:\n{instruction}\n\nWhat
+  it carries:\n` and the enveloped body. The history shows the trigger by
+  its event, never the instruction; no log line or event holds it.
 - **The host's `POST /triggers`** takes `{ teamId, agentId, event,
   reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
   actorUserId?, title?, projectId?, projectName?, taskId?, origin?,
-  sources? }`
+  sources?, instruction? }`
   (`origin`: what the work is about, for the coordinator's records,
   [requirement 0005](0005-coordinators-and-memory.md); opaque, 1 to 200
   printable characters without spaces, else `400` and nothing starts;
@@ -345,8 +357,8 @@ host's agent caller may.
   `_meta["fairlead/sources"]` (requirement 0005, *Sources per trigger*),
   else `400` and nothing starts; an empty list says the trigger carries
   from nothing, as an approval's decision, while leaving `sources` out
-  binds the session to the agent; `message`: a person's first message,
-  below)
+  binds the session to the agent; `instruction`: above; `message`: a
+  person's first message, below)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
 - **A person's first message.** Where the host manages `sessions`, people
@@ -354,19 +366,19 @@ host's agent caller may.
   trigger carrying `message: { userId, text }`, nothing else in it:
   `userId` a member of the team, `text` a string not blank after trimming
   (the body's size limit holds). The trigger starts a new session (no
-  `sessionId`) and carries no `body`, `sources` or `actorUserId`. The
-  text is sealed like any trigger's body. The session is the person's as
-  if they had started it here: they are its starter and, unless the
-  trigger names `ownerUserIds`, its first owner (a personal agent's
-  session its owner's); its history shows the text as their message and
-  its activity their `started`; the model reads it as a person's message,
-  not as the host's work, and it binds no source. The same reference
-  again is `200`, `duplicate: true`. Refused with `400` and nothing
+  `sessionId`) and carries no `body`, `sources`, `actorUserId` or
+  `instruction`. The text is sealed like any trigger's body. The session
+  is the person's as if they had started it here: they are its starter
+  and, unless the trigger names `ownerUserIds`, its first owner (a
+  personal agent's session its owner's); its history shows the text as
+  their message and its activity their `started`; the model reads it as
+  a person's message, not as the host's work, and it binds no source. The
+  same reference again is `200`, `duplicate: true`. Refused with `400` and nothing
   started: a user who is not a member of the team, an empty text or one
   that is no string, another field in `message`, `message` beside a body,
-  sources, an actor or a session, and `message` at all while the host
-  does not manage `sessions`. Messages in a session, its owners, its
-  close and its runs' stop stay people's.
+  sources, an actor, a session or an instruction, and `message` at all
+  while the host does not manage `sessions`. Messages in a session, its
+  owners, its close and its runs' stop stay people's.
   `queued` is true while the session's run waits for a free session (the
   agent's cap of active sessions); the run's state is then `queued`, in
   the API and in the host's view `host_runs`.
@@ -561,7 +573,7 @@ the services with the fake MCP server over real HTTP.
 | HN3 | People's create, rename and remove write the directory's row with this server's; a removed one is not named again by the host | `test/server/outside-agents-api.test.ts`, `test/server/api.test.ts` |
 | HN4 | Negative: no credential, a wrong one, a person's token or the host's agent caller is 401 at `PUT`; a `DELETE` without the host's credential is a person's (an agent of the host 404, nothing removed); a malformed body or id 400, a name of 101 code points included (100 accepted); an owner who is not the team's member 400; another team's id 409 `Id taken`, and its `DELETE` there changes nothing; the coordinator's 409 at both; an unknown team 404 | `test/server/outside-agents-api.test.ts` |
 | HM6 | Where the host manages `agents`, an agent's other settings and its pause stay people's, and the host names and removes agents. Negative: a person's `POST …/agents` (a personal agent too), a `PATCH` naming `name` or `description` and a `DELETE` are 403 `Managed by the host` and change nothing | `test/server/host-manages.test.ts` |
-| HM7 | Where the host manages `sessions`, its trigger with `message: { userId, text }` starts a session that is the person's: sealed, their message in the history and their `started`, the model reading a person's message, no host event; them as owner unless `ownerUserIds` names others; the reference again `200`. Negative: a person's `POST …/sessions` is 403; a user not in the team (another team's member, an unknown one), an empty or non-string text, no user, a non-object, another field, beside a body, sources, an actor or a session, or while the host does not manage `sessions`: `400` and nothing started | `test/server/host-manages.test.ts` |
+| HM7 | Where the host manages `sessions`, its trigger with `message: { userId, text }` starts a session that is the person's: sealed, their message in the history and their `started`, the model reading a person's message, no host event; them as owner unless `ownerUserIds` names others; the reference again `200`. Negative: a person's `POST …/sessions` is 403; a user not in the team (another team's member, an unknown one), an empty or non-string text, no user, a non-object, another field, beside a body, sources, an actor, a session or an instruction, or while the host does not manage `sessions`: `400` and nothing started | `test/server/host-manages.test.ts` |
 | HM8 | Where the host manages `connections`, a team's connections and its agents' credentials are listed. Negative: adding or changing them is 403 `Managed by the host` | `test/server/host-manages.test.ts` |
 | HM9 | `PUT /teams/{team}/hold` by the host sets and lifts the host's hold, by an installation admin the manual hold, a second set keeping its time; members and installation admins read both, `held` and `since` the team's, whatever the host manages (with `hostManages` listing every kind too). Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400 (one naming a hold included), a team the directory lacks 404; another team's holds are its own | `test/server/host-manages.test.ts` |
 | HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary and a closed session's memory proposal wait too, under either hold alone) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/memory.test.ts` › ADR 0010, rule 6 |
@@ -577,7 +589,7 @@ the services with the fake MCP server over real HTTP.
 | AS17 | The installation holds each session setting's default and whether teams may override it; a team's admins override it while allowed; a stored override is kept but not applied while not, except a number up to the installation's; a team reads the installation's default with its own; clearing is always allowed. Negative: only installation admins read and set the installation's (403); only a team's admins its overrides (403); a non-member 404; an unknown setting or value 400; a value while not overridable 409, nothing written; one team's override is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS18 | A personal agent's session has exactly its agent's owner as owner, whoever started it and whoever the trigger names; the migration gives existing ones that owner. Negative: its owners are not changed (409 `Owners fixed`), by its owner or a team admin | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
 | AS19 | Under `personalSessions: owner` a personal agent's sessions are its owner's alone. Negative: everyone else, team admins included, gets 404 for the session, its history, messages, owners, closing, its run's stop and its question; the list and its counts leave it out; host triggers are unaffected | `test/server/sessions-api.test.ts` |
-| AS20 | A session's history: activity, messages, events, runs, text, tool calls, questions and results, newest page first and oldest first within a page; tool inputs and answers bounded, under `team` to every reader, under `owners` a team agent's to every reader and a personal agent's to its owner alone; a purged run's facts marked `purged`; runs made before keep their earliest time. Negative: under `names` no tool input or answer; under `owners` none of a personal agent's to anyone but its owner, the team's admins and the session's starter included; and never a host trigger's body; a malformed `limit` or `cursor` 400; a non-member, another team and an unknown session 404 | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
+| AS20 | A session's history: activity, messages, events, runs, text, tool calls, questions and results, newest page first and oldest first within a page; tool inputs and answers bounded, under `team` to every reader, under `owners` a team agent's to every reader and a personal agent's to its owner alone; a purged run's facts marked `purged`; runs made before keep their earliest time. Negative: under `names` no tool input or answer; under `owners` none of a personal agent's to anyone but its owner, the team's admins and the session's starter included; and never a host trigger's body or instruction; a malformed `limit` or `cursor` 400; a non-member, another team and an unknown session 404 | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
 | AS21 | Starting, a message, an answer, owners changed, an approval and another action at the host, a stopped run and closing are recorded; a session shows the latest per person, newest first, at most 10, a list item at most 4 and `activeCount`. Negative: an `actorUserId` who is not a member, or not a string, is 400 and starts nothing; a reference sent again records nothing; another team's activity is never read | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS22 | The list filters by state, agent, project, status, assignee, activity, `mine` and title, newest activity first, paged by cursor, with `total` and `counts`. Negative: a malformed parameter 400; a non-member 404; another team's sessions never listed or counted | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS23 | The latest trigger naming a title, project or task sets it on the session, null clears it; the project drives its filter; labels never reach the model. Negative: a title or project name empty or over 200 characters, an id that is not one, or a label of another type is 400 and changes nothing; another team's session is never labelled | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
@@ -585,6 +597,7 @@ the services with the fake MCP server over real HTTP.
 | AS25 | Every agent may ask its session's owners: `ask_person` and *Asking a person* are in every run, an agent has no setting for it. **Negative:** a body naming `askOwners` changes nothing, no agent answers it, and no column keeps it | `server/api.test.ts`; `migrations.test.ts`; the tool offered: `runner.test.ts` › RN3 |
 | AS26 | A model profile holds the limits of a run, the defaults for those a write leaves out; an agent runs under its profile's limits or lower ones it names itself, a higher one or *None* of its own kept and the profile's applied, reads with the limits in force, and naming none hands them back; an agent's limits that equalled the former defaults are migrated to inherited. Negative: a member changes no profile's limits (403); a limit out of range or not a number is 400, nothing changed; another team's profile lends no limits | `test/server/api.test.ts`, `test/runner.test.ts`, `test/migrations.test.ts` |
 | AS27 | An agent works at most the session setting `maxActiveSessions`: the team's number over the installation's, the agent's own over both; while the installation fixes it, its number is the most any agent gets, a lower one of the team's or the agent's still applying and an agent's higher one applied up to it, beside a lower number of the team's too; the claim holds the number in force; a cap that equalled the former default is migrated to inherited. Negative: a number below 1, above 100 or not an integer is 400, nothing written; a member sets none (403); a team's number above the fixed one is 409, nothing written; one team's number is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts`, `test/migrations.test.ts` |
+| AS28 | A host trigger's `instruction` is kept sealed for its own purpose, its line breaks kept, purged with the body; the model reads it outside the envelope as the instruction a person of the team set for the work, the body enveloped; a closing trigger naming its session and origin, with an instruction or without, closes the session after its run. Negative: an instruction empty or blank, over 4,000 characters, with another control character or not a string is 400 and starts nothing; it never opens as a body; a body posing as an instruction stays in the envelope; no log line or event holds it; neither the history nor the session shows it | `test/server/api.test.ts`, `test/runner.test.ts`, `test/stores.test.ts`, `test/server/sessions-api.test.ts` |
 | CN1 | The MCP client speaks the current revision first: no `initialize`, the revision, client and capabilities in `_meta`, the routing headers, JSON or an event stream | `test/mcp.test.ts` |
 | CN2 | A service that speaks only the older revision is initialized and its session kept, `initialize` and its notification carrying the caller's own headers (a host's run headers), never the routing ones; a forgotten session is begun again; the revision is recorded | `test/mcp.test.ts` |
 | CN3 | A held call answers a task, polled with `tasks/get` to its result or its failure; a service's JSON-RPC error is its refusal; no token is 401 with the challenge | `test/mcp.test.ts` |

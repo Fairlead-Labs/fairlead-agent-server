@@ -271,7 +271,7 @@ describe("a personal agent's sessions (requirement 0004)", () => {
 });
 
 describe("a session's history (requirement 0004)", () => {
-  it("AS20: the session's story as items, newest page first and oldest first within a page; tool calls by name only under `names`, a host trigger by its event alone", async () => {
+  it("AS20: the session's story as items, newest page first and oldest first within a page; tool calls by name only under `names`, a host trigger by its event alone (never its instruction, AS28)", async () => {
     const { teamId, admin, member, agentId } = await team();
     w.hostTools.push({ name: "read_invoice", readOnly: true, answer: (args) => ({ text: `Invoice ${String(args["id"])}: OUT-${CANARY} ${"x".repeat(5_000)}` }) });
     const sessionId = await start(member, teamId, agentId);
@@ -279,7 +279,7 @@ describe("a session's history (requirement 0004)", () => {
     w.anthropic.script(textAndCall("Looking it up.", "read_invoice", { id: `IN-${CANARY}` }), say("Booked."), say("Summary one."));
     await w.tick();
     w.advance(1_000);
-    expect((await trigger(teamId, agentId, { event: "task.updated", sessionId, body: { note: `BODY-${CANARY}` }, actorUserId: admin.id })).status).toBe(202);
+    expect((await trigger(teamId, agentId, { event: "task.updated", sessionId, body: { note: `BODY-${CANARY}` }, instruction: `INSTRUCTION-${CANARY}`, actorUserId: admin.id })).status).toBe(202);
     w.advance(1_000);
     w.anthropic.script(call("ask_person", { question: "Which ledger?" }));
     await w.tick();
@@ -310,8 +310,9 @@ describe("a session's history (requirement 0004)", () => {
     expect(result2).toMatchObject({ kind: "result", runId: run2.id, text: "Done." });
     const times = items.map((i: { at: string }) => i.at);
     expect([...times].sort()).toEqual(times);
-    // Negative: neither the tool's input or answer nor the host trigger's body is in it.
+    // Negative: neither the tool's input or answer nor the host trigger's body or instruction is in it (AS28), nor in the session.
     expect(JSON.stringify(all.body)).not.toContain(CANARY);
+    expect(JSON.stringify((await request(member, "GET", `/teams/${teamId}/sessions/${sessionId}`)).body)).not.toContain(CANARY);
 
     // Paging: the newest page first, each page oldest first, until no cursor.
     const pages: unknown[][] = [];

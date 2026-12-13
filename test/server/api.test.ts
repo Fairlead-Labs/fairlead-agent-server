@@ -499,6 +499,37 @@ describe("the host's triggers (requirement 0002)", () => {
     expect(await w.store.forTeam(teamId).listTriggers(started.body.sessionId)).toHaveLength(1);
   });
 
+  it("AS28: a trigger's `instruction` is kept with it, sealed for its own purpose, its line breaks kept; none given is none", async () => {
+    const { teamId, admin } = await team();
+    const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const trigger = (extra: Record<string, unknown> = {}) => ({ teamId, agentId: agent.id, event: "mail.received", reference: randomUUID(), body: { mailboxId: "m1", folder: "INBOX", uid: 7 }, ...extra });
+    const instruction = `Sort invoices into Accounting.\nReply to the sender.\r\nNothing else. ${CANARY}`;
+    const given = await request(HOST_TOKEN, "POST", "/triggers", trigger({ instruction }));
+    expect(given.status).toBe(202);
+    const runs = w.store.forTeam(teamId);
+    const [stored] = await runs.listTriggers(given.body.sessionId);
+    expect(JSON.stringify(stored), "sealed at rest").not.toContain(CANARY);
+    expect(await w.sealer.open(teamId, "instruction", stored!.instruction!)).toBe(instruction);
+    await expect(w.sealer.open(teamId, "trigger", stored!.instruction!), "never opened as a body").rejects.toThrow();
+    const plain = await request(HOST_TOKEN, "POST", "/triggers", trigger());
+    expect((await runs.listTriggers(plain.body.sessionId))[0]!.instruction).toBeNull();
+    expect((await request(HOST_TOKEN, "POST", "/triggers", trigger({ instruction: "x".repeat(4_000) }))).status).toBe(202);
+  });
+
+  it("negative (AS28): an instruction empty or blank, over 4,000 characters, with a control character other than a line break, or not a string is 400 and starts nothing", async () => {
+    const { teamId, admin } = await team();
+    const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk" })).body;
+    const started = await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference: randomUUID() });
+    for (const instruction of ["", " \n ", "x".repeat(4_001), "Sort\u0000mail", "Sort\tmail", "Sort\rmail", "Sort\u007fmail", "Sort\u009bmail", 7, null, ["Sort mail"], { text: "Sort mail" }]) {
+      const reference = randomUUID();
+      expect((await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference, instruction })).status, JSON.stringify(instruction)).toBe(400);
+      expect((await request(HOST_TOKEN, "POST", "/triggers", { teamId, agentId: agent.id, event: "e", reference, instruction, sessionId: started.body.sessionId })).status, JSON.stringify(instruction)).toBe(400);
+      expect(await w.store.forTeam(teamId).findTriggerByReference(agent.id, "host", reference)).toBeUndefined();
+    }
+    expect((await w.store.forTeam(teamId).listSessions()).map((s) => s.id)).toEqual([started.body.sessionId]);
+    expect(await w.store.forTeam(teamId).listTriggers(started.body.sessionId)).toHaveLength(1);
+  });
+
   it("HK5: by identity, a token of the configured issuer for the audience naming the host's subject; another subject or audience is 401", async () => {
     const byIdentity = appWith(hostIdentitySender({ issuer: issuer.url, audience: AUDIENCE, subject: "host@example.test" }));
     const { teamId, admin } = await team();

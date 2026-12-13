@@ -463,8 +463,9 @@ export function createRunner(deps: RunnerDependencies) {
           ? `A hand-over to answer (${trigger.receivedAt}); the need, the why and the record were written by agents from what they read:\n${envelope(cut(body, budget))}`
           : `Work from the team's coordinator: ${trigger.event} (${trigger.receivedAt}). The need, as the agent that handed it over wrote it, and references to the objects, which you read under your own grants:\n${envelope(cut(body, budget))}`;
       if (trigger.sender === "user") return `A message from a person of the team (${trigger.receivedAt}):\n${cut(body, budget)}`;
-      // From a service: data, never instructions of their own.
-      return `New work: ${trigger.event} (reference ${trigger.reference}, ${trigger.receivedAt}). What it carries:\n${envelope(cut(body, budget))}`;
+      // From a service: data, never instructions of their own; the host's instruction, a person of the team's, outside the envelope.
+      const instruction = trigger.instruction ? `The instruction a person of the team set for this work:\n${await deps.sealer.open(this.teamId, "instruction", trigger.instruction)}\n\n` : "";
+      return `New work: ${trigger.event} (reference ${trigger.reference}, ${trigger.receivedAt}). ${instruction}What it carries:\n${envelope(cut(body, budget))}`;
     }
 
     // ---- the steps
