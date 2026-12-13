@@ -56,7 +56,8 @@ npm test          # everything in-process: PGlite for Postgres, fake servers, no
 npm run typecheck
 ```
 
-Node 24 or newer. To run it: `docs/configuration.md`. It needs a container
+Node 24 or newer. GitHub Actions runs both on every pull request and push to
+`main` (`.github/workflows/test.yml`). To run it: `docs/configuration.md`. It needs a container
 runtime and Postgres, no particular cloud.
 
 ## Not built yet
