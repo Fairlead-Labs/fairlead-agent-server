@@ -480,6 +480,41 @@ describe("the agents store (requirement 0004)", () => {
     await agents.forTeam(b).updateAgent(second.id, 1, { profileId: null });
     expect(await agents.forOrganization(organizationId).deleteProfile(profile.id)).toBe("deleted");
   });
+
+  it("OP4: a team moved to another organization leaves the old one's profiles: its agents without one, its coordinator off, the old profile free to delete. Negative: a move within the organization, and another team's agents, change nothing", async () => {
+    const [a, b, elsewhere] = [await directoryTeam(db), randomUUID(), await directoryTeam(db)];
+    const [organizationId, otherOrganization] = [await organizationOf(db, a), await organizationOf(db, elsewhere)];
+    const departmentOf = async (team: string) => (await db.query<{ id: string }>("SELECT department_id::text AS id FROM directory.teams WHERE id = $1", [team])).rows[0]!.id;
+    const move = (team: string, departmentId: string) => db.query("UPDATE directory.teams SET department_id = $2 WHERE id = $1", [team, departmentId]);
+    await db.query("INSERT INTO directory.teams (id, name, created_at, department_id) VALUES ($1, 'Sales', now(), $2)", [b, await departmentOf(a)]);
+    const profile = newProfile(organizationId);
+    await agents.forOrganization(organizationId).insertProfile(profile);
+    const [moved, bare, stays, coordinator] = [newAgent(a, { profileId: profile.id }), newAgent(a), newAgent(b, { profileId: profile.id }), newAgent(a, { kind: "coordinator", profileId: profile.id })];
+    for (const agent of [moved, bare, coordinator]) await agents.forTeam(a).insertAgent(agent);
+    await agents.forTeam(b).insertAgent(stays);
+    const setting = () => inTeam(db, a, async (tx) => (await tx.query<{ enabled: boolean; version: number }>("SELECT enabled, version FROM coordinators WHERE team_id = $1", [a])).rows[0]);
+    await inTeam(db, a, (tx) => tx.query("INSERT INTO coordinators (team_id, agent_id, enabled, runs_per_month, updated_at, version) VALUES ($1, $2, true, 100, now(), 1)", [a, coordinator.id]));
+
+    // Negative: another department of the same organization keeps every choice.
+    const sibling = randomUUID();
+    await db.query("INSERT INTO directory.departments (id, organization_id, name, created_at) VALUES ($1, $2, 'Sibling', now())", [sibling, organizationId]);
+    await move(a, sibling);
+    expect(await agents.forTeam(a).findAgent(moved.id)).toMatchObject({ profileId: profile.id, version: 1 });
+    expect(await setting()).toEqual({ enabled: true, version: 1 });
+
+    await move(a, await departmentOf(elsewhere));
+    expect(await agents.forTeam(a).findAgent(moved.id)).toMatchObject({ profileId: null, version: 2 });
+    expect(await agents.forTeam(a).findAgent(coordinator.id)).toMatchObject({ profileId: null, version: 2 });
+    expect(await agents.forTeam(a).findAgent(bare.id)).toMatchObject({ profileId: null, version: 1 });
+    expect(await setting()).toEqual({ enabled: false, version: 2 });
+    expect(await agents.forTeam(b).findAgent(stays.id)).toMatchObject({ profileId: profile.id, version: 1 });
+    await agents.forTeam(b).updateAgent(stays.id, 1, { profileId: null });
+    expect(await agents.forOrganization(organizationId).deleteProfile(profile.id)).toBe("deleted");
+    // It chooses from its new organization's.
+    const theirs = newProfile(otherOrganization);
+    await agents.forOrganization(otherOrganization).insertProfile(theirs);
+    expect(await agents.forTeam(a).updateAgent(moved.id, 2, { profileId: theirs.id })).toMatchObject({ profileId: theirs.id });
+  });
 });
 
 describe("the connections store (requirement 0004)", () => {

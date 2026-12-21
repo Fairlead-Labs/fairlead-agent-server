@@ -262,6 +262,19 @@ describe("a session started by the host's trigger (ADR 0010, rule 5; requirement
     expect((await w.store.forTeam(teamId).findSession(named.body.sessionId))!.ownerUserIds).toEqual([admin.id]);
   });
 
+  it("HM7, OR6: the organization's admin, no member of the team, starts a session through the host as theirs and is named as who acted. Negative: once the grant is gone neither is taken", async () => {
+    const { teamId, outsider, agentId } = await team();
+    await w.db.query("INSERT INTO directory.organization_admins (organization_id, user_id, granted_at) VALUES ($1, $2, now())", [await w.organizationOf(teamId), outsider.id]);
+    const started = await trigger(managed, teamId, agentId, { event: "session.started", message: { userId: outsider.id, text: "Book invoice 7." } });
+    expect(started.status).toBe(202);
+    const sessionId = started.body.sessionId as string;
+    expect((await request(managed, outsider, "GET", `/teams/${teamId}/sessions/${sessionId}`)).body).toMatchObject({ ownerUserIds: [outsider.id], startedByUserId: outsider.id });
+    expect((await trigger(managed, teamId, agentId, { event: "approval.decided", sessionId, actorUserId: outsider.id })).status).toBeLessThan(300);
+    await w.db.query("DELETE FROM directory.organization_admins WHERE user_id = $1", [outsider.id]);
+    expect((await trigger(managed, teamId, agentId, { message: { userId: outsider.id, text: "Again." } })).status).toBe(400);
+    expect((await trigger(managed, teamId, agentId, { event: "approval.decided", sessionId, actorUserId: outsider.id })).status).toBe(400);
+  });
+
   it("negative (HM7): a message from no member of the team, an empty or malformed one, one beside a body, sources, an actor, a session or an instruction, and one while the host does not manage sessions are 400 and start nothing", async () => {
     const { teamId, member, outsider, agentId } = await team();
     const other = await team();

@@ -144,7 +144,9 @@ describe("the directory's API (D11, D12)", () => {
     // Anyone may leave; the last admin may not.
     expect((await call(ada, "DELETE", `${base}/members/${await idOf(ada)}`)).status).toBe(204);
     expect((await call(bob, "DELETE", `${base}/members/${await idOf(bob)}`)).status).toBe(409);
-    expect((await call(ada, "GET", `${base}/members`)).status).toBe(404);
+    // No member any more, she still stands as an admin: she is the organization's, as its creator (OR5).
+    expect((await call(ada, "GET", `${base}/members`)).body.members.map((member: any) => member.userId)).toEqual([await idOf(bob)]);
+    expect((await call(ada, "GET", "/me")).body.teams).toEqual([]);
     for (const body of [undefined, {}, { name: 5 }, { name: "" }]) expect((await call(bob, "POST", "/teams", body)).status, JSON.stringify(body)).toBe(400);
     expect((await call(bob, "POST", `${base}/members`, { userId: await idOf(eve), role: "owner" })).status).toBe(400);
   });

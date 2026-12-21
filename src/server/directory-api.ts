@@ -62,9 +62,9 @@ export function createDirectoryApp({ directory, verify, teamCreation, managed = 
 
   const body = async (c: Context<Env>) => ((await c.req.json().catch(() => undefined)) ?? {}) as Record<string, unknown>;
   const mayCreate = (caller: Caller) => teamCreation === "users" || caller.admin;
-  /** The caller's place in the team: a response when they have none (404) or lack the admin role a write needs (403). */
+  /** The caller's place in the team (its organization's and department's admins stand as its admins): a response when they have none (404) or lack the admin role a write needs (403). */
   const refuse = async (c: Context<Env>, needs: "member" | "admin") => {
-    const held = await directory.roleOf(c.req.param("teamId")!, c.get("user").id);
+    const held = await directory.standingIn(c.req.param("teamId")!, c.get("user").id);
     if (!held) return c.json({ error: "Team not found" }, 404);
     if (needs === "admin" && held !== "admin") return c.json({ error: "Team admin required" }, 403);
     return undefined;

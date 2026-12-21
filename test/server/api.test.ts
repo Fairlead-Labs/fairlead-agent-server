@@ -207,6 +207,40 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: "https://res.openai.azure.com", apiKey: "sk-x" })).status).toBe(201);
   });
 
+  it("OR6: an organization's admin and the department's admin act in a team they are no member of as its admins", async () => {
+    const { teamId, admin, member, outsider } = await team();
+    const { organizationId, departmentId } = (await w.directory.findTeam(teamId))!;
+    const [chief, deputy, neighbour] = [await person(), await person(), await person()];
+    await w.db.query("INSERT INTO directory.organization_admins (organization_id, user_id, granted_at) VALUES ($1, $2, now())", [organizationId, chief.id]);
+    await w.db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, now())", [departmentId, deputy.id]);
+    const elsewhere = randomUUID();
+    await w.db.query("INSERT INTO directory.departments (id, organization_id, name, created_at) VALUES ($1, $2, 'Elsewhere', now())", [elsewhere, organizationId]);
+    await w.db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, now())", [elsewhere, neighbour.id]);
+    const personal = (await request(member, "POST", `/teams/${teamId}/agents`, { name: "Mine", personal: true })).body;
+    for (const who of [chief, deputy]) {
+      const made = await request(who, "POST", `/teams/${teamId}/agents`, { name: `Clerk of ${who.id}` });
+      expect(made).toMatchObject({ status: 201, body: { ownerUserId: null } });
+      expect((await request(who, "PATCH", `/teams/${teamId}/agents/${made.body.id}`, { version: 1, playbook: "Be brief." })).status).toBe(200);
+      for (const path of ["agents", "profiles", "sessions", "questions", "session-settings", "connections", "members"]) expect((await request(who, "GET", `/teams/${teamId}/${path}`)).status, path).toBe(200);
+      const started = await request(who, "POST", `/teams/${teamId}/agents/${made.body.id}/sessions`, { message: "Book invoice 7." });
+      expect(started.status).toBe(201);
+      expect((await request(who, "GET", `/teams/${teamId}/sessions/${started.body.sessionId}`)).body).toMatchObject({ ownerUserIds: [who.id], startedByUserId: who.id });
+      // Negative: like the team's admins they never edit a member's personal agent, and no membership, so no personal agent of their own, comes of it.
+      expect((await request(who, "PATCH", `/teams/${teamId}/agents/${personal.id}`, { version: 1, playbook: "Mine now." })).status).toBe(403);
+      expect(await request(who, "POST", `/teams/${teamId}/agents`, { name: "Own", personal: true })).toEqual({ status: 403, body: { error: "Team member required" } });
+      expect((await request(admin, "GET", `/teams/${teamId}/members`)).body.members.map((m: { userId: string }) => m.userId)).not.toContain(who.id);
+    }
+
+    // Negative: another department's admin, another organization's and an outsider find no team; a grant taken away holds nothing at once.
+    const other = await team();
+    for (const who of [neighbour, other.admin, outsider])
+      for (const path of ["agents", "profiles", "sessions", "questions", "members"]) expect((await request(who, "GET", `/teams/${teamId}/${path}`)).status, path).toBe(404);
+    expect((await request(chief, "GET", `/teams/${other.teamId}/agents`)).status).toBe(404);
+    await w.db.query("DELETE FROM directory.organization_admins WHERE user_id = $1", [chief.id]);
+    await w.db.query("DELETE FROM directory.department_admins WHERE user_id = $1", [deputy.id]);
+    for (const who of [chief, deputy]) expect(await request(who, "GET", `/teams/${teamId}/agents`)).toEqual({ status: 404, body: { error: "Team not found" } });
+  });
+
   it("OP1: an organization's admins keep its profiles, which every team of it reads and its agents use; its departments' admins and its teams' members read them", async () => {
     const { teamId, admin, member, outsider } = await team();
     const organizationId = await w.organizationOf(teamId);

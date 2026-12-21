@@ -92,7 +92,7 @@ export function createWork({
 }: {
   store: RunStore;
   agents: AgentStore;
-  directory: Pick<Directory, "roleOf">;
+  directory: Pick<Directory, "roleOf" | "standingIn">;
   sealer: TeamSealer;
   notifier?: Notifier;
   now?: () => Date;
@@ -119,8 +119,9 @@ export function createWork({
     return mine?.state === "queued" && Date.parse(mine.queuedAt) <= now().getTime() && !dueRuns(live, now(), () => agent.effective.maxActiveSessions).some((run) => run.id === mine.id);
   }
 
-  async function members(teamId: string, userIds: readonly string[]) {
-    for (const id of userIds) if ((await directory.roleOf(teamId, id)) === undefined) throw new WorkError("invalid");
+  /** Refuses anyone who is neither a member of the team nor an admin of its organization or department. */
+  async function inTeamOrAbove(teamId: string, userIds: readonly string[]) {
+    for (const id of userIds) if ((await directory.standingIn(teamId, id)) === undefined) throw new WorkError("invalid");
   }
 
   /** The owners of a new session: the agent's owner alone for a personal agent, else those named, else its starter, else its default owners. */
@@ -177,7 +178,7 @@ export function createWork({
       if (input.instruction !== undefined && !instructionText(input.instruction)) throw new WorkError("invalid");
       if (input.dueOn !== undefined && (!DAY.test(input.dueOn) || Number.isNaN(Date.parse(input.dueOn)))) throw new WorkError("invalid");
       const labels = labelsOf(input);
-      if (input.actorUserId !== undefined) await members(input.teamId, [input.actorUserId]);
+      if (input.actorUserId !== undefined) await inTeamOrAbove(input.teamId, [input.actorUserId]);
       const agent = await agents.forTeam(input.teamId).findAgent(input.agentId);
       if ((await agentHold(agent, directory)) === "removed") throw new WorkError("not-found");
       // The coordinator takes work only from the coordination (requirement 0005): no person or host gives it any.
@@ -185,7 +186,7 @@ export function createWork({
       const runs = store.forTeam(input.teamId);
       if (input.ownerUserIds) {
         if (input.ownerUserIds.length > 50) throw new WorkError("invalid");
-        await members(input.teamId, input.ownerUserIds);
+        await inTeamOrAbove(input.teamId, input.ownerUserIds);
       }
 
       // A reference its sender sent before starts nothing new.
@@ -333,7 +334,7 @@ export function createWork({
       const agent = await agents.forTeam(teamId).findAgent(before.agentId);
       if (agent && agent.ownerUserId !== null) throw new WorkError("fixed");
       if (ownerUserIds.length > 50) throw new WorkError("invalid");
-      await members(teamId, ownerUserIds);
+      await inTeamOrAbove(teamId, ownerUserIds);
       const session = await runs.updateSession(sessionId, version, { ownerUserIds: [...new Set(ownerUserIds)], updatedAt: at() });
       if (!session) throw new WorkError("conflict");
       if (by !== undefined) await record(runs, session.id, by, "owners", session.updatedAt);

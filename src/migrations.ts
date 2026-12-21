@@ -828,6 +828,31 @@ const ORGANIZATION_PROFILES = [
    $$`,
 ];
 
+/**
+ * A team moved to a department of another organization (by whichever
+ * product keeps the directory's teams) leaves the old one's profiles in
+ * the same transaction (ADR 0011, rule 6): its agents name none until one
+ * of the new organization's is chosen, and its coordinator, which needs
+ * one, is switched off. A security definer, as the mover's role has no
+ * right on this schema and binds no team.
+ */
+const MOVED_TEAMS = [
+  `CREATE FUNCTION leave_profiles() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = ${SERVER_SCHEMA}, pg_temp AS $$
+   DECLARE
+     organization uuid := (SELECT d.organization_id FROM directory.departments d WHERE d.id = NEW.department_id);
+   BEGIN
+     UPDATE coordinators c SET enabled = false, updated_at = now(), version = c.version + 1
+       FROM agents a JOIN profiles p ON p.id = a.profile_id
+      WHERE c.team_id = NEW.id::text AND c.enabled AND a.team_id = c.team_id AND a.id = c.agent_id AND p.organization_id <> organization;
+     UPDATE agents a SET profile_id = NULL, updated_at = now(), version = a.version + 1
+       FROM profiles p
+      WHERE a.team_id = NEW.id::text AND p.id = a.profile_id AND p.organization_id <> organization;
+     RETURN NULL;
+   END $$`,
+  `CREATE TRIGGER teams_leave_profiles AFTER UPDATE OF department_id ON directory.teams
+     FOR EACH ROW WHEN (OLD.department_id IS DISTINCT FROM NEW.department_id) EXECUTE FUNCTION leave_profiles()`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -852,6 +877,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0021-hold-by", statements: HOLD_BY },
   { name: "0022-trigger-instruction", statements: TRIGGER_INSTRUCTION },
   { name: "0023-organization-profiles", statements: ORGANIZATION_PROFILES },
+  { name: "0024-moved-teams-profiles", statements: MOVED_TEAMS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

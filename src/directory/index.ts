@@ -103,7 +103,10 @@ export interface Directory {
   allTeams(): Promise<DirectoryTeam[]>;
   findTeam(teamId: string): Promise<DirectoryTeam | undefined>;
   members(teamId: string): Promise<DirectoryMember[]>;
+  /** A member's own role; an organization's or department's admin who is no member has none (`standingIn`). */
   roleOf(teamId: string, userId: string): Promise<TeamRole | undefined>;
+  /** What the user may act as in the team: an admin as the admin of its organization or department, member or not, else their own role. */
+  standingIn(teamId: string, userId: string): Promise<TeamRole | undefined>;
   /** What the user is in the organization: its admin, an admin of one of its departments, or a member of one of its teams (the first that holds); none, unknown ids included: undefined. */
   organizationRoleOf(organizationId: string, userId: string): Promise<"admin" | "department-admin" | "member" | undefined>;
   /** Adds a known user; one who is a member already stays as they are. */
@@ -280,6 +283,18 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
     async roleOf(teamId, userId) {
       if (!UUID.test(teamId) || !UUID.test(userId)) return undefined;
       return (await db.query<{ role: TeamRole }>("SELECT role FROM directory.members WHERE team_id = $1 AND user_id = $2", [teamId, userId])).rows[0]?.role;
+    },
+
+    async standingIn(teamId, userId) {
+      if (!UUID.test(teamId) || !UUID.test(userId)) return undefined;
+      const { rows } = await db.query<{ role: TeamRole }>(
+        `SELECT role FROM (SELECT 'admin' AS role FROM directory.teams t JOIN directory.department_admins a ON a.department_id = t.department_id WHERE t.id = $1 AND a.user_id = $2
+         UNION ALL SELECT 'admin' FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id JOIN directory.organization_admins a ON a.organization_id = d.organization_id WHERE t.id = $1 AND a.user_id = $2
+         UNION ALL SELECT role FROM directory.members WHERE team_id = $1 AND user_id = $2) r
+         ORDER BY role = 'admin' DESC LIMIT 1`,
+        [teamId, userId],
+      );
+      return rows[0]?.role;
     },
 
     async organizationRoleOf(organizationId, userId) {

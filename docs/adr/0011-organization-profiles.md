@@ -38,6 +38,14 @@ never agreed to.
    its team's credit; a member choosing a recommended model makes the
    organization's profile on it while their team has credit.
 5. A profile goes with its organization.
+6. **A team that moves leaves its profiles behind.** The directory's teams
+   may be moved by another product, so a trigger on
+   `directory.teams.department_id` clears the profile of the team's agents
+   and switches its coordinator off in the same transaction when the
+   organization changes. Without it the agents could not run, and the old
+   organization could delete neither the profile nor itself. The trigger's
+   function runs with this server's rights: the mover needs none on its
+   tables.
 
 ## Consequences
 
@@ -47,5 +55,7 @@ never agreed to.
   sealed under the team's key, were cleared and are given again; beyond
   three recommended profiles in an organization the later ones lost the
   mark.
+- After a move to another organization someone chooses a profile for each
+  agent again; until then its runs end for want of one.
 - A team admin who is not an organization admin no longer adds a model
   account.

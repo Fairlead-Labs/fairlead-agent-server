@@ -28,8 +28,9 @@ import { managedGuard, type ManagedKind } from "./managed.js";
 /**
  * The server's API (requirement 0004, *Managing the server*, *Sessions*,
  * *Work intake*): every call a signed-in user's, judged by their own role in
- * the space it names: a team's admins manage its team agents and
- * connections; an organization's admins its model profiles, which its
+ * the space it names, where the admins of its organization and of its
+ * department act as its admins without being members (requirement 0003,
+ * OR6): a team's admins manage its team agents and connections; an organization's admins its model profiles, which its
  * departments' admins and its teams' members read; a personal agent
  * is its owner's alone; every member reads the team's sessions, starts work and
  * answers the questions of sessions they own; under the session setting
@@ -354,7 +355,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       const fine =
         managed.has("sessions") && isJson(message) && only(message, ["userId", "text"]) && typeof message["userId"] === "string" && typeof message["text"] === "string" && message["text"].trim().length >= 1 &&
         ["body", "sources", "actorUserId", "sessionId", "instruction"].every((key) => given[key] === undefined);
-      if (!fine || !(await directory.roleOf(given["teamId"], message["userId"] as string))) return c.json({ error: "Invalid request" }, 400);
+      if (!fine || !(await directory.standingIn(given["teamId"], message["userId"] as string))) return c.json({ error: "Invalid request" }, 400);
     }
     const result = await work.receive({
       teamId: given["teamId"],
@@ -652,8 +653,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   const body = async (c: Context<Env>) => ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
   const me = (c: Context<Env>) => c.get("user").id;
   const teamOf = (c: Context<Env>) => c.req.param("teamId")!;
-  /** The caller's role in the space, or a 404 response. */
-  const roleIn = async (c: Context<Env>) => directory.roleOf(teamOf(c), me(c));
+  /** What the caller acts as in the space (its organization's and department's admins as its admins); none is a 404 response. */
+  const roleIn = async (c: Context<Env>) => directory.standingIn(teamOf(c), me(c));
   const notFound = (c: Context<Env>, what = "Not found") => c.json({ error: what }, 404);
   const forbidden = (c: Context<Env>, what: string) => c.json({ error: what }, 403);
 
@@ -684,6 +685,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = await body(c);
     const personal = given["personal"] === true;
     if (!personal && role !== "admin") return forbidden(c, "Team admin required");
+    // A personal agent is a member's: an organization's or department's admin outside the team keeps none there.
+    if (personal && !(await directory.roleOf(teamOf(c), me(c)))) return forbidden(c, "Team member required");
     check(isAgentName(given["name"]));
     const stamp = now().toISOString();
     const agent: Omit<Agent, "effective"> = {

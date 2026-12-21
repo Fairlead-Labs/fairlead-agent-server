@@ -76,7 +76,11 @@ Directory migration `0005-organizations` adds two layers above teams:
 grants `directory.organization_admins` and `directory.department_admins`
 (a user per organization or department). They hold who sits where and who
 administers it, nothing product-specific: what an organization or
-department admin may do is each product's.
+department admin may do is each product's. On this server they act as an
+admin of every team of their organization, or of their department, without
+being members: they are listed among no team's members, hold no personal
+agent there, and stand nowhere once the grant is gone. A
+team's creator who leaves the team stays its organization's admin.
 
 - A team created here sits in its own organization and department, both
   named after it, its creator the organization's admin; created in a named
@@ -214,6 +218,8 @@ The reads stay.
 | OR1 | A new team sits in its own organization and department named after it, its creator the organization's admin; created in a department it joins that department's organization, its creator no organization admin. Negative: an unknown department, or one that cannot be an id, makes no team | `test/directory.test.ts` |
 | OR2 | A team inserted without a department gets its own organization and department named after it | `test/directory.test.ts` |
 | OR3 | Removing a team removes its organization with its last team and keeps one holding another. Negative: a department holding a team cannot be deleted | `test/directory.test.ts` |
+| OR5 | An organization's admin stands as an admin in each of its teams, a department's admin in that department's, member or not; a member keeps their own role, the higher holding. Negative: no membership comes of it; another department's or organization's team stays closed; a grant taken away holds nothing at once | `test/directory.test.ts` |
+| OR6 | Through the API such an admin reads and changes the team as its admins do, starts a session as its owner (through the host's trigger too) and is named as who acted. Negative: they make no personal agent there (403 `Team member required`) and never edit a member's; an admin of another department or organization and an outsider get 404, as they do once the grant is gone | `test/server/api.test.ts`, `test/server/host-manages.test.ts` |
 | OR4 | The migration gives each existing team its own organization and department named after it, the team's admins (not its members) the organization's admins. Negative: a team's department cannot be cleared | `test/migrations.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |
 | DL2 | The person's personal agents in teams (marked removed in the directory) and their owner marks go, the organization's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
