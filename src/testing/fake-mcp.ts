@@ -254,6 +254,8 @@ export async function startFakeMcp(options: FakeMcpOptions): Promise<FakeMcp> {
       return failure(-32601, "Method not found");
     });
   });
+  // An idle connection is closed by the client only: a server timeout racing the client reusing it (a busy event loop) fails a call with ECONNRESET.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {

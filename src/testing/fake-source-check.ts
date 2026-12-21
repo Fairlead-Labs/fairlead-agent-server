@@ -57,6 +57,8 @@ export async function startFakeSourceCheck({ token = "source-check-token-of-the-
       return send(200, { readable: body.sources.map((source) => fake.readable(body.teamId, body.agentId, source)) });
     });
   });
+  // An idle connection is closed by the client only: a server timeout racing the client reusing it (a busy event loop) fails a call with ECONNRESET.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   fake.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/agent-server/source-check`;
   fake.close = () =>
