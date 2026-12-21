@@ -150,7 +150,7 @@ describe("migrations (requirement 0002)", () => {
     expect((await db.query("SELECT 1 FROM directory.members WHERE team_id IN ($1, $2)", [space, empty])).rows).toEqual([]);
     expect((await db.query("SELECT 1 FROM directory.members WHERE user_id = $1", [user])).rows, "their teams' memberships stay").toHaveLength(2);
     const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
-    expect(rows.map((r) => r.column_name)).toEqual(["created_at", "gone_at", "id", "name", "retention_days"]);
+    expect(rows.map((r) => r.column_name)).toEqual(["created_at", "department_id", "gone_at", "id", "name", "retention_days"]);
     await db.close();
   });
 
@@ -312,6 +312,26 @@ describe("migrations (requirement 0002)", () => {
     expect((await db.query(`SELECT * FROM ${s}.host_agents WHERE id = $1`, [coordinator])).rows, "the grant kept").toEqual([{ id: coordinator, team_id: team, coordinator: true }]);
     await expect(db.query("SELECT 1 FROM directory.agents"), "the directory's grants are the installation's").rejects.toThrow(/permission denied/);
     await db.close();
+  });
+
+  it("OR4: organizations arrive: each existing team gets its own organization and department named after it, its admins the organization's admins, members not", async () => {
+    const db = new PGlite();
+    const before = DIRECTORY_MIGRATIONS.findIndex((m) => m.name === "0005-organizations");
+    await migrate(db, DIRECTORY_MIGRATIONS.slice(0, before), "directory");
+    const [admin, member, teamA, teamB] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 'a', now()), ($2, 'i', 'm', now())", [admin, member]);
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Acme', now()), ($2, 'Bakery', now())", [teamA, teamB]);
+    await db.query("INSERT INTO directory.members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'admin', now()), ($1, $3, 'member', now()), ($4, $3, 'admin', now())", [teamA, admin, member, teamB]);
+    await migrateDirectory(db);
+    const { rows } = await db.query<{ team: string; department: string; organization: string }>(
+      "SELECT t.name AS team, d.name AS department, o.name AS organization FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id JOIN directory.organizations o ON o.id = d.organization_id ORDER BY t.name",
+    );
+    expect(rows).toEqual([{ team: "Acme", department: "Acme", organization: "Acme" }, { team: "Bakery", department: "Bakery", organization: "Bakery" }]);
+    const admins = await db.query<{ organization: string; user_id: string }>(
+      "SELECT o.name AS organization, a.user_id FROM directory.organization_admins a JOIN directory.organizations o ON o.id = a.organization_id ORDER BY o.name",
+    );
+    expect(admins.rows).toEqual([{ organization: "Acme", user_id: admin }, { organization: "Bakery", user_id: member }]);
+    await expect(db.query("UPDATE directory.teams SET department_id = NULL WHERE id = $1", [teamA])).rejects.toThrow();
   });
 
   it("HM13: an existing hold becomes the host's; a team keeps one hold of each kind under row-level security, and `gone_teams()` still reads them", async () => {

@@ -28,6 +28,8 @@ teams and their memberships. It has no passwords and no sign-in pages.
   code's hash is stored.
 - An **agent** of a team has one row in `directory.agents` (*Agents*
   below), whichever product it is used in.
+- Every team sits in a **department** of one **organization** (*Organizations*
+  below).
 
 ## Shared with another product
 
@@ -65,6 +67,30 @@ its members exist once for both and need no sync. The contract:
   on its own tables only. On `directory.agents` another product's role is
   granted `SELECT` and nothing else: this server alone writes agents
   (*Agents*).
+
+## Organizations
+
+Directory migration `0005-organizations` adds two layers above teams:
+`directory.organizations` and `directory.departments` (each a name of 1 to
+100 code points), `directory.teams.department_id` (required), and the
+grants `directory.organization_admins` and `directory.department_admins`
+(a user per organization or department). They hold who sits where and who
+administers it, nothing product-specific: what an organization or
+department admin may do is each product's.
+
+- A team created here sits in its own organization and department, both
+  named after it, its creator the organization's admin; created in a named
+  department, it joins that department's organization and makes nobody an
+  organization admin.
+- A team inserted without a department (another product's write) gets its
+  own organization and department the same way, by a trigger; that product
+  names its organization's admins itself.
+- Removing a team removes its organization once that holds no team (its
+  departments and admin grants with it). A department holding a team
+  cannot be deleted.
+- The migration gave every existing team its own organization and
+  department named after it, the team's admins the organization's admins.
+- Teams' answers name their `departmentId` and `organizationId`.
 
 ## Agents
 
@@ -185,6 +211,10 @@ The reads stay.
 | D10 | A bearer token of the configured issuer and audience identifies the caller; the admin role is read from the configured claim. Signed with RS256, PS256, ES256, EdDSA or ML-DSA-65 (RFC 9964). Negative: another issuer or audience, an expired token, a bad signature (an ML-DSA-65 one included) are 401; the provider unreachable is 503 | `test/server/directory-api.test.ts`, `test/server/startup-config.test.ts` |
 | D11 | The API above. Negative per route: a non-member gets 404 for the team, a member without the admin role 403 for its writes; team creation is 403 when the installation does not allow it | `test/server/directory-api.test.ts` |
 | D12 | An installation admin may list and remove any team and is not thereby a member of any | `test/server/directory-api.test.ts` |
+| OR1 | A new team sits in its own organization and department named after it, its creator the organization's admin; created in a department it joins that department's organization, its creator no organization admin. Negative: an unknown department, or one that cannot be an id, makes no team | `test/directory.test.ts` |
+| OR2 | A team inserted without a department gets its own organization and department named after it | `test/directory.test.ts` |
+| OR3 | Removing a team removes its organization with its last team and keeps one holding another. Negative: a department holding a team cannot be deleted | `test/directory.test.ts` |
+| OR4 | The migration gives each existing team its own organization and department named after it, the team's admins (not its members) the organization's admins. Negative: a team's department cannot be cleared | `test/migrations.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |
 | DL2 | The person's personal agents in teams (marked removed in the directory) and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |

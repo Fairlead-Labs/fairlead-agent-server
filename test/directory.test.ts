@@ -151,7 +151,7 @@ describe("the directory (requirement 0003)", () => {
 
   it("D9: the tables are in the schema `directory` with its own ledger, and nowhere else", async () => {
     const { rows } = await db.query<{ table_schema: string; table_name: string }>("SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = 'directory' ORDER BY table_name");
-    expect(rows.map((row) => `${row.table_schema}.${row.table_name}`)).toEqual(["directory.agents", "directory.invitations", "directory.join_codes", "directory.members", "directory.schema_migrations", "directory.teams", "directory.users"]);
+    expect(rows.map((row) => `${row.table_schema}.${row.table_name}`)).toEqual(["directory.agents", "directory.department_admins", "directory.departments", "directory.invitations", "directory.join_codes", "directory.members", "directory.organization_admins", "directory.organizations", "directory.schema_migrations", "directory.teams", "directory.users"]);
     // The directory's columns name no server table: nothing in it refers outside the schema.
     const { rows: refs } = await db.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM information_schema.referential_constraints r JOIN information_schema.table_constraints t ON t.constraint_name = r.unique_constraint_name WHERE r.constraint_schema = 'directory' AND t.table_schema <> 'directory'",
@@ -162,7 +162,7 @@ describe("the directory (requirement 0003)", () => {
   it("D13: every team is a team, a one-member team too: it carries no kind, and nothing makes a personal space. Negative: no `personalSpace`, no `kind` or `personal_user_id` column", async () => {
     const [ada, bob] = [await user(), await user()];
     const solo = await directory.createTeam(ada.id, "Ada");
-    expect(solo).toEqual({ id: solo.id, name: "Ada", createdAt: at.toISOString() });
+    expect(solo).toEqual({ id: solo.id, name: "Ada", createdAt: at.toISOString(), departmentId: expect.any(String), organizationId: expect.any(String) });
     expect(await directory.findTeam(solo.id)).toEqual(solo);
     expect((await directory.teamsOf(ada.id)).find((team) => team.id === solo.id)).toEqual({ ...solo, role: "admin" });
     expect((await directory.allTeams()).find((team) => team.id === solo.id)).toEqual(solo);
@@ -171,7 +171,50 @@ describe("the directory (requirement 0003)", () => {
     expect((await directory.members(solo.id)).map((member) => member.userId).sort()).toEqual([ada.id, bob.id].sort());
     expect("personalSpace" in directory).toBe(false);
     const { rows } = await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'directory' AND table_name = 'teams' ORDER BY column_name");
-    expect(rows.map((row) => row.column_name)).toEqual(["created_at", "gone_at", "id", "name", "retention_days"]);
+    expect(rows.map((row) => row.column_name)).toEqual(["created_at", "department_id", "gone_at", "id", "name", "retention_days"]);
+  });
+
+  it("OR1: a new team sits in its own organization and department, both named after it, its creator the organization's admin; a team made in a department joins that one's organization", async () => {
+    const ada = await user();
+    const acme = await directory.createTeam(ada.id, "Acme");
+    const org = await db.query<{ name: string }>("SELECT name FROM directory.organizations WHERE id = $1", [acme.organizationId]);
+    const dept = await db.query<{ name: string; organization_id: string }>("SELECT name, organization_id FROM directory.departments WHERE id = $1", [acme.departmentId]);
+    expect(org.rows).toEqual([{ name: "Acme" }]);
+    expect(dept.rows).toEqual([{ name: "Acme", organization_id: acme.organizationId }]);
+    expect((await db.query("SELECT user_id FROM directory.organization_admins WHERE organization_id = $1", [acme.organizationId])).rows).toEqual([{ user_id: ada.id }]);
+    const bob = await user();
+    const sales = await directory.createTeam(bob.id, "Sales", { departmentId: acme.departmentId });
+    expect(sales).toMatchObject({ departmentId: acme.departmentId, organizationId: acme.organizationId });
+    // Bob is Sales' admin, not the organization's.
+    expect((await db.query("SELECT user_id FROM directory.organization_admins WHERE organization_id = $1", [acme.organizationId])).rows).toEqual([{ user_id: ada.id }]);
+  });
+
+  it("negative (OR1): an unknown department or one that cannot be an id makes no team", async () => {
+    const ada = await user();
+    await expect(directory.createTeam(ada.id, "Lost", { departmentId: randomUUID() })).rejects.toEqual(refused("not-found"));
+    await expect(directory.createTeam(ada.id, "Lost", { departmentId: "nope" })).rejects.toEqual(refused("not-found"));
+    expect(await directory.teamsOf(ada.id)).toEqual([]);
+  });
+
+  it("OR2: a team written without a department (another product's insert) gets its own organization and department named after it", async () => {
+    const id = randomUUID();
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Written', now())", [id]);
+    const team = (await directory.findTeam(id))!;
+    expect((await db.query("SELECT name FROM directory.organizations WHERE id = $1", [team.organizationId])).rows).toEqual([{ name: "Written" }]);
+    expect((await db.query("SELECT name FROM directory.departments WHERE id = $1", [team.departmentId])).rows).toEqual([{ name: "Written" }]);
+  });
+
+  it("OR3: removing a team removes its organization with its last team, and keeps one that holds another. Negative: a department with a team cannot be deleted", async () => {
+    const ada = await user();
+    const alone = await directory.createTeam(ada.id, "Alone");
+    await directory.removeTeam(alone.id);
+    expect((await db.query("SELECT 1 FROM directory.organizations WHERE id = $1", [alone.organizationId])).rows).toEqual([]);
+    expect((await db.query("SELECT 1 FROM directory.organization_admins WHERE organization_id = $1", [alone.organizationId])).rows).toEqual([]);
+    const first = await directory.createTeam(ada.id, "First");
+    const second = await directory.createTeam(ada.id, "Second", { departmentId: first.departmentId });
+    await directory.removeTeam(first.id);
+    expect((await directory.findTeam(second.id))?.organizationId).toBe(first.organizationId);
+    await expect(db.query("DELETE FROM directory.departments WHERE id = $1", [first.departmentId])).rejects.toThrow();
   });
 
   /** An agent's directory row, as this server's agent store writes it. */

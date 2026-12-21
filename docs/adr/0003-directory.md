@@ -19,7 +19,11 @@ that has the same people and teams.
 2. **The server keeps its own directory:** users (issuer and subject),
    teams, members with the role `admin` or `member`, invitations and join
    codes. A user is created at their first call. Only a join code's hash is
-   stored. A team always keeps an admin.
+   stored. A team always keeps an admin. Since directory migration
+   `0005-organizations` every team sits in a department of an
+   organization, each with its admins (amendment 2026-12-21, requirement
+   0003's *Organizations*): the layers and their admins are generic, so
+   they live here; what their admins may do is each product's.
 3. **The installation admin is a role in the token,** read at each call
    from a configured claim, never stored. An installation admin may list
    and remove teams and is not thereby a member of any.
