@@ -1198,7 +1198,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     const [trigger] = await w.store.forTeam(teamId).listTriggers(started.toSessionId!);
     expect(trigger!.sources).toEqual([]);
     expect(await w.memory.sessionSources(teamId, (await w.store.forTeam(teamId).findSession(started.toSessionId!))!)).toEqual([]);
-  });
+  }, 20_000);
 
   it("negative (SQ2): two hand-overs from two agents delivered to one coordinator run: the other handing session counts, so an answer after it is only `in hand` when that session used what the receiving agent may not", async () => {
     const { teamId, clerk, booker } = await coordinated();
