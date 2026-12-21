@@ -31,6 +31,8 @@ export async function startFakeOidcIssuer({ alg = "RS256" }: { alg?: "RS256" | "
     if (request.url === "/keys") return json(200, { keys: [{ ...own.publicKey.export({ format: "jwk" }), kid: "k1", alg, use: "sig" }] });
     return json(404, {});
   });
+  // An idle connection is closed by the client only: a server timeout racing the client reusing it (a busy event loop) fails a call with ECONNRESET.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const signed = (key: typeof own.privateKey, claims: Record<string, unknown>) => {
     const at = Math.floor(Date.now() / 1000);

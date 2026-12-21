@@ -78,6 +78,8 @@ export async function startFakeHttp(route: (method: string, url: string) => stri
       });
     });
   });
+  // An idle connection is closed by the client only: a server timeout racing the client reusing it (a busy event loop) fails a call with ECONNRESET.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return {
