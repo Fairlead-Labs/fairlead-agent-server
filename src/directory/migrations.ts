@@ -100,6 +100,63 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
     name: "0004-gone-teams",
     statements: [`ALTER TABLE directory.teams ADD COLUMN gone_at timestamptz`],
   },
+  {
+    // Organizations and departments above teams (requirement 0003, *Organizations*): every team sits in a department of one
+    // organization. Each existing team gets its own, both named after it, its admins the organization's admins. A team
+    // inserted without a department gets its own the same way (the trigger), so a writer that names none keeps working.
+    name: "0005-organizations",
+    statements: [
+      `CREATE TABLE directory.organizations (
+        id         uuid PRIMARY KEY,
+        name       text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+        created_at timestamptz NOT NULL
+      )`,
+      `CREATE TABLE directory.departments (
+        id              uuid PRIMARY KEY,
+        organization_id uuid NOT NULL REFERENCES directory.organizations (id) ON DELETE CASCADE,
+        name            text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+        created_at      timestamptz NOT NULL
+      )`,
+      `CREATE INDEX departments_organization ON directory.departments (organization_id)`,
+      `CREATE TABLE directory.organization_admins (
+        organization_id uuid NOT NULL REFERENCES directory.organizations (id) ON DELETE CASCADE,
+        user_id         uuid NOT NULL REFERENCES directory.users (id),
+        granted_at      timestamptz NOT NULL,
+        PRIMARY KEY (organization_id, user_id)
+      )`,
+      `CREATE INDEX organization_admins_user ON directory.organization_admins (user_id)`,
+      `CREATE TABLE directory.department_admins (
+        department_id uuid NOT NULL REFERENCES directory.departments (id) ON DELETE CASCADE,
+        user_id       uuid NOT NULL REFERENCES directory.users (id),
+        granted_at    timestamptz NOT NULL,
+        PRIMARY KEY (department_id, user_id)
+      )`,
+      `CREATE INDEX department_admins_user ON directory.department_admins (user_id)`,
+      // A department with teams cannot be deleted (RESTRICT): it is emptied first.
+      `ALTER TABLE directory.teams ADD COLUMN department_id uuid REFERENCES directory.departments (id) ON DELETE RESTRICT`,
+      `WITH t AS (SELECT id, name, created_at, gen_random_uuid() AS organization_id, gen_random_uuid() AS department_id FROM directory.teams),
+            o AS (INSERT INTO directory.organizations (id, name, created_at) SELECT organization_id, name, created_at FROM t),
+            d AS (INSERT INTO directory.departments (id, organization_id, name, created_at) SELECT department_id, organization_id, name, created_at FROM t)
+       UPDATE directory.teams SET department_id = t.department_id FROM t WHERE directory.teams.id = t.id`,
+      `INSERT INTO directory.organization_admins (organization_id, user_id, granted_at)
+       SELECT d.organization_id, m.user_id, now() FROM directory.members m
+         JOIN directory.teams t ON t.id = m.team_id JOIN directory.departments d ON d.id = t.department_id
+        WHERE m.role = 'admin'`,
+      `CREATE FUNCTION directory.team_own_department() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE organization uuid := gen_random_uuid();
+        BEGIN
+          IF NEW.department_id IS NULL THEN
+            NEW.department_id := gen_random_uuid();
+            INSERT INTO directory.organizations (id, name, created_at) VALUES (organization, NEW.name, NEW.created_at);
+            INSERT INTO directory.departments (id, organization_id, name, created_at) VALUES (NEW.department_id, organization, NEW.name, NEW.created_at);
+          END IF;
+          RETURN NEW;
+        END $$`,
+      `CREATE TRIGGER teams_own_department BEFORE INSERT ON directory.teams FOR EACH ROW EXECUTE FUNCTION directory.team_own_department()`,
+      `ALTER TABLE directory.teams ALTER COLUMN department_id SET NOT NULL`,
+      `CREATE INDEX teams_department ON directory.teams (department_id)`,
+    ],
+  },
 ];
 
 /** Brings the `directory` schema to this version. */

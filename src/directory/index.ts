@@ -29,6 +29,9 @@ export interface DirectoryTeam {
   id: string;
   name: string;
   createdAt: string;
+  /** The department the team sits in, and that department's organization (directory migration `0005-organizations`). */
+  departmentId: string;
+  organizationId: string;
 }
 export interface DirectoryMember {
   userId: string;
@@ -90,8 +93,10 @@ export interface Directory {
   onlyAdminOf(identity: { issuer: string; subject: string }): Promise<{ id: string; name: string }[]>;
   /** The team's retention in days (null: none set; the server's records then keep 30). */
   retentionDays(teamId: string): Promise<number | null>;
-  createTeam(userId: string, name: string): Promise<DirectoryTeam>;
+  /** A team, its creator its admin; in its own organization and department named after it (the creator their admin) unless `departmentId` names one. */
+  createTeam(userId: string, name: string, options?: { departmentId?: string }): Promise<DirectoryTeam>;
   renameTeam(teamId: string, name: string): Promise<void>;
+  /** Removes the team, and its organization once that holds no team. */
   removeTeam(teamId: string): Promise<void>;
   teamsOf(userId: string): Promise<(DirectoryTeam & { role: TeamRole })[]>;
   /** Every team, for an installation admin: names only, nothing of their members. */
@@ -137,6 +142,9 @@ const teamName = (name: string) => {
 const known = (...ids: string[]) => {
   if (!ids.every((id) => UUID.test(id))) throw new DirectoryError("not-found");
 };
+type TeamRow = { id: string; name: string; created_at: Date; department_id: string; organization_id: string };
+const TEAM_SELECT = "SELECT t.id, t.name, t.created_at, t.department_id, d.organization_id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id";
+const teamOf = (row: TeamRow): DirectoryTeam => ({ id: row.id, name: row.name, createdAt: iso(row.created_at), departmentId: row.department_id, organizationId: row.organization_id });
 const found = (rows: unknown[]) => {
   if (rows.length === 0) throw new DirectoryError("not-found");
 };
@@ -203,12 +211,18 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
       return rows[0]?.retention_days ?? null;
     },
 
-    async createTeam(userId, name) {
-      known(userId);
-      const team = { id: randomUUID(), name: teamName(name), createdAt: iso(now()) };
+    async createTeam(userId, name, { departmentId } = {}) {
+      known(userId, ...(departmentId === undefined ? [] : [departmentId]));
+      const id = randomUUID();
+      const createdAt = iso(now());
       return db.transaction(async (tx) => {
-        await tx.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, $2, $3)", [team.id, team.name, team.createdAt]);
-        await insertMember(tx, team.id, userId, "admin");
+        if (departmentId !== undefined) found((await tx.query("SELECT id FROM directory.departments WHERE id = $1", [departmentId])).rows);
+        await tx.query("INSERT INTO directory.teams (id, name, created_at, department_id) VALUES ($1, $2, $3, $4)", [id, teamName(name), createdAt, departmentId ?? null]);
+        await insertMember(tx, id, userId, "admin");
+        const team = (await tx.query<TeamRow>(`${TEAM_SELECT} WHERE t.id = $1`, [id])).rows.map(teamOf)[0]!;
+        if (departmentId === undefined) {
+          await tx.query("INSERT INTO directory.organization_admins (organization_id, user_id, granted_at) VALUES ($1, $2, $3)", [team.organizationId, userId, createdAt]);
+        }
         return team;
       });
     },
@@ -220,27 +234,36 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
 
     async removeTeam(teamId) {
       known(teamId);
-      found((await db.query("DELETE FROM directory.teams WHERE id = $1 RETURNING id", [teamId])).rows);
+      await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ organization_id: string }>(
+          "DELETE FROM directory.teams t USING directory.departments d WHERE t.id = $1 AND d.id = t.department_id RETURNING d.organization_id",
+          [teamId],
+        );
+        found(rows);
+        // Its organization goes with its last team (its departments and admins with it).
+        await tx.query(
+          "DELETE FROM directory.organizations o WHERE o.id = $1 AND NOT EXISTS (SELECT 1 FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE d.organization_id = o.id)",
+          [rows[0]!.organization_id],
+        );
+      });
     },
 
     async teamsOf(userId) {
       known(userId);
-      const { rows } = await db.query<{ id: string; name: string; created_at: Date; role: TeamRole }>(
-        "SELECT t.id, t.name, t.created_at, m.role FROM directory.members m JOIN directory.teams t ON t.id = m.team_id WHERE m.user_id = $1 ORDER BY t.created_at, t.id",
+      const { rows } = await db.query<TeamRow & { role: TeamRole }>(
+        `${TEAM_SELECT.replace("SELECT", "SELECT m.role,")} JOIN directory.members m ON m.team_id = t.id WHERE m.user_id = $1 ORDER BY t.created_at, t.id`,
         [userId],
       );
-      return rows.map((row) => ({ id: row.id, name: row.name, createdAt: iso(row.created_at), role: row.role }));
+      return rows.map((row) => ({ ...teamOf(row), role: row.role }));
     },
 
     async findTeam(teamId) {
       if (!UUID.test(teamId)) return undefined;
-      const { rows } = await db.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM directory.teams WHERE id = $1", [teamId]);
-      return rows[0] && { id: rows[0].id, name: rows[0].name, createdAt: iso(rows[0].created_at) };
+      return (await db.query<TeamRow>(`${TEAM_SELECT} WHERE t.id = $1`, [teamId])).rows.map(teamOf)[0];
     },
 
     async allTeams() {
-      const { rows } = await db.query<{ id: string; name: string; created_at: Date }>("SELECT id, name, created_at FROM directory.teams ORDER BY created_at, id");
-      return rows.map((row) => ({ id: row.id, name: row.name, createdAt: iso(row.created_at) }));
+      return (await db.query<TeamRow>(`${TEAM_SELECT} ORDER BY t.created_at, t.id`)).rows.map(teamOf);
     },
 
     async members(teamId) {
