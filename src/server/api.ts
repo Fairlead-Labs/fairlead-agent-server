@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
-import { DEFAULT_LIMITS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type RunLimits } from "../agents.js";
+import { DEFAULT_LIMITS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type OrganizationProfileStore, type RunLimits } from "../agents.js";
 import { CONNECTION_NAME, type AgentCredential, type Connection, type ConnectionStore, type OAuthGrant } from "../connections.js";
 import { isAgentDescription, isAgentName, type Directory, type DirectoryUser } from "../directory/index.js";
 import { isSecureUrl } from "../google.js";
@@ -28,8 +28,9 @@ import { managedGuard, type ManagedKind } from "./managed.js";
 /**
  * The server's API (requirement 0004, *Managing the server*, *Sessions*,
  * *Work intake*): every call a signed-in user's, judged by their own role in
- * the space it names: a team's admins manage its team agents, profiles and
- * connections (every member reads the team's profiles); a personal agent
+ * the space it names: a team's admins manage its team agents and
+ * connections; an organization's admins its model profiles, which its
+ * departments' admins and its teams' members read; a personal agent
  * is its owner's alone; every member reads the team's sessions, starts work and
  * answers the questions of sessions they own; under the session setting
  * `personalSessions: owner` a personal agent's sessions are its owner's
@@ -271,7 +272,7 @@ const agentView = (a: Agent) => ({
 
 /** An instance model as a team sees it: never its key's name or the installation's project. */
 const instanceModelView = ({ keyName: _key, project: _project, retiredAt: _retired, version: _version, ...rest }: InstanceModel) => rest;
-const profileView = ({ apiKey, teamId: _team, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
+const profileView = ({ apiKey, organizationId: _organization, ...rest }: Profile) => ({ ...rest, hasApiKey: apiKey !== null });
 const connectionView = ({ teamId: _team, oauthClient, ...rest }: Connection) => ({ ...rest, oauthClientId: oauthClient?.clientId ?? null });
 const credentialView = (c: AgentCredential, name: string | undefined) => ({ connectionId: c.connectionId, connection: name ?? null, kind: c.kind, state: c.state, scope: c.scope, updatedAt: c.updatedAt });
 /** A team's holds (ADR 0010, rule 6): held while either is set, since the earlier of those set; each apart. */
@@ -799,27 +800,35 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.body(null, 204);
   });
 
-  // ---- profiles: the team's, kept by its admins
+  // ---- profiles: the organization's, kept by its admins and read by its teams (requirement 0004, *Model profiles*)
 
   app.get("/teams/:teamId/profiles", async (c) => {
     const role = await roleIn(c);
     if (!role) return notFound(c, "Team not found");
-    // Every member's, as their personal agents use them; secrets are never shown.
+    // Every member's, as their agents use them; secrets are never shown.
     return c.json({ profiles: (await agents.forTeam(teamOf(c)).listProfiles()).map(profileView) });
   });
 
-  const profileOf = async (c: Context<Env>) => {
-    const role = await roleIn(c);
-    if (!role) return { response: notFound(c, "Team not found") };
-    const profile = await agents.forTeam(teamOf(c)).findProfile(c.req.param("profileId")!);
-    if (!profile) return { response: notFound(c, "Profile not found") };
-    return role === "admin" ? { profile } : { response: forbidden(c, "Team admin required") };
+  const organizationOf = (c: Context<Env>) => c.req.param("organizationId")!;
+  /** The caller's place in the path's organization: its admins write, its departments' admins and its teams' members read; anyone else 404. */
+  const organizationRole = async (c: Context<Env>) => directory.organizationRoleOf(organizationOf(c), me(c));
+  const organizationAdmin = async (c: Context<Env>) => {
+    const role = await organizationRole(c);
+    if (!role) return { response: notFound(c, "Organization not found") };
+    return role === "admin" ? { profiles: agents.forOrganization(organizationOf(c)) } : { response: forbidden(c, "Organization admin required") };
+  };
+
+  const profileOf = async (c: Context<Env>): Promise<{ response: Response } | { response?: undefined; profile: Profile; profiles: OrganizationProfileStore }> => {
+    const admin = await organizationAdmin(c);
+    if (admin.response) return { response: admin.response };
+    const profile = await admin.profiles!.findProfile(c.req.param("profileId")!);
+    return profile ? { profile, profiles: admin.profiles! } : { response: notFound(c, "Profile not found") };
   };
 
   const apiKeyOf = async (c: Context<Env>, given: Json): Promise<SealedValue | null | undefined> => {
     if (!("apiKey" in given)) return undefined;
     check(given["apiKey"] === null || (typeof given["apiKey"] === "string" && KEY.test(given["apiKey"])));
-    return given["apiKey"] === null ? null : sealer.seal(teamOf(c), "model-key", given["apiKey"] as string);
+    return given["apiKey"] === null ? null : sealer.seal(organizationOf(c), "model-key", given["apiKey"] as string);
   };
 
   /** A profile on an instance model names a live one, whose model it shows (requirement 0006); kept as it was when the profile already named it. */
@@ -830,17 +839,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return { ...settings, model: model!.model };
   };
 
-  /** An instance model is paid from the team's credit (requirement 0006): without any, no profile turns to one. */
-  const hasCredit = async (c: Context<Env>) => (await deps.instance!.credit.forTeam(teamOf(c)).get(now())).hasCredit;
-
-  /** A team recommends at most as many profiles as the installation models. ponytail: read then written, two admins at once may pass a fourth; a count under the team's lock if that ever matters. */
-  const recommendedFull = async (c: Context<Env>) => (await agents.forTeam(teamOf(c)).listProfiles()).filter((p) => p.recommended).length >= MAX_RECOMMENDED;
+  /** An organization recommends at most as many profiles as the installation models. ponytail: read then written, two admins at once may pass a fourth; a count under a lock if that ever matters. */
+  const recommendedFull = async (profiles: OrganizationProfileStore) => (await profiles.listProfiles()).filter((p) => p.recommended).length >= MAX_RECOMMENDED;
 
   /**
-   * A recommended instance model chosen by a member (requirement 0006, RM3):
-   * the team's profile on it, made with the model's name when the team has
-   * none yet. No admin is needed: the installation recommended the model,
-   * and the profile holds nothing but its name.
+   * A recommended instance model chosen by a member of a team (requirement
+   * 0006, RM3): their organization's profile on it, made with the model's
+   * name when it has none yet, while the team has credit. No admin is
+   * needed: the installation recommended the model, and the profile holds
+   * nothing but its name.
    */
   app.post("/teams/:teamId/profiles/recommended", async (c) => {
     const role = await roleIn(c);
@@ -851,52 +858,55 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const stamp = now().toISOString();
     const model = await deps.instance?.models.find(id as string, stamp);
     if (!model || model.retiredAt !== null || !model.recommended) return notFound(c, "Instance model not found");
-    const space = agents.forTeam(teamOf(c));
-    const existing = (await space.listProfiles()).find((p) => p.provider === "instance" && p.instanceModelId === model.id);
+    const organizationId = (await directory.findTeam(teamOf(c)))!.organizationId;
+    const profiles = agents.forOrganization(organizationId);
+    const existing = (await profiles.listProfiles()).find((p) => p.provider === "instance" && p.instanceModelId === model.id);
     if (existing) return c.json(profileView(existing));
-    if (!(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
+    if (!(await deps.instance!.credit.forTeam(teamOf(c)).get(now())).hasCredit) return c.json({ error: "No model credit" }, 409);
     const none = { effort: null, cacheWindow: null, region: null, project: null, roleArn: null, endpoint: null, tenantId: null, clientId: null };
     // ponytail: two members choosing the same model at once make two profiles; both work, an admin deletes one.
-    const profile: Profile = { name: model.name, provider: "instance", model: model.model, ...none, instanceModelId: model.id, recommended: false, limits: { ...DEFAULT_LIMITS }, id: randomUUID(), teamId: teamOf(c), apiKey: null, createdAt: stamp, updatedAt: stamp, version: 1 };
-    await space.insertProfile(profile);
+    const profile: Profile = { name: model.name, provider: "instance", model: model.model, ...none, instanceModelId: model.id, recommended: false, limits: { ...DEFAULT_LIMITS }, id: randomUUID(), organizationId, apiKey: null, createdAt: stamp, updatedAt: stamp, version: 1 };
+    await profiles.insertProfile(profile);
     return c.json(profileView(profile), 201);
   });
 
-  app.post("/teams/:teamId/profiles", async (c) => {
-    const role = await roleIn(c);
-    if (!role) return notFound(c, "Team not found");
+  app.get("/organizations/:organizationId/profiles", async (c) => {
+    if (!(await organizationRole(c))) return notFound(c, "Organization not found");
+    return c.json({ profiles: (await agents.forOrganization(organizationOf(c)).listProfiles()).map(profileView) });
+  });
+
+  app.post("/organizations/:organizationId/profiles", async (c) => {
+    const admin = await organizationAdmin(c);
+    if (admin.response) return admin.response;
     const given = await body(c);
-    if (role !== "admin") return forbidden(c, "Team admin required");
     const stamp = now().toISOString();
     const settings = await withInstanceModel(profileFields(given));
-    if (settings.provider === "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
-    if (settings.recommended && (await recommendedFull(c))) return c.json({ error: RECOMMENDED_FULL }, 409);
+    if (settings.recommended && (await recommendedFull(admin.profiles!))) return c.json({ error: RECOMMENDED_FULL }, 409);
     const profile: Profile = {
       ...settings,
       id: randomUUID(),
-      teamId: teamOf(c),
+      organizationId: organizationOf(c),
       apiKey: settings.provider === "instance" ? null : ((await apiKeyOf(c, given)) ?? null),
       createdAt: stamp,
       updatedAt: stamp,
       version: 1,
     };
-    await agents.forTeam(teamOf(c)).insertProfile(profile);
+    await admin.profiles!.insertProfile(profile);
     return c.json(profileView(profile), 201);
   });
 
-  app.patch("/teams/:teamId/profiles/:profileId", async (c) => {
+  app.patch("/organizations/:organizationId/profiles/:profileId", async (c) => {
     const found = await profileOf(c);
     if (found.response) return found.response;
     const given = await body(c);
     check(Number.isInteger(given["version"]));
     const settings = await withInstanceModel(profileFields(given, found.profile), found.profile);
-    if (settings.provider === "instance" && found.profile.provider !== "instance" && !(await hasCredit(c))) return c.json({ error: "No model credit" }, 409);
-    if (settings.recommended && !found.profile.recommended && (await recommendedFull(c))) return c.json({ error: RECOMMENDED_FULL }, 409);
+    if (settings.recommended && !found.profile.recommended && (await recommendedFull(found.profiles))) return c.json({ error: RECOMMENDED_FULL }, 409);
     const apiKey = settings.provider === "instance" ? null : await apiKeyOf(c, given);
     // The key is write-only: it goes to no other address than the one it was given for.
     const moved = settings.provider !== found.profile.provider || settings.endpoint !== found.profile.endpoint;
     if (moved && settings.provider !== "instance" && found.profile.apiKey !== null && !apiKey) return c.json({ error: "A new address needs its API key" }, 400);
-    const next = await agents.forTeam(teamOf(c)).updateProfile(found.profile.id, given["version"] as number, {
+    const next = await found.profiles.updateProfile(found.profile.id, given["version"] as number, {
       ...settings,
       ...(apiKey !== undefined ? { apiKey } : {}),
       updatedAt: now().toISOString(),
@@ -904,10 +914,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return next ? c.json(profileView(next)) : c.json({ error: "Changed meanwhile" }, 409);
   });
 
-  app.delete("/teams/:teamId/profiles/:profileId", async (c) => {
+  app.delete("/organizations/:organizationId/profiles/:profileId", async (c) => {
     const found = await profileOf(c);
     if (found.response) return found.response;
-    const outcome = await agents.forTeam(teamOf(c)).deleteProfile(found.profile.id);
+    const outcome = await found.profiles.deleteProfile(found.profile.id);
     if (outcome === "coordinator") return c.json({ error: "The coordinator uses this profile: switch it off first" }, 409);
     return outcome === "in-use" ? c.json({ error: "An agent uses this profile" }, 409) : c.body(null, 204);
   });

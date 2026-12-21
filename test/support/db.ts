@@ -67,10 +67,15 @@ export function newAgent(teamId: string, overrides: Partial<Agent> = {}): Agent 
   return { effective: { limits: { ...DEFAULT_LIMITS, ...agent.limits }, maxActiveSessions: agent.maxActiveSessions ?? SESSION_SETTINGS.maxActiveSessions.default }, ...agent };
 }
 
-export function newProfile(teamId: string, overrides: Partial<Profile> = {}): Profile {
+/** The organization a directory team sits in. */
+export async function organizationOf(db: PGlite, teamId: string): Promise<string> {
+  return (await db.query<{ id: string }>("SELECT d.organization_id::text AS id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE t.id = $1", [teamId])).rows[0]!.id;
+}
+
+export function newProfile(organizationId: string, overrides: Partial<Profile> = {}): Profile {
   return {
     id: randomUUID(),
-    teamId,
+    organizationId,
     name: "Claude",
     provider: "claude-api",
     model: "claude-sonnet-5-5",

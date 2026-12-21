@@ -86,11 +86,11 @@ async function personWithEverything(admin: Person, teamId: string, teamAgentId: 
   const who = await person();
   expect((await request(admin.token, "POST", `/teams/${teamId}/members`, { userId: who.id, role: "member" })).status).toBe(204);
   const solo = (await request(who.token, "POST", "/teams", { name: "Mine" })).body.id as string;
-  const soloProfile = await request(who.token, "POST", `/teams/${solo}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
+  const soloProfile = await request(who.token, "POST", `/organizations/${await w.organizationOf(solo)}/profiles`, { name: "Mine", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
   const soloAgent = await request(who.token, "POST", `/teams/${solo}/agents`, { name: "Mine", profileId: soloProfile.body.id });
   expect((await request(who.token, "POST", `/teams/${solo}/agents/${soloAgent.body.id}/sessions`, { message: "Sort my mail." })).status).toBe(201);
   expect((await request(who.token, "PUT", `/teams/${solo}/session-settings`, { toolDetails: "team" })).status).toBe(200);
-  const profile = await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
+  const profile = await request(admin.token, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-test" });
   const agent = await request(who.token, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId: profile.body.id });
   const session = await request(who.token, "POST", `/teams/${teamId}/agents/${agent.body.id}/sessions`, { message: "Draft the minutes." });
   expect(session.status).toBe(201);
@@ -116,8 +116,9 @@ describe("deleted accounts (requirement 0003)", () => {
     expect((await request(ada.who.token, "GET", "/me")).status).toBe(401);
     expect((await request(ada.who.token, "GET", `/teams/${teamId}/agents`)).status).toBe(401);
     // Negative (DL2): a team the person alone was in is a team like any: its agents, profiles, sessions and settings stay, and so does its directory row.
-    for (const table of ["agents", "profiles", "sessions", "session_activity", "team_session_settings"])
+    for (const table of ["agents", "sessions", "session_activity", "team_session_settings"])
       expect((await rowsIn(ada.solo, `SELECT 1 FROM ${table} WHERE team_id = $1`)).length, table).toBe(1);
+    expect(await (await w.profiles(ada.solo)).listProfiles(), "its organization's profile stays").toHaveLength(1);
     expect((await w.db.query("SELECT 1 FROM directory.teams WHERE id = $1", [ada.solo])).rows).toHaveLength(1);
     expect((await w.directory.agents(ada.solo)).length, "its agent stays in the directory").toBe(1);
     // DL2: the personal agent in the team removed (the directory's mark), its session closed; the team's profile it used stays.

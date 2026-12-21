@@ -106,12 +106,13 @@
    - Outside agents reach their people through their own harnesses; the
      server keeps no stream or callback open to them.
    - Held actions are the service's ([ADR 0004](0004-open-protocols.md)).
-9. **The team's own model account.**
-   - A team's model profiles name its own API key or cloud account. An API
-     key is sealed and write-only; a cloud account is reached by federation
-     as the team's own identity, one per team, so a profile naming another
-     team's account fails there and no team's usage lands on another's
-     bill.
+9. **The organization's own model account.**
+   - An organization's model profiles, used by its teams' agents, name its
+     own API key or cloud account ([ADR 0011](0011-organization-profiles.md)).
+     An API key is sealed and write-only; a cloud account is reached by
+     federation as the running team's own identity, one per team, so a
+     profile naming another team's account fails there and no team's usage
+     lands on another's bill.
    - No token budget in the server: the provider's own spend limit is the
      money cap, and limits per run and per task bound a runaway run.
      (Amended by [ADR 0007](0007-instance-models-and-credit.md): an

@@ -1,4 +1,4 @@
-import { inTeam, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
+import { inTeam, TEAM_SETTING, withSettings, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { Effort, ModelTarget } from "./model/index.js";
 import type { Profile, ProfileSettings } from "./profiles.js";
@@ -6,10 +6,10 @@ import { SESSION_SETTINGS } from "./session-settings.js";
 
 /**
  * A space's agents and model profiles (requirements 0001 and 0004): each
- * agent lives in exactly one team and works only there. A team agent has no owner and uses the team's
- * profiles; a personal agent has its user as owner and uses the team's
- * profiles too. A profile is only ever found in its own team, so an agent
- * never names another team's. Per team, under row-level security.
+ * agent lives in exactly one team and works only there. A team agent has no owner, a personal agent has its user as
+ * owner; both use the profiles of their team's organization. A team reads its organization's profiles, which only
+ * the organization's scope writes (`forOrganization`), so an agent never names another organization's. Per team
+ * (profiles per organization), under row-level security.
  *
  * An agent's name, description, owner and removal are its row in
  * `directory.agents` (ADR 0009), read with a join and written in the same
@@ -103,18 +103,25 @@ export interface TeamAgentStore {
   /** Removed once (a run-here agent left without a profile); `none` for an unknown or another team's id. */
   removeAgent(id: string, at: string): Promise<"removed" | "none" | "coordinator">;
 
+  /** The team's organization's profiles, oldest first. */
+  listProfiles(): Promise<Profile[]>;
+  findProfile(id: string): Promise<Profile | undefined>;
+}
+
+/** An organization's profiles (requirement 0004, *Model profiles*): kept here, read by its teams. */
+export interface OrganizationProfileStore {
   listProfiles(): Promise<Profile[]>;
   findProfile(id: string): Promise<Profile | undefined>;
   insertProfile(profile: Profile): Promise<void>;
   updateProfile(id: string, version: number, changes: ProfileChanges): Promise<Profile | undefined>;
   /**
-   * `in-use` while an agent names it; `coordinator` while the space's coordinator is on with it. The coordinator off, it is
-   * left without a profile (requirement 0005).
+   * `in-use` while an agent of any of its teams names it; `coordinator` while a team's coordinator is on with it. A
+   * coordinator that is off is left without it (requirement 0005).
    */
   deleteProfile(id: string): Promise<"deleted" | "in-use" | "coordinator" | "not-found">;
 }
 
-export type AgentStore = TeamScoped<TeamAgentStore>;
+export type AgentStore = TeamScoped<TeamAgentStore> & { forOrganization(organizationId: string): OrganizationProfileStore };
 
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => (value === null || value === undefined ? null : new Date(value as string).toISOString());
@@ -134,7 +141,7 @@ const AGENT_FROM = "agents JOIN directory.agents d ON d.id = agents.id";
 const AGENT_READ = `agents.id, agents.team_id, agents.kind, d.name, d.description, d.owner_user_id::text AS owner_user_id, agents.profile_id, agents.limits, agents.playbook,
   agents.default_owner_user_ids, agents.time_zone, agents.language, agents.paused, agents.max_active_sessions, agents.created_at,
   GREATEST(agents.updated_at, d.updated_at) AS updated_at, d.removed_at, agents.version,
-  (SELECT '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE(p.doc->'limits', '{}'::jsonb) FROM profiles p WHERE p.team_id = agents.team_id AND p.id = agents.profile_id) AS profile_limits,
+  (SELECT '${JSON.stringify(DEFAULT_LIMITS)}'::jsonb || COALESCE(p.doc->'limits', '{}'::jsonb) FROM profiles p WHERE p.id = agents.profile_id) AS profile_limits,
   ${ACTIVE_SESSIONS_SQL} AS effective_max_active_sessions`;
 /**
  * The limits in force (requirement 0001, *Limits*): each the profile's, or the
@@ -149,7 +156,11 @@ export function limitsInForce(own: Partial<RunLimits>, profile: RunLimits | null
   };
   return { steps: lower("steps"), inputTokens: lower("inputTokens"), runsPerTrigger: lower("runsPerTrigger") };
 }
-const PROFILE_COLUMNS = "id, team_id, doc, api_key, created_at, updated_at, version";
+const PROFILE_COLUMNS = "id, organization_id, doc, api_key, created_at, updated_at, version";
+/** The organization of the team bound as `$1`. */
+const ORGANIZATION_OF_TEAM = "(SELECT d.organization_id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE t.id::text = $1)";
+/** The setting the profiles' policy compares `organization_id` with in an organization's scope. */
+const ORGANIZATION_SETTING = "app.organization_id";
 
 const agentOf = (row: Row): Agent => ({
   id: row["id"] as string,
@@ -180,7 +191,7 @@ const settingsOf = (profile: ProfileSettings): ProfileSettings => {
 const profileOf = (row: Row): Profile => ({
   ...settingsOf(row["doc"] as ProfileSettings),
   id: row["id"] as string,
-  teamId: row["team_id"] as string,
+  organizationId: row["organization_id"] as string,
   apiKey: (row["api_key"] as Profile["apiKey"]) ?? null,
   createdAt: iso(row["created_at"])!,
   updatedAt: iso(row["updated_at"])!,
@@ -199,10 +210,10 @@ const AGENT_FIELDS: Record<Exclude<keyof AgentChanges, "name" | "description" | 
   maxActiveSessions: ["max_active_sessions", (v) => v],
   updatedAt: ["updated_at", (v) => v],
 };
-/** A profile foreign key's violation (another team's or an unknown profile); any other is no profile's. */
-const unknownProfile = (error: unknown) => code(error) === "23503" && (error as { constraint?: unknown }).constraint === "agents_team_id_profile_id_fkey";
+/** A profile foreign key's violation (an unknown profile); any other is no profile's. */
+const unknownProfile = (error: unknown) => code(error) === "23503" && (error as { constraint?: unknown }).constraint === "agents_profile";
 
-/** A profile named by an agent that is not the space's (another team's, or not there). */
+/** A profile named by an agent that is not its organization's (another organization's, or not there). */
 export class UnknownProfileError extends Error {
   constructor() {
     super("Unknown profile");
@@ -243,7 +254,15 @@ class PostgresTeamAgents implements TeamAgentStore {
     );
   }
 
-  private insertOwnRow(tx: SqlDatabase, a: Omit<Agent, "effective" | "name" | "description" | "ownerUserId" | "removedAt">) {
+  /** A profile of another organization is refused here, as an unknown one is by its foreign key. */
+  private async profileOfTeam(tx: SqlDatabase, profileId: string | null | undefined) {
+    if (profileId === null || profileId === undefined) return;
+    const { rows } = await tx.query(`SELECT 1 FROM profiles WHERE id::text = $2 AND organization_id = ${ORGANIZATION_OF_TEAM}`, [this.teamId, profileId]);
+    if (rows.length === 0) throw new UnknownProfileError();
+  }
+
+  private async insertOwnRow(tx: SqlDatabase, a: Omit<Agent, "effective" | "name" | "description" | "ownerUserId" | "removedAt">) {
+    await this.profileOfTeam(tx, a.profileId);
     return tx.query(`INSERT INTO agents (${AGENT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`, [
       a.id,
       this.teamId,
@@ -286,6 +305,7 @@ class PostgresTeamAgents implements TeamAgentStore {
     }
     try {
       return await this.tx(async (tx) => {
+        await this.profileOfTeam(tx, changes.profileId);
         const { rows } = await tx.query(`UPDATE agents SET ${sets.join(", ")} WHERE team_id = $1 AND id = $2 AND version = $3 RETURNING id`, [this.teamId, id, version, ...values]);
         if (rows.length === 0) return undefined;
         if (changes.name !== undefined || changes.description !== undefined || changes.removedAt !== undefined)
@@ -340,13 +360,44 @@ class PostgresTeamAgents implements TeamAgentStore {
   }
 
   async listProfiles() {
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE team_id = $1 ORDER BY created_at, id`, [this.teamId]));
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE organization_id = ${ORGANIZATION_OF_TEAM} ORDER BY created_at, id`, [this.teamId]));
     return rows.map(profileOf);
   }
 
   async findProfile(id: string) {
     if (!UUID.test(id)) return undefined;
-    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE team_id = $1 AND id = $2`, [this.teamId, id]));
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE organization_id = ${ORGANIZATION_OF_TEAM} AND id = $2`, [this.teamId, id]));
+    return rows[0] && profileOf(rows[0]);
+  }
+}
+
+class PostgresOrganizationProfiles implements OrganizationProfileStore {
+  constructor(
+    private readonly db: TransactionalSqlDatabase,
+    private readonly organizationId: string,
+  ) {}
+
+  private tx<T>(work: (tx: SqlDatabase) => Promise<T>) {
+    return withSettings(this.db, { [ORGANIZATION_SETTING]: this.organizationId }, work);
+  }
+
+  /** `work` once in each team of the organization, in one transaction, the team's setting bound (its agents are under the team's row-level security). */
+  private async inEachTeam(tx: SqlDatabase, work: (teamId: string) => Promise<unknown>) {
+    const { rows } = await tx.query<{ id: string }>("SELECT t.id::text AS id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE d.organization_id = $1", [this.organizationId]);
+    for (const { id } of rows) {
+      await tx.query("SELECT set_config($1, $2, true)", [TEAM_SETTING, id]);
+      await work(id);
+    }
+  }
+
+  async listProfiles() {
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE organization_id = $1 ORDER BY created_at, id`, [this.organizationId]));
+    return rows.map(profileOf);
+  }
+
+  async findProfile(id: string) {
+    if (!UUID.test(id)) return undefined;
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE organization_id = $1 AND id = $2`, [this.organizationId, id]));
     return rows[0] && profileOf(rows[0]);
   }
 
@@ -354,7 +405,7 @@ class PostgresTeamAgents implements TeamAgentStore {
     await this.tx((tx) =>
       tx.query(`INSERT INTO profiles (${PROFILE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
         p.id,
-        this.teamId,
+        this.organizationId,
         JSON.stringify(settingsOf(p)),
         json(p.apiKey),
         p.createdAt,
@@ -367,35 +418,42 @@ class PostgresTeamAgents implements TeamAgentStore {
   async updateProfile(id: string, version: number, changes: ProfileChanges) {
     if (!UUID.test(id)) return undefined;
     return this.tx(async (tx) => {
-      const current = (await tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE team_id = $1 AND id = $2 AND version = $3 FOR UPDATE`, [this.teamId, id, version])).rows[0];
+      const current = (await tx.query<Row>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE organization_id = $1 AND id = $2 AND version = $3 FOR UPDATE`, [this.organizationId, id, version])).rows[0];
       if (!current) return undefined;
       const next = { ...profileOf(current), ...changes };
       const { rows } = await tx.query<Row>(
-        `UPDATE profiles SET doc = $3, api_key = $4, updated_at = $5, version = version + 1 WHERE team_id = $1 AND id = $2 RETURNING ${PROFILE_COLUMNS}`,
-        [this.teamId, id, JSON.stringify(settingsOf(next)), json(next.apiKey), next.updatedAt],
+        `UPDATE profiles SET doc = $3, api_key = $4, updated_at = $5, version = version + 1 WHERE organization_id = $1 AND id = $2 RETURNING ${PROFILE_COLUMNS}`,
+        [this.organizationId, id, JSON.stringify(settingsOf(next)), json(next.apiKey), next.updatedAt],
       );
       return profileOf(rows[0]!);
     });
   }
 
+  // ponytail: one statement per team of the organization; a set-based statement across teams if organizations grow large.
   async deleteProfile(id: string) {
     if (!UUID.test(id)) return "not-found" as const;
     try {
       const { rows } = await this.tx(async (tx) => {
-        await tx.query(
-          `UPDATE agents SET profile_id = NULL, updated_at = now(), version = version + 1
-            WHERE team_id = $1 AND profile_id = $2 AND kind = 'coordinator' AND NOT EXISTS (SELECT 1 FROM coordinators c WHERE c.team_id = $1 AND c.enabled)`,
-          [this.teamId, id],
+        await this.inEachTeam(tx, (teamId) =>
+          tx.query(
+            `UPDATE agents SET profile_id = NULL, updated_at = now(), version = version + 1
+              WHERE team_id = $1 AND profile_id = $2 AND kind = 'coordinator' AND NOT EXISTS (SELECT 1 FROM coordinators c WHERE c.team_id = $1 AND c.enabled)`,
+            [teamId, id],
+          ),
         );
-        return tx.query("DELETE FROM profiles WHERE team_id = $1 AND id = $2 RETURNING id", [this.teamId, id]);
+        return tx.query("DELETE FROM profiles WHERE organization_id = $1 AND id = $2 RETURNING id", [this.organizationId, id]);
       });
       return rows.length === 1 ? ("deleted" as const) : ("not-found" as const);
     } catch (error) {
       if (code(error) !== "23503") throw error;
-      const { rows } = await this.tx((tx) =>
-        tx.query("SELECT 1 FROM agents a JOIN coordinators c ON c.team_id = a.team_id AND c.agent_id = a.id WHERE a.team_id = $1 AND a.profile_id = $2 AND c.enabled", [this.teamId, id]),
+      let coordinator = false;
+      await this.tx((tx) =>
+        this.inEachTeam(tx, async (teamId) => {
+          const { rows } = await tx.query("SELECT 1 FROM agents a JOIN coordinators c ON c.team_id = a.team_id AND c.agent_id = a.id WHERE a.team_id = $1 AND a.profile_id = $2 AND c.enabled", [teamId, id]);
+          coordinator ||= rows.length > 0;
+        }),
       );
-      return rows.length > 0 ? ("coordinator" as const) : ("in-use" as const);
+      return coordinator ? ("coordinator" as const) : ("in-use" as const);
     }
   }
 }
@@ -405,5 +463,9 @@ export class PostgresAgentStore implements AgentStore {
   forTeam(teamId: string): TeamAgentStore {
     if (teamId === "") throw new Error("A team id is required");
     return new PostgresTeamAgents(this.db, teamId);
+  }
+  forOrganization(organizationId: string): OrganizationProfileStore {
+    if (organizationId === "") throw new Error("An organization id is required");
+    return new PostgresOrganizationProfiles(this.db, organizationId);
   }
 }

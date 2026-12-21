@@ -120,7 +120,7 @@ describe("a team's credit (requirement 0006)", () => {
     expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: -1 })).status).toBe(400);
   });
 
-  it("negative (CR8): the host sets no override and corrects nothing; a team admin sets no credit and adds no grant; a member sets no cap; no one reads another team's credit; without credit no profile turns to an instance model", async () => {
+  it("negative (CR8): the host sets no override and corrects nothing; a team admin sets no credit and adds no grant; a member sets no cap; no one reads another team's credit; a team without credit makes no profile on an instance model, its organization's admins do", async () => {
     const root = await person([ADMIN_ROLE]);
     const { teamId, admin, member, agentId } = await team();
     const other = await team();
@@ -151,10 +151,9 @@ describe("a team's credit (requirement 0006)", () => {
       { input: 1, cacheRead: 1, cacheWrite: 1, output: 1 },
       w.at.toISOString(),
     );
-    expect(await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Fairlead", provider: "instance", instanceModelId: model.id })).toMatchObject({ status: 409, body: { error: "No model credit" } });
-    const own = await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Own", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-own" });
-    expect((await request(admin.token, "PATCH", `/teams/${teamId}/profiles/${own.body.id}`, { version: 1, provider: "instance", instanceModelId: model.id })).status).toBe(409);
-    await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 1_000_000, reference: "charge-1" });
-    expect((await request(admin.token, "POST", `/teams/${teamId}/profiles`, { name: "Fairlead", provider: "instance", instanceModelId: model.id })).status).toBe(201);
+    await w.instanceModels.update(model.id, 1, { recommended: true }, w.at.toISOString());
+    expect(await request(admin.token, "POST", `/teams/${teamId}/profiles/recommended`, { instanceModelId: model.id })).toMatchObject({ status: 409, body: { error: "No model credit" } });
+    // The organization's profile serves teams with credit and without: each run is paid from its own team's credit.
+    expect((await request(admin.token, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Fairlead", provider: "instance", instanceModelId: model.id })).status).toBe(201);
   });
 });

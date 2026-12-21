@@ -76,7 +76,7 @@ async function team() {
   const [admin, member, outsider] = [await person(), await person(), await person()];
   const teamId = (await request(admin, "POST", "/teams", { name: "Finance" })).body.id as string;
   expect((await request(admin, "POST", `/teams/${teamId}/members`, { userId: member.id, role: "member" })).status).toBe(204);
-  const profileId = (await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
+  const profileId = (await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
   const agentId = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId })).body.id as string;
   return { teamId, admin, member, outsider, profileId, agentId };
 }
@@ -159,18 +159,18 @@ describe("the coordinator's setting (requirement 0005)", () => {
 
   it("the coordinator's profile: deleted while the coordinator is off, which is left without one; refused naming the coordinator while it is on", async () => {
     const { teamId, admin, profileId } = await team();
-    const own = (await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Coordination", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
+    const own = (await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Coordination", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey })).body.id as string;
     expect((await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true, profileId: own })).status).toBe(200);
-    expect(await request(admin, "DELETE", `/teams/${teamId}/profiles/${own}`)).toEqual({ status: 409, body: { error: "The coordinator uses this profile: switch it off first" } });
+    expect(await request(admin, "DELETE", `/organizations/${await w.organizationOf(teamId)}/profiles/${own}`)).toEqual({ status: 409, body: { error: "The coordinator uses this profile: switch it off first" } });
     expect(await w.agents.forTeam(teamId).findProfile(own)).toBeDefined();
 
     // Negative: off, on a profile an agent uses too: refused for the agent, and the coordinator keeps it.
     await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: false, profileId });
-    expect(await request(admin, "DELETE", `/teams/${teamId}/profiles/${profileId}`)).toEqual({ status: 409, body: { error: "An agent uses this profile" } });
+    expect(await request(admin, "DELETE", `/organizations/${await w.organizationOf(teamId)}/profiles/${profileId}`)).toEqual({ status: 409, body: { error: "An agent uses this profile" } });
     expect((await request(admin, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: false, profileId });
 
     await request(admin, "PUT", `/teams/${teamId}/coordinator`, { profileId: own });
-    expect((await request(admin, "DELETE", `/teams/${teamId}/profiles/${own}`)).status).toBe(204);
+    expect((await request(admin, "DELETE", `/organizations/${await w.organizationOf(teamId)}/profiles/${own}`)).status).toBe(204);
     expect((await request(admin, "GET", `/teams/${teamId}/coordinator`)).body).toMatchObject({ enabled: false, profileId: null });
     expect((await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true })).status, "on without a profile").toBe(400);
   });

@@ -789,6 +789,45 @@ const HOLD_BY = [`ALTER TABLE team_holds ADD COLUMN held_by text CHECK (held_by 
  */
 const TRIGGER_INSTRUCTION = [`ALTER TABLE triggers ADD COLUMN instruction jsonb`];
 
+/**
+ * Model profiles are the organization's (requirement 0004, *Model
+ * profiles*): each team's profiles move to its team's organization, so the
+ * teams of one organization share them; names were never unique, so two
+ * teams' profiles of one name both stay. Their API keys were sealed under
+ * the team's key and cannot be opened under the organization's: they are
+ * cleared, to be given again. Beyond three recommended profiles in an
+ * organization the later ones lose the mark. A team's agent names a profile
+ * of its organization only (the store's check); a profile goes with its
+ * organization. The organization's key sits in `team_keys` under the
+ * organization's id, so `gone_teams()` keeps a live organization's.
+ */
+const ORGANIZATION_PROFILES = [
+  `ALTER TABLE agents DROP CONSTRAINT agents_team_id_profile_id_fkey`,
+  `ALTER TABLE profiles ADD COLUMN organization_id uuid REFERENCES directory.organizations (id) ON DELETE CASCADE`,
+  `UPDATE profiles p SET organization_id = d.organization_id, api_key = NULL
+     FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id
+    WHERE t.id::text = p.team_id`,
+  `UPDATE agents SET profile_id = NULL, version = version + 1 WHERE profile_id IN (SELECT id FROM profiles WHERE organization_id IS NULL)`,
+  `DELETE FROM profiles WHERE organization_id IS NULL`,
+  `UPDATE profiles SET doc = jsonb_set(doc, '{recommended}', 'false')
+    WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY organization_id ORDER BY created_at, id) AS n FROM profiles WHERE doc->>'recommended' = 'true') r WHERE n > 3)`,
+  `DROP POLICY profiles_team ON profiles`,
+  `ALTER TABLE profiles DROP COLUMN team_id`,
+  `ALTER TABLE profiles ALTER COLUMN organization_id SET NOT NULL`,
+  `CREATE INDEX profiles_organization ON profiles (organization_id, created_at)`,
+  `ALTER TABLE agents ADD CONSTRAINT agents_profile FOREIGN KEY (profile_id) REFERENCES profiles (id)`,
+  // Read in the organization's scope or a team's of it; written in the organization's.
+  `CREATE POLICY profiles_organization ON profiles
+        USING (organization_id::text = current_setting('app.organization_id', true)
+               OR organization_id = (SELECT d.organization_id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE t.id::text = current_setting('app.team_id', true)))
+        WITH CHECK (organization_id::text = current_setting('app.organization_id', true))`,
+  `CREATE OR REPLACE FUNCTION gone_teams() RETURNS SETOF text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = ${SERVER_SCHEMA}, pg_temp AS $$
+     ${[...ANCHOR_TABLES.filter((table) => table !== "profiles"), "team_holds"].map((table) => `SELECT team_id FROM ${table}`).join(" UNION ")}
+     EXCEPT SELECT id::text FROM directory.teams
+     EXCEPT SELECT id::text FROM directory.organizations
+   $$`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -812,6 +851,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0020-host-credit", statements: HOST_CREDIT },
   { name: "0021-hold-by", statements: HOLD_BY },
   { name: "0022-trigger-instruction", statements: TRIGGER_INSTRUCTION },
+  { name: "0023-organization-profiles", statements: ORGANIZATION_PROFILES },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

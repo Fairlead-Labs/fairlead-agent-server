@@ -164,14 +164,14 @@ describe("instance models (requirement 0006)", () => {
     const root = await person([ADMIN_ROLE]);
     const { teamId, admin, member } = await team();
     const id = (await request(root, "POST", "/instance-models", sonnet())).body.id as string;
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Fairlead", provider: "instance", instanceModelId: id, effort: "medium" });
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Fairlead", provider: "instance", instanceModelId: id, effort: "medium" });
     expect(profile).toMatchObject({ status: 201, body: { provider: "instance", instanceModelId: id, model: "claude-sonnet-5-5", effort: "medium", hasApiKey: false, cacheWindow: null } });
-    expect((await request(member, "POST", `/teams/${teamId}/profiles`, { name: "Mine", provider: "instance", instanceModelId: id })).status).toBe(403);
-    const renamed = await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, name: "Ours" });
+    expect((await request(member, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Mine", provider: "instance", instanceModelId: id })).status).toBe(403);
+    const renamed = await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 1, name: "Ours" });
     expect(renamed.body).toMatchObject({ name: "Ours", instanceModelId: id });
-    const own = await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 2, provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-team-own" });
+    const own = await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 2, provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-team-own" });
     expect(own.body).toMatchObject({ provider: "claude-api", instanceModelId: null, hasApiKey: true });
-    const back = await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 3, provider: "instance", instanceModelId: id });
+    const back = await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 3, provider: "instance", instanceModelId: id });
     expect(back.body).toMatchObject({ provider: "instance", instanceModelId: id, hasApiKey: false, model: "claude-sonnet-5-5" });
   });
 
@@ -181,10 +181,10 @@ describe("instance models (requirement 0006)", () => {
     const id = (await request(root, "POST", "/instance-models", sonnet())).body.id as string;
     const base = { name: "Fairlead", provider: "instance", instanceModelId: id };
     for (const extra of [{ apiKey: "sk-x" }, { region: "eu" }, { project: "p" }, { roleArn: "arn:x" }, { endpoint: "https://x.test" }, { cacheWindow: "1h" }, { instanceModelId: randomUUID() }, { instanceModelId: undefined }])
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...base, ...extra })).status).toBe(400);
-    expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "m", instanceModelId: id })).status).toBe(400);
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { ...base, ...extra })).status).toBe(400);
+    expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Claude", provider: "claude-api", model: "m", instanceModelId: id })).status).toBe(400);
     await request(root, "POST", `/instance-models/${id}/retire`);
-    expect((await request(admin, "POST", `/teams/${teamId}/profiles`, base)).status).toBe(400);
+    expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, base)).status).toBe(400);
   });
 
   it("RM1: installation admins recommend up to three live models, shown to every user; a retired model is recommended no longer. Negative: a fourth is 409, a team admin recommends none", async () => {
@@ -215,23 +215,23 @@ describe("instance models (requirement 0006)", () => {
     const own = (name: string, extra: Record<string, unknown> = {}) => ({ name, provider: "claude-api", model: "claude-sonnet-5-5", apiKey: "sk-team-own", ...extra });
     const ids: string[] = [];
     for (const name of ["A", "B", "C"]) {
-      const made = await request(admin, "POST", `/teams/${teamId}/profiles`, own(name, { recommended: true }));
+      const made = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, own(name, { recommended: true }));
       expect(made).toMatchObject({ status: 201, body: { recommended: true } });
       ids.push(made.body.id as string);
     }
-    const plain = await request(admin, "POST", `/teams/${teamId}/profiles`, own("D"));
+    const plain = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, own("D"));
     expect(plain.body).toMatchObject({ recommended: false });
-    expect(await request(admin, "POST", `/teams/${teamId}/profiles`, own("E", { recommended: true }))).toMatchObject({ status: 409, body: { error: "Three are recommended already" } });
-    expect(await request(admin, "PATCH", `/teams/${teamId}/profiles/${plain.body.id}`, { version: 1, recommended: true })).toMatchObject({ status: 409 });
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${plain.body.id}`, { version: 1, recommended: 1 })).status).toBe(400);
-    expect((await request(member, "PATCH", `/teams/${teamId}/profiles/${plain.body.id}`, { version: 1, recommended: false })).status).toBe(403);
+    expect(await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, own("E", { recommended: true }))).toMatchObject({ status: 409, body: { error: "Three are recommended already" } });
+    expect(await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${plain.body.id}`, { version: 1, recommended: true })).toMatchObject({ status: 409 });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${plain.body.id}`, { version: 1, recommended: 1 })).status).toBe(400);
+    expect((await request(member, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${plain.body.id}`, { version: 1, recommended: false })).status).toBe(403);
     // A recommended profile renamed keeps its mark; unmarked, another takes its place.
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${ids[0]}`, { version: 1, name: "A2" })).body).toMatchObject({ recommended: true, name: "A2" });
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${ids[0]}`, { version: 2, recommended: false })).body).toMatchObject({ recommended: false });
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${plain.body.id}`, { version: 1, recommended: true })).status).toBe(200);
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${ids[0]}`, { version: 1, name: "A2" })).body).toMatchObject({ recommended: true, name: "A2" });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${ids[0]}`, { version: 2, recommended: false })).body).toMatchObject({ recommended: false });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${plain.body.id}`, { version: 1, recommended: true })).status).toBe(200);
     const listed = (await request(member, "GET", `/teams/${teamId}/profiles`)).body.profiles as { id: string; recommended: boolean }[];
     expect(listed.filter((p) => p.recommended).map((p) => p.id).sort()).toEqual([ids[1], ids[2], plain.body.id].sort());
-    expect((await request(other.admin, "POST", `/teams/${other.teamId}/profiles`, own("Theirs", { recommended: true }))).status).toBe(201);
+    expect((await request(other.admin, "POST", `/organizations/${await w.organizationOf(other.teamId)}/profiles`, own("Theirs", { recommended: true }))).status).toBe(201);
   });
 
   it("RM3: a member choosing a recommended instance model gets the team's profile on it, made once with the model's name", async () => {
@@ -245,7 +245,7 @@ describe("instance models (requirement 0006)", () => {
     expect((await request(admin, "GET", `/teams/${teamId}/profiles`)).body.profiles).toHaveLength(1);
     // A profile an admin made on the model is the one answered.
     const second = await team();
-    const theirs = await request(second.admin, "POST", `/teams/${second.teamId}/profiles`, { name: "Ours", provider: "instance", instanceModelId: id });
+    const theirs = await request(second.admin, "POST", `/organizations/${await w.organizationOf(second.teamId)}/profiles`, { name: "Ours", provider: "instance", instanceModelId: id });
     expect(await request(second.member, "POST", `/teams/${second.teamId}/profiles/recommended`, { instanceModelId: id })).toMatchObject({ status: 200, body: { id: theirs.body.id, name: "Ours" } });
     await request(root, "POST", `/instance-models/${id}/retire`);
   });

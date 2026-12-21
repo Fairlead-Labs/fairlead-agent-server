@@ -91,7 +91,7 @@ async function service(options: Parameters<typeof startFakeMcp>[0]) {
 describe("managing agents, profiles and connections (requirement 0004)", () => {
   it("AS1: a team's admins keep its agents, profiles and connections; a member reads the agents, the team's profiles and the connections; secrets are write-only", async () => {
     const { teamId, admin, member, outsider } = await team();
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ apiKey: `sk-${CANARY}` }));
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile({ apiKey: `sk-${CANARY}` }));
     expect(profile).toMatchObject({ status: 201, body: { name: "Claude", hasApiKey: true } });
     const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id, limits: { steps: 50, inputTokens: null }, timeZone: "Europe/Berlin", language: "de" });
     expect(agent).toMatchObject({ status: 201, body: { name: "Clerk", personal: false, limits: { steps: 50, inputTokens: null }, effective: { limits: { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 } }, timeZone: "Europe/Berlin", language: "de" } });
@@ -108,13 +108,13 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
     expect(quiet.status).toBe(200);
     expect(quiet.body).not.toHaveProperty("askOwners");
     expect((await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, name: "Stale" })).status).toBe(409);
-    expect((await request(admin, "DELETE", `/teams/${teamId}/profiles/${profile.body.id}`)).status).toBe(409);
+    expect((await request(admin, "DELETE", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`)).status).toBe(409);
     expect(responses.join("\n")).not.toContain(CANARY);
 
     // Negative: a member writes nothing of the team's; a non-member sees nothing.
     expect((await request(member, "POST", `/teams/${teamId}/agents`, { name: "Mine?" })).status).toBe(403);
     expect((await request(member, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 2, name: "X" })).status).toBe(403);
-    expect((await request(member, "POST", `/teams/${teamId}/profiles`, claudeProfile())).status).toBe(403);
+    expect((await request(member, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile())).status).toBe(403);
     expect((await request(member, "POST", `/teams/${teamId}/connections`, { name: "x", url: "https://x.example.test/mcp", auth: "key" })).status).toBe(403);
     expect((await request(member, "GET", `/teams/${teamId}/usage`)).status).toBe(403);
     for (const [method, path] of [
@@ -134,7 +134,7 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
   it("negative (AS1): invalid settings are 400: a limit out of range, an unknown time zone, a connection name or address that is not one, another team's profile", async () => {
     const { teamId, admin } = await team();
     const other = await team();
-    const foreign = await request(other.admin, "POST", `/teams/${other.teamId}/profiles`, claudeProfile());
+    const foreign = await request(other.admin, "POST", `/organizations/${await w.organizationOf(other.teamId)}/profiles`, claudeProfile());
     for (const body of [
       { name: "A", limits: { steps: 0 } },
       { name: "A", limits: { inputTokens: 1e12 } },
@@ -151,13 +151,13 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
       { name: "crm", url: "https://x.example.test/mcp", auth: "password" },
     ])
       expect((await request(admin, "POST", `/teams/${teamId}/connections`, body)).status, JSON.stringify(body)).toBe(400);
-    expect((await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ provider: "gemini" }))).status).toBe(400);
+    expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile({ provider: "gemini" }))).status).toBe(400);
   });
 
   it("AS24: another provider in Anthropic's Messages format is kept with its https address and key; its cache window is none", async () => {
     const { teamId, admin } = await team();
     const other = { name: "Other provider", provider: "anthropic-compatible", model: "example-model-4", endpoint: "https://models.example.net/anthropic", apiKey: `sk-${CANARY}` };
-    const made = await request(admin, "POST", `/teams/${teamId}/profiles`, other);
+    const made = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, other);
     expect(made).toMatchObject({ status: 201, body: { provider: "anthropic-compatible", model: "example-model-4", endpoint: "https://models.example.net/anthropic", cacheWindow: null, hasApiKey: true } });
     expect(JSON.stringify(made.body)).not.toContain(CANARY);
     for (const endpoint of [
@@ -169,51 +169,101 @@ describe("managing agents, profiles and connections (requirement 0004)", () => {
       "https://models.example.net/anthropic#frag",
       "models.example.net/anthropic",
     ])
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint })).status, String(endpoint)).toBe(400);
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { ...other, endpoint })).status, String(endpoint)).toBe(400);
     for (const extra of [{ region: "eu" }, { project: "p" }, { roleArn: "arn:aws:iam::1:role/r" }, { tenantId: "t", clientId: "c" }, { cacheWindow: "1h" }])
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, ...extra })).status, JSON.stringify(extra)).toBe(400);
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "http://models.example.net/anthropic" })).status).toBe(400);
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://models.example.net/anthropic/" })).body).toMatchObject({ endpoint: "https://models.example.net/anthropic", version: 2 });
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { ...other, ...extra })).status, JSON.stringify(extra)).toBe(400);
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${made.body.id}`, { version: 1, endpoint: "http://models.example.net/anthropic" })).status).toBe(400);
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${made.body.id}`, { version: 1, endpoint: "https://models.example.net/anthropic/" })).body).toMatchObject({ endpoint: "https://models.example.net/anthropic", version: 2 });
     // A pasted request address keeps only the base: `/v1/messages` is the adapter's.
-    const pasted = await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint: "https://models.example.net/anthropic/v1/messages" });
+    const pasted = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { ...other, endpoint: "https://models.example.net/anthropic/v1/messages" });
     expect(pasted.body).toMatchObject({ endpoint: "https://models.example.net/anthropic" });
   });
 
   it("negative (AS24): a stored key never goes to a new address: a provider or address changed without the key again is 400", async () => {
     const { teamId, admin } = await team();
     const other = { name: "Other provider", provider: "anthropic-compatible", model: "example-model-4", endpoint: "https://models.example.net/anthropic", apiKey: `sk-${CANARY}` };
-    const claude = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const claude = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     const turned = { version: 1, provider: "anthropic-compatible", endpoint: "https://elsewhere.example.net/anthropic", cacheWindow: null };
-    expect(await request(admin, "PATCH", `/teams/${teamId}/profiles/${claude.body.id}`, turned)).toMatchObject({ status: 400, body: { error: "A new address needs its API key" } });
-    const made = await request(admin, "POST", `/teams/${teamId}/profiles`, other);
-    expect(await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic" })).toMatchObject({
+    expect(await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${claude.body.id}`, turned)).toMatchObject({ status: 400, body: { error: "A new address needs its API key" } });
+    const made = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, other);
+    expect(await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic" })).toMatchObject({
       status: 400,
       body: { error: "A new address needs its API key" },
     });
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic", apiKey: "sk-other" })).body).toMatchObject({
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${made.body.id}`, { version: 1, endpoint: "https://elsewhere.example.net/anthropic", apiKey: "sk-other" })).body).toMatchObject({
       endpoint: "https://elsewhere.example.net/anthropic",
       version: 2,
     });
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${claude.body.id}`, { ...turned, apiKey: "sk-other" })).body).toMatchObject({ provider: "anthropic-compatible", version: 2 });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${claude.body.id}`, { ...turned, apiKey: "sk-other" })).body).toMatchObject({ provider: "anthropic-compatible", version: 2 });
   });
 
   it("negative (AS24): an address on this machine or a private network is 400, for Azure's too", async () => {
     const { teamId, admin } = await team();
     const other = { name: "Other provider", provider: "anthropic-compatible", model: "example-model-4", apiKey: "sk-x" };
     for (const host of ["localhost:8443", "x.localhost", "127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "metadata.google.internal", "printer.local"]) {
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { ...other, endpoint: `https://${host}/anthropic` })).status, host).toBe(400);
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: `https://${host}`, apiKey: "sk-x" })).status, host).toBe(400);
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { ...other, endpoint: `https://${host}/anthropic` })).status, host).toBe(400);
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: `https://${host}`, apiKey: "sk-x" })).status, host).toBe(400);
     }
-    expect((await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: "https://res.openai.azure.com", apiKey: "sk-x" })).status).toBe(201);
+    expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Azure", provider: "azure-openai", model: "gpt-6.1", endpoint: "https://res.openai.azure.com", apiKey: "sk-x" })).status).toBe(201);
   });
 
-  it("AS2: a member keeps their own personal agent on the team's profiles, which only the team's admins add, change and delete; the admins never edit the agent, but pause and remove it", async () => {
+  it("OP1: an organization's admins keep its profiles, which every team of it reads and its agents use; its departments' admins and its teams' members read them", async () => {
+    const { teamId, admin, member, outsider } = await team();
+    const organizationId = await w.organizationOf(teamId);
+    const departmentId = (await w.directory.findTeam(teamId))!.departmentId;
+    // A second team in the same department, its admin no organization admin; a department admin outside every team.
+    const [sales, deputy] = [await person(), await person()];
+    const salesId = (await w.directory.createTeam(sales.id, "Sales", { departmentId })).id;
+    await w.db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, now())", [departmentId, deputy.id]);
+    const shared = await request(admin, "POST", `/organizations/${organizationId}/profiles`, claudeProfile({ apiKey: `sk-${CANARY}` }));
+    expect(shared.status).toBe(201);
+    for (const who of [admin, member, sales, deputy]) {
+      const listed = await request(who, "GET", `/organizations/${organizationId}/profiles`);
+      expect(listed.body.profiles.map((p: { id: string }) => p.id)).toEqual([shared.body.id]);
+      expect(JSON.stringify(listed.body)).not.toContain(CANARY);
+    }
+    expect((await request(sales, "GET", `/teams/${salesId}/profiles`)).body.profiles).toEqual([expect.objectContaining({ id: shared.body.id, hasApiKey: true })]);
+    // The agents of both teams run on the one profile.
+    const first = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: shared.body.id });
+    const second = await request(sales, "POST", `/teams/${salesId}/agents`, { name: "Seller", profileId: shared.body.id });
+    expect([first.status, second.status]).toEqual([201, 201]);
+    expect((await request(admin, "DELETE", `/organizations/${organizationId}/profiles/${shared.body.id}`)).body).toEqual({ error: "An agent uses this profile" });
+
+    // Negative: a team's admin who is no organization admin, a department admin and a member change nothing; an outsider reads nothing.
+    for (const who of [sales, deputy, member]) {
+      expect(await request(who, "POST", `/organizations/${organizationId}/profiles`, claudeProfile())).toMatchObject({ status: 403, body: { error: "Organization admin required" } });
+      expect((await request(who, "PATCH", `/organizations/${organizationId}/profiles/${shared.body.id}`, { version: 1, name: "Mine" })).status).toBe(403);
+      expect((await request(who, "DELETE", `/organizations/${organizationId}/profiles/${shared.body.id}`)).status).toBe(403);
+    }
+    for (const [method, path] of [
+      ["GET", `/organizations/${organizationId}/profiles`],
+      ["POST", `/organizations/${organizationId}/profiles`],
+      ["PATCH", `/organizations/${organizationId}/profiles/${shared.body.id}`],
+      ["DELETE", `/organizations/${organizationId}/profiles/${shared.body.id}`],
+      ["GET", `/organizations/${randomUUID()}/profiles`],
+      ["GET", "/organizations/not-an-id/profiles"],
+    ] as const)
+      expect(await request(outsider, method, path, method === "GET" || method === "DELETE" ? undefined : { ...claudeProfile(), version: 1 }), `${method} ${path}`).toMatchObject({ status: 404 });
+    expect((await request(admin, "GET", `/organizations/${organizationId}/profiles`)).body.profiles).toEqual([expect.objectContaining({ name: "Claude", version: 1 })]);
+
+    // Negative: another organization's profile is never named, read, changed or deleted.
+    const other = await team();
+    const otherOrganization = await w.organizationOf(other.teamId);
+    const foreign = await request(other.admin, "POST", `/organizations/${otherOrganization}/profiles`, claudeProfile());
+    expect(await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Thief", profileId: foreign.body.id })).toMatchObject({ status: 400, body: { error: "Unknown profile" } });
+    expect(await request(admin, "PATCH", `/teams/${teamId}/agents/${first.body.id}`, { version: first.body.version, profileId: foreign.body.id })).toMatchObject({ status: 400, body: { error: "Unknown profile" } });
+    expect((await request(admin, "PATCH", `/organizations/${organizationId}/profiles/${foreign.body.id}`, { version: 1, name: "Mine" })).status).toBe(404);
+    expect((await request(admin, "DELETE", `/organizations/${organizationId}/profiles/${foreign.body.id}`)).status).toBe(404);
+    expect((await request(admin, "GET", `/organizations/${otherOrganization}/profiles`)).status).toBe(404);
+  });
+
+  it("AS2: a member keeps their own personal agent on the organization's profiles, which only the organization's admins add, change and delete; the admins never edit the agent, but pause and remove it", async () => {
     const { teamId, admin, member } = await team();
-    const teamProfile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const teamProfile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     for (const given of [claudeProfile({ name: "Mine" }), claudeProfile({ personal: true, name: "Mine" })])
-      expect(await request(member, "POST", `/teams/${teamId}/profiles`, given)).toMatchObject({ status: 403, body: { error: "Team admin required" } });
-    expect((await request(member, "PATCH", `/teams/${teamId}/profiles/${teamProfile.body.id}`, { version: 1, model: "x" })).body).toEqual({ error: "Team admin required" });
-    expect((await request(member, "DELETE", `/teams/${teamId}/profiles/${teamProfile.body.id}`)).status).toBe(403);
+      expect(await request(member, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, given)).toMatchObject({ status: 403, body: { error: "Organization admin required" } });
+    expect((await request(member, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${teamProfile.body.id}`, { version: 1, model: "x" })).body).toEqual({ error: "Organization admin required" });
+    expect((await request(member, "DELETE", `/organizations/${await w.organizationOf(teamId)}/profiles/${teamProfile.body.id}`)).status).toBe(403);
     expect((await request(member, "GET", `/teams/${teamId}/profiles`)).body.profiles.map((p: { id: string }) => p.id)).toEqual([teamProfile.body.id]);
     const agent = await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId: teamProfile.body.id });
     expect(agent).toMatchObject({ status: 201, body: { personal: true, ownerUserId: member.id, profileId: teamProfile.body.id } });
@@ -263,17 +313,17 @@ describe("an agent's cap of active sessions (requirement 0004)", () => {
 describe("limits on the model profile (requirement 0001, *Limits*)", () => {
   it("AS26: a profile holds the limits of a run, the defaults unless named; an agent's are its profile's except where it names a lower one itself, and naming none hands them back", async () => {
     const { teamId, admin, member } = await team();
-    const plain = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const plain = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     expect(plain.body.limits).toEqual({ steps: 30, inputTokens: 300_000, runsPerTrigger: 10 });
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ name: "Careful", limits: { steps: 12, inputTokens: null } }));
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile({ name: "Careful", limits: { steps: 12, inputTokens: null } }));
     expect(profile.body.limits).toEqual({ steps: 12, inputTokens: null, runsPerTrigger: 10 });
     const agent = await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id });
     expect(agent.body).toMatchObject({ limits: {}, effective: { limits: { steps: 12, inputTokens: null, runsPerTrigger: 10 } } });
     // The profile's limits changed reach the agent at its next read; a limit the change leaves out keeps its stored value.
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 40, runsPerTrigger: null } })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 40, runsPerTrigger: null } })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
     expect((await request(member, "GET", `/teams/${teamId}/agents/${agent.body.id}`)).body.effective.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
     // A change of something else keeps them.
-    expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 2, name: "Careful 2" })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
+    expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 2, name: "Careful 2" })).body.limits).toEqual({ steps: 40, inputTokens: null, runsPerTrigger: null });
     const own = await request(admin, "PATCH", `/teams/${teamId}/agents/${agent.body.id}`, { version: 1, limits: { inputTokens: 5_000, runsPerTrigger: 2 } });
     expect(own.body).toMatchObject({ limits: { inputTokens: 5_000, runsPerTrigger: 2 }, effective: { limits: { steps: 40, inputTokens: 5_000, runsPerTrigger: 2 } } });
     expect(own.body.limits).not.toHaveProperty("steps");
@@ -292,14 +342,14 @@ describe("limits on the model profile (requirement 0001, *Limits*)", () => {
   it("negative (AS26): a member changes no profile's limits (403); a limit out of range or not a number is 400 and changes nothing; another team's profile lends no limits", async () => {
     const { teamId, admin, member } = await team();
     const other = await team();
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
-    expect((await request(member, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 5 } })).status).toBe(403);
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
+    expect((await request(member, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 1, limits: { steps: 5 } })).status).toBe(403);
     for (const limits of [{ steps: 0 }, { steps: 501 }, { inputTokens: 999 }, { runsPerTrigger: 1.5 }, { steps: "30" }, "none", null]) {
-      expect((await request(admin, "PATCH", `/teams/${teamId}/profiles/${profile.body.id}`, { version: 1, limits })).status, JSON.stringify(limits)).toBe(400);
-      expect((await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile({ limits }))).status, JSON.stringify(limits)).toBe(400);
+      expect((await request(admin, "PATCH", `/organizations/${await w.organizationOf(teamId)}/profiles/${profile.body.id}`, { version: 1, limits })).status, JSON.stringify(limits)).toBe(400);
+      expect((await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile({ limits }))).status, JSON.stringify(limits)).toBe(400);
     }
     expect((await request(admin, "GET", `/teams/${teamId}/profiles`)).body.profiles).toMatchObject([{ limits: { steps: 30, inputTokens: 300_000, runsPerTrigger: 10 }, version: 1 }]);
-    const foreign = await request(other.admin, "POST", `/teams/${other.teamId}/profiles`, claudeProfile({ limits: { steps: 7 } }));
+    const foreign = await request(other.admin, "POST", `/organizations/${await w.organizationOf(other.teamId)}/profiles`, claudeProfile({ limits: { steps: 7 } }));
     expect((await request(admin, "POST", `/teams/${teamId}/agents`, { name: "A", profileId: foreign.body.id })).status).toBe(400);
   });
 });
@@ -347,7 +397,7 @@ describe("a browser on another origin (requirement 0002)", () => {
 describe("sessions through the API (requirement 0004)", () => {
   it("AS5: a member starts work, reads its progress and result, continues it; the owners change owners; an owner closes it", async () => {
     const { teamId, admin, member } = await team();
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id })).body;
     const started = await request(member, "POST", `/teams/${teamId}/agents/${agent.id}/sessions`, { message: "Book invoice 7." });
     expect(started.status).toBe(201);
@@ -372,7 +422,7 @@ describe("sessions through the API (requirement 0004)", () => {
     const { teamId, admin, member } = await team();
     const other = await person();
     await request(admin, "POST", `/teams/${teamId}/members`, { userId: other.id, role: "member" });
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id })).body;
     const { sessionId } = (await request(member, "POST", `/teams/${teamId}/agents/${agent.id}/sessions`, { message: "Go." })).body;
     w.anthropic.script(toolCall("ask_person", { question: "Which one?" }));
@@ -398,7 +448,7 @@ describe("sessions through the API (requirement 0004)", () => {
 
   it("AS9: a question names its agent and its run's priority and due date from the trigger; the whole team sees a session without owners", async () => {
     const { teamId, admin, member } = await team();
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id })).body;
     const trigger = { teamId, agentId: agent.id, event: "task.assigned", reference: `task-${randomUUID()}`, priority: "high", dueOn: "2026-12-01" };
     const { sessionId } = (await request(HOST_TOKEN, "POST", "/triggers", trigger)).body;
@@ -560,7 +610,7 @@ describe("an agent's own connections (requirement 0004)", () => {
 
   async function setUp(auth: "key" | "oauth", service: FakeMcp) {
     const { teamId, admin, member } = await team();
-    const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, claudeProfile());
+    const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, claudeProfile());
     const agent = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id })).body;
     const connection = (await request(admin, "POST", `/teams/${teamId}/connections`, { name: "crm", url: service.url, auth })).body;
     return { teamId, admin, member, agent, connection, base: `/teams/${teamId}/agents/${agent.id}/credentials/${connection.id}` };

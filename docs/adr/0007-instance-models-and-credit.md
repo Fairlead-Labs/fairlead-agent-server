@@ -47,11 +47,12 @@ the money is spent, not after.
    that ends, however, holds nothing, and a stopped process's reserves
    are released at the run's next claim.
 7. **Recommended models are marks, not a second catalogue.** The
-   installation marks up to three live instance models and a team up to
-   three of its profiles; a client lists them first. A member may turn a
-   recommended instance model into the team's profile without an admin,
-   because the installation chose the model and the team's credit bounds
-   what it costs; every other profile stays the admins'.
+   installation marks up to three live instance models and an
+   organization up to three of its profiles; a client lists them first. A
+   member may turn a recommended instance model into their organization's
+   profile without an admin, because the installation chose the model and
+   the team's credit bounds what it costs; every other profile stays the
+   organization's admins' ([ADR 0011](0011-organization-profiles.md)).
 
 ## Rejected
 

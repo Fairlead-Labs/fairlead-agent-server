@@ -58,8 +58,9 @@ describe("the ./server export (requirement 0002)", () => {
     expect(preflight.headers.get("access-control-allow-origin")).toBe(UI);
 
     const token = issuer.token({ sub: randomUUID(), aud: AUDIENCE, email: `${randomUUID()}@example.test`, email_verified: true, groups: [] });
-    const teamId = (await call("POST", "/teams", { name: "Finance" }, token)).body.id as string;
-    const profile = await call("POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: anthropic.apiKey }, token);
+    const team = (await call("POST", "/teams", { name: "Finance" }, token)).body as { id: string; organizationId: string };
+    const teamId = team.id;
+    const profile = await call("POST", `/organizations/${team.organizationId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: anthropic.apiKey }, token);
     const agent = await call("POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id }, token);
     expect(agent).toMatchObject({ status: 201, body: { maxActiveSessions: null, effective: { maxActiveSessions: 3 } } });
 
