@@ -104,6 +104,8 @@ export interface Directory {
   findTeam(teamId: string): Promise<DirectoryTeam | undefined>;
   members(teamId: string): Promise<DirectoryMember[]>;
   roleOf(teamId: string, userId: string): Promise<TeamRole | undefined>;
+  /** What the user is in the organization: its admin, an admin of one of its departments, or a member of one of its teams (the first that holds); none, unknown ids included: undefined. */
+  organizationRoleOf(organizationId: string, userId: string): Promise<"admin" | "department-admin" | "member" | undefined>;
   /** Adds a known user; one who is a member already stays as they are. */
   addMember(teamId: string, userId: string, role: TeamRole): Promise<void>;
   setRole(teamId: string, userId: string, role: TeamRole): Promise<void>;
@@ -278,6 +280,18 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
     async roleOf(teamId, userId) {
       if (!UUID.test(teamId) || !UUID.test(userId)) return undefined;
       return (await db.query<{ role: TeamRole }>("SELECT role FROM directory.members WHERE team_id = $1 AND user_id = $2", [teamId, userId])).rows[0]?.role;
+    },
+
+    async organizationRoleOf(organizationId, userId) {
+      if (!UUID.test(organizationId) || !UUID.test(userId)) return undefined;
+      const { rows } = await db.query<{ role: "admin" | "department-admin" | "member" }>(
+        `SELECT role FROM (SELECT 'admin' AS role FROM directory.organization_admins WHERE organization_id = $1 AND user_id = $2
+         UNION ALL SELECT 'department-admin' FROM directory.department_admins a JOIN directory.departments d ON d.id = a.department_id WHERE d.organization_id = $1 AND a.user_id = $2
+         UNION ALL SELECT 'member' FROM directory.members m JOIN directory.teams t ON t.id = m.team_id JOIN directory.departments d ON d.id = t.department_id WHERE d.organization_id = $1 AND m.user_id = $2) r
+         ORDER BY array_position(ARRAY['admin', 'department-admin', 'member'], role) LIMIT 1`,
+        [organizationId, userId],
+      );
+      return rows[0]?.role;
     },
 
     async addMember(teamId, userId, role) {

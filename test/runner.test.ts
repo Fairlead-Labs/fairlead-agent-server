@@ -314,7 +314,7 @@ describe("limits and runner questions (requirement 0001)", () => {
     w.hostTools.push(lookup);
     const { teamId, agent, member } = await w.team();
     const space = w.agents.forTeam(teamId);
-    await space.updateProfile(agent.profileId!, 1, { limits: { steps: 5, inputTokens: null, runsPerTrigger: 1 } });
+    await (await w.profiles(teamId)).updateProfile(agent.profileId!, 1, { limits: { steps: 5, inputTokens: null, runsPerTrigger: 1 } });
     await space.updateAgent(agent.id, agent.version, { limits: { steps: 1 } });
     const first = await w.work.receive({ teamId, agentId: agent.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: "Go." });
     w.anthropic.script(call("read_invoice", { id: "1" }), say("Summary one."));
@@ -531,12 +531,17 @@ describe("controls (requirement 0004)", () => {
     expect(await countIn(gone.teamId, "team_keys")).toBe(1);
     await w.directory.removeTeam(gone.teamId);
     expect(await w.agents.forTeam(gone.teamId).listAgents(), "its agents went with the directory's").toEqual([]);
-    expect(await countIn(gone.teamId, "profiles"), "the rest waits for the pass").toBe(1);
+    expect((await w.db.query("SELECT 1 FROM profiles")).rows, "its organization's profiles went with the organization, under no scope none read").toEqual([]);
+    expect(await countIn(gone.organizationId, "team_keys"), "the organization's key waits for the pass").toBe(1);
+    expect(await countIn(gone.teamId, "team_holds"), "the rest waits for the pass").toBe(2);
     w.advance(2 * 60 * MINUTE);
     await Promise.all(await ownScheduler().tick());
-    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_holds", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
+    for (const table of ["agents", "sessions", "runs", "usage", "coordinators", "coordination_records", "team_holds", "team_keys"]) expect(await countIn(gone.teamId, table), table).toBe(0);
+    expect(await countIn(gone.organizationId, "team_keys"), "the gone organization's key").toBe(0);
+    expect(await countIn(kept.organizationId, "team_keys"), "a live organization's key stays").toBe(1);
+    expect(await (await w.profiles(kept.teamId)).listProfiles()).toHaveLength(1);
     expect((await w.db.query("SELECT team_id FROM gone_teams() AS team_id")).rows).toEqual([]);
-    for (const table of ["agents", "profiles", "sessions", "runs", "usage", "team_holds", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
+    for (const table of ["agents", "sessions", "runs", "usage", "team_holds", "team_keys"]) expect(await countIn(kept.teamId, table), table).toBeGreaterThan(0);
     expect(await countIn(kept.teamId, "team_holds"), "both of its holds").toBe(2);
     for (const kind of ["host", "manual"] as const) await w.store.forTeam(kept.teamId).setHeld(kind, false, w.at.toISOString());
   });
@@ -715,7 +720,7 @@ describe("instance models and the cost of every call (requirement 0006)", () => 
     const model = await w.instanceModels.create(SETTINGS, PRICE, w.at.toISOString());
     const { teamId, agent, member } = await w.team();
     const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
-    await w.agents.forTeam(teamId).insertProfile(profile);
+    await (await w.profiles(teamId)).insertProfile(profile);
     const current = (await w.agents.forTeam(teamId).findAgent(agent.id))!;
     await w.agents.forTeam(teamId).updateAgent(agent.id, current.version, { profileId: profile.id });
     if (credit !== null) await w.credit.forTeam(teamId).setOverride(credit, w.at);

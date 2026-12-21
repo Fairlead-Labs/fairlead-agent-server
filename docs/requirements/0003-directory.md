@@ -143,7 +143,7 @@ Only the sign-in service's own identity is admitted: a token of
   user is never signed in again.
 - Their personal agents in teams are removed (marked in the directory,
   open sessions closed as
-  `agent-removed`, credentials deleted); the team's profiles stay; they leave every session's owners, every memory proposal's
+  `agent-removed`, credentials deleted); the organization's profiles stay; they leave every session's owners, every memory proposal's
   owners and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
   *Who acted*), naming a deleted user.
 - A team's own records stay, a team they were the only member of too: a
@@ -216,7 +216,7 @@ The reads stay.
 | OR3 | Removing a team removes its organization with its last team and keeps one holding another. Negative: a department holding a team cannot be deleted | `test/directory.test.ts` |
 | OR4 | The migration gives each existing team its own organization and department named after it, the team's admins (not its members) the organization's admins. Negative: a team's department cannot be cleared | `test/migrations.test.ts` |
 | DL1 | `POST /users/deleted` marks the user `deleted_at` (made when unknown) and clears the email; the person's tokens are refused afterwards | `test/server/account-deletion.test.ts` |
-| DL2 | The person's personal agents in teams (marked removed in the directory) and their owner marks go, the team's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
+| DL2 | The person's personal agents in teams (marked removed in the directory) and their owner marks go, the organization's profiles stay; the directory's rows stay. Negative: a team's own records stay, a team the person was alone in too; another user's records, agents, profiles and sessions are untouched | `test/server/account-deletion.test.ts` |
 | DL3 | Twice is the same: `deleted_at` keeps the first time | `test/server/account-deletion.test.ts` |
 | DL4 | Only the sign-in service's identity is admitted. Negative: the host's credential, a person's token, a token for another audience or subject, a forged token or none is 401 and marks nobody; a body without an issuer and a subject is 400; one of the three settings alone stops the start | `test/server/account-deletion.test.ts`, `test/server/startup-config.test.ts` |
 | DL5 | A team's `retention_days` is the transcripts' cutoff; a team without one keeps 30 days. Negative: a value out of range is refused | `test/runner.test.ts` (AS10) |

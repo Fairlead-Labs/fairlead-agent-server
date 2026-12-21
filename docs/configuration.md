@@ -157,13 +157,14 @@ point wires them, from options instead of the environment.
 
 ## A first run with a Claude API key
 
-No model key goes into the configuration: model keys belong to a team and
-are stored sealed. With the server running and signed in as a user:
+No model key goes into the configuration: model keys belong to an
+organization and are stored sealed. With the server running and signed in as a user:
 
 1. `POST /teams` with a name (an installation admin, or anyone with
    `TEAM_CREATION=users`). A person working alone has a team with one
-   member.
-2. `POST /teams/{team}/profiles` with `{ "name": "Claude", "provider":
+   member; the team sits in its own organization (its `organizationId`),
+   whose admin its creator is.
+2. `POST /organizations/{organization}/profiles` with `{ "name": "Claude", "provider":
    "claude-api", "model": "claude-sonnet-5-5", "apiKey": "…" }`. The key
    is sealed and write-only from then on.
 3. `POST /teams/{team}/agents` with a `name` and that `profileId`.

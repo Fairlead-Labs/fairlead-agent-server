@@ -4,9 +4,10 @@ import type { Effort, ModelTarget } from "./model/index.js";
 
 /**
  * Model profiles (requirement 0001, *Model profiles*; requirement 0004):
- * the records and the model target they name. A profile names
- * where the model runs; an API key is sealed under the team key
- * and never shown again, a cloud route names no credential at all (the
+ * the records and the model target they name. A profile is its
+ * organization's, used by the agents of every team in it; it names where
+ * the model runs; an API key is sealed under the organization's key and
+ * never shown again, a cloud route names no credential at all (the running
  * team's own identity reaches it, `TeamIdentity`).
  */
 
@@ -38,7 +39,7 @@ export interface ProfileSettings {
   clientId: string | null;
   /** Provider `instance`: the instance model; null otherwise. */
   instanceModelId: string | null;
-  /** One of at most three profiles the team's admins recommend to its members. */
+  /** One of at most three profiles the organization's admins recommend to its teams' members. */
   recommended: boolean;
   /** The limits of a run on this model (requirement 0001, *Limits*), unless the agent names its own. */
   limits: RunLimits;
@@ -46,8 +47,8 @@ export interface ProfileSettings {
 
 export interface Profile extends ProfileSettings {
   id: string;
-  teamId: string;
-  /** Sealed under the team key (`model-key`); null on a federated route. */
+  organizationId: string;
+  /** Sealed under the organization's key (`model-key`, the key store's entry under the organization's id); null on a federated route. */
   apiKey: SealedValue | null;
   createdAt: string;
   updatedAt: string;

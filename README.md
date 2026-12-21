@@ -96,6 +96,7 @@ Decisions:
 - [ADR 0008 A session's history, built at read time, and session settings](docs/adr/0008-session-history-and-settings.md)
 - [ADR 0009 Agents in the shared directory, written by this server](docs/adr/0009-agents-in-the-directory.md) (proposed)
 - [ADR 0010 What a host manages, people no longer change here](docs/adr/0010-what-a-host-manages.md) (proposed)
+- [ADR 0011 Model profiles are the organization's](docs/adr/0011-organization-profiles.md) (proposed)
 
 Also: [configuration](docs/configuration.md) and the
 [behaviour evaluation](docs/eval.md).

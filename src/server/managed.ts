@@ -72,10 +72,10 @@ export const CHANGING_ROUTES: Readonly<Record<string, Entry>> = {
   "POST /teams/:teamId/agents/:agentId/credentials/:connectionId/oauth": "connections",
 
   // People's alone: model profiles, memory, session settings, credit, instance models.
-  "POST /teams/:teamId/profiles": null,
+  "POST /organizations/:organizationId/profiles": null,
   "POST /teams/:teamId/profiles/recommended": null,
-  "PATCH /teams/:teamId/profiles/:profileId": null,
-  "DELETE /teams/:teamId/profiles/:profileId": null,
+  "PATCH /organizations/:organizationId/profiles/:profileId": null,
+  "DELETE /organizations/:organizationId/profiles/:profileId": null,
   "DELETE /teams/:teamId/memory/:entryId": null,
   "POST /teams/:teamId/memory/proposals/:proposalId/apply": null,
   "PUT /session-settings": null,

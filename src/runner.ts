@@ -199,7 +199,7 @@ export function createRunner(deps: RunnerDependencies) {
   const playbooks: Record<PlaybookLanguage, Playbook[]> = { en: loadPlaybooks("en"), de: loadPlaybooks("de") };
   const clientFor = deps.client ?? ((choice: ModelChoice, context: ClientContext) => createModelClient(choice.target, context));
 
-  /** The agent's model: its profile (its team's, by the store's scope), its API key opened; for an instance model `retired` when no longer offered, `unavailable` when the installation lacks its key or identity. */
+  /** The agent's model: its profile (its team's organization's, by the store's scope), its API key opened under the organization's key; for an instance model `retired` when no longer offered, `unavailable` when the installation lacks its key or identity. */
   async function modelOf(teamId: string, agent: Agent): Promise<ModelChoice | "retired" | "unavailable" | undefined> {
     if (agent.profileId === null) return undefined;
     const profile = await deps.agents.forTeam(teamId).findProfile(agent.profileId);
@@ -212,7 +212,7 @@ export function createRunner(deps: RunnerDependencies) {
       if (!target) return "unavailable";
       return { target, instanceModelId: model.id, ...(effort ? { effort } : {}), ...(model.cacheWindow ? { cacheTtl: model.cacheWindow } : {}) };
     }
-    const apiKey = profile.apiKey === null ? undefined : await deps.sealer.open(teamId, "model-key", profile.apiKey);
+    const apiKey = profile.apiKey === null ? undefined : await deps.sealer.open(profile.organizationId, "model-key", profile.apiKey);
     const target = modelTargetOf(profile, apiKey);
     if (!target) return undefined;
     return { target, ...(profile.effort ? { effort: profile.effort } : {}), ...(profile.cacheWindow ? { cacheTtl: profile.cacheWindow } : {}) };

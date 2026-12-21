@@ -360,6 +360,49 @@ describe("migrations (requirement 0002)", () => {
     await db.close();
   });
 
+  it("OP3: profiles move to their team's organization, shared by its teams: their API keys cleared, a fourth recommended unmarked, an agent's choice kept; a team the directory lacks loses its profiles", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0023"), SERVER_SCHEMA);
+    const s = SERVER_SCHEMA;
+    const [a, b, c, gone] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Finance', now()), ($2, 'Legal', now())", [a, c]);
+    const place = async (team: string) => (await db.query<{ department_id: string; organization_id: string }>("SELECT t.department_id, d.organization_id FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id WHERE t.id = $1", [team])).rows[0]!;
+    await db.query("INSERT INTO directory.teams (id, name, created_at, department_id) VALUES ($1, 'Sales', now(), $2)", [b, (await place(a)).department_id]);
+    const profile = (id: string, team: string, at: string, recommended: boolean, key: boolean) =>
+      db.query(`INSERT INTO ${s}.profiles (id, team_id, doc, api_key, created_at, updated_at, version) VALUES ($1, $2, $3, $4, $5, $5, 1)`, [
+        id, team, JSON.stringify({ name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", recommended }), key ? JSON.stringify({ keyId: "k", sealed: "x" }) : null, at,
+      ]);
+    const ids = Array.from({ length: 6 }, () => randomUUID());
+    await profile(ids[0]!, a, "2026-12-01T09:00:00Z", true, true);
+    for (const [i, at] of ["2026-12-02T09:00:00Z", "2026-12-03T09:00:00Z", "2026-12-04T09:00:00Z"].entries()) await profile(ids[i + 1]!, b, at, true, false);
+    await profile(ids[4]!, c, "2026-12-05T09:00:00Z", true, true);
+    await profile(ids[5]!, gone, "2026-12-06T09:00:00Z", false, false);
+    const agent = randomUUID();
+    await db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'Clerk', now(), now())", [agent, a]);
+    await db.query(`INSERT INTO ${s}.agents (id, team_id, kind, profile_id, limits, created_at, updated_at, version) VALUES ($1, $2, 'agent', $3, '{}', now(), now(), 1)`, [agent, a, ids[0]]);
+    expect(await migrateDatabase(db)).toEqual(MIGRATIONS.filter((m) => m.name >= "0023").map((m) => m.name));
+    const rows = (await db.query<{ id: string; organization_id: string; recommended: string; api_key: unknown }>(`SELECT id, organization_id, doc->>'recommended' AS recommended, api_key FROM ${s}.profiles ORDER BY created_at`)).rows;
+    const [shared, other] = [(await place(a)).organization_id, (await place(c)).organization_id];
+    expect(rows).toEqual([
+      { id: ids[0], organization_id: shared, recommended: "true", api_key: null },
+      { id: ids[1], organization_id: shared, recommended: "true", api_key: null },
+      { id: ids[2], organization_id: shared, recommended: "true", api_key: null },
+      { id: ids[3], organization_id: shared, recommended: "false", api_key: null },
+      { id: ids[4], organization_id: other, recommended: "true", api_key: null },
+    ]);
+    expect((await db.query(`SELECT profile_id FROM ${s}.agents WHERE id = $1`, [agent])).rows).toEqual([{ profile_id: ids[0] }]);
+    // Negative: an unknown profile is refused by its key; a profile goes with its organization.
+    await expect(db.query(`UPDATE ${s}.agents SET profile_id = $2 WHERE id = $1`, [agent, randomUUID()])).rejects.toMatchObject({ code: "23503" });
+    await db.query(`INSERT INTO ${s}.team_keys (team_id, key_id, wrapped, kms_version, created_at) VALUES ($1, 'k', 'w', 'local', now())`, [other]);
+    expect((await db.query(`SELECT team_id FROM ${s}.gone_teams() AS team_id`)).rows, "a live organization's key is no gone team's").toEqual([]);
+    await db.query("DELETE FROM directory.teams WHERE id = $1", [c]);
+    await db.query("DELETE FROM directory.organizations WHERE id = $1", [other]);
+    expect((await db.query(`SELECT id FROM ${s}.profiles WHERE organization_id = $1`, [other])).rows).toEqual([]);
+    expect((await db.query(`SELECT team_id FROM ${s}.gone_teams() AS team_id`)).rows, "a gone organization's key is purged").toEqual([{ team_id: other }]);
+    await db.close();
+  });
+
   it("HM14: a manual hold may name who set it, the host's never; a hold from before names no one", async () => {
     const db = new PGlite();
     await migrateDirectory(db);

@@ -22,7 +22,7 @@ describe("the coordinator's credit (requirement 0005)", () => {
     const model = await w.instanceModels.create(SETTINGS, PRICE, w.at.toISOString());
     const { teamId, agent } = await w.team({ name: "Clerk" });
     const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
-    await w.agents.forTeam(teamId).insertProfile(profile);
+    await (await w.profiles(teamId)).insertProfile(profile);
     await w.credit.forTeam(teamId).setOverride(100_000_000, w.at);
     const { agentId: coordinatorId } = await w.coordination.configure(teamId, { enabled: true, profileId: profile.id });
 

@@ -1427,7 +1427,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     const model = await w.instanceModels.create({ name: "Claude Sonnet", provider: "claude-api", model: MODEL, keyName: "anthropic", region: null, project: null, effort: null, cacheWindow: "5m" }, { input: 2_760_000, cacheRead: 276_000, cacheWrite: 3_450_000, output: 13_800_000 }, w.at.toISOString());
     const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
     const team = w.agents.forTeam(teamId);
-    await team.insertProfile(profile);
+    await (await w.profiles(teamId)).insertProfile(profile);
     await team.updateAgent(agent.id, (await team.findAgent(agent.id))!.version, { profileId: profile.id });
     const sessionId = await closedWithSummary(teamId, agent.id);
     // No credit this month: each tick's attempt makes no call and gives its attempt back.
@@ -1461,7 +1461,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     const model = await w.instanceModels.create({ name: "Claude Sonnet", provider: "claude-api", model: MODEL, keyName: "anthropic", region: null, project: null, effort: null, cacheWindow: "5m" }, { input: 2_760_000, cacheRead: 276_000, cacheWrite: 3_450_000, output: 13_800_000 }, w.at.toISOString());
     const profile = newProfile(teamId, { name: "Fairlead", provider: "instance", model: MODEL, instanceModelId: model.id });
     const team = w.agents.forTeam(teamId);
-    await team.insertProfile(profile);
+    await (await w.profiles(teamId)).insertProfile(profile);
     await team.updateAgent(agent.id, (await team.findAgent(agent.id))!.version, { profileId: profile.id });
     await w.credit.forTeam(teamId).setOverride(100_000_000, w.at);
     const sessionId = await closedWithSummary(teamId, agent.id);

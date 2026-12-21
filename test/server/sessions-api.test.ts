@@ -85,7 +85,7 @@ async function team() {
   const [admin, member, other, outsider] = [await person(), await person(), await person(), await person()];
   const teamId = (await request(admin, "POST", "/teams", { name: "Finance" })).body.id as string;
   for (const who of [member, other]) expect((await request(admin, "POST", `/teams/${teamId}/members`, { userId: who.id, role: "member" })).status).toBe(204);
-  const profile = await request(admin, "POST", `/teams/${teamId}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey });
+  const profile = await request(admin, "POST", `/organizations/${await w.organizationOf(teamId)}/profiles`, { name: "Claude", provider: "claude-api", model: "claude-sonnet-5-5", apiKey: w.anthropic.apiKey });
   const agentId = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Clerk", profileId: profile.body.id })).body.id as string;
   return { teamId, admin, member, other, outsider, agentId, profileId: profile.body.id as string };
 }

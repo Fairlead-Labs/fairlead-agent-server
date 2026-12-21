@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_SESSION_SETTINGS, dueRuns, newRun, PostgresAgentStore, PostgresConnectionStore, PostgresCreditStore, PostgresRunStore, PostgresSessionSettingsStore, type Run, type Session } from "../src/index.js";
 import { inTeam } from "../src/db/sql-database.js";
-import { database, directoryTeam, directoryUser, newAgent, newProfile, T0 } from "./support/db.js";
+import { database, directoryTeam, directoryUser, newAgent, newProfile, organizationOf, T0 } from "./support/db.js";
 
 /**
  * The stores on real Postgres semantics (PGlite), as a role row-level
@@ -422,8 +422,9 @@ describe("the agents store (requirement 0004)", () => {
   it("AS1: agents and profiles inserted, listed, changed by compare-and-set; a removed agent is found but not listed; a named profile is not deleted", async () => {
     const teamId = await directoryTeam(db);
     const team = agents.forTeam(teamId);
-    const profile = newProfile(teamId, { apiKey: sealed });
-    await team.insertProfile(profile);
+    const organization = agents.forOrganization(await organizationOf(db, teamId));
+    const profile = newProfile(await organizationOf(db, teamId), { apiKey: sealed });
+    await organization.insertProfile(profile);
     const agent = newAgent(teamId, { profileId: profile.id, ownerUserId: await directoryUser(db) });
     await team.insertAgent(agent);
     expect(await team.findAgent(agent.id)).toEqual(agent);
@@ -431,26 +432,53 @@ describe("the agents store (requirement 0004)", () => {
     const paused = await team.updateAgent(agent.id, 1, { paused: true, limits: { steps: null, inputTokens: 5_000, runsPerTrigger: 2 } });
     expect(paused).toMatchObject({ paused: true, version: 2, limits: { steps: null } });
     expect(await team.updateAgent(agent.id, 1, { paused: false })).toBeUndefined();
-    expect(await team.deleteProfile(profile.id)).toBe("in-use");
+    expect(await organization.deleteProfile(profile.id)).toBe("in-use");
     await team.updateAgent(agent.id, 2, { removedAt: T0, profileId: null });
     expect(await team.listAgents()).toEqual([]);
     expect((await team.findAgent(agent.id))?.removedAt).toBe(T0);
-    expect(await team.deleteProfile(profile.id)).toBe("deleted");
-    expect(await team.deleteProfile(profile.id)).toBe("not-found");
+    expect(await organization.deleteProfile(profile.id)).toBe("deleted");
+    expect(await organization.deleteProfile(profile.id)).toBe("not-found");
   });
 
-  it("negative (AS1): an agent never names another team's profile; another team's agents and profiles are never found, changed or deleted", async () => {
+  it("negative (AS1): an agent never names another organization's profile; another team's agents and another organization's profiles are never found, changed or deleted", async () => {
     const [a, b] = [await directoryTeam(db), await directoryTeam(db)];
-    const profile = newProfile(a);
-    await agents.forTeam(a).insertProfile(profile);
+    const [orgA, orgB] = [await organizationOf(db, a), await organizationOf(db, b)];
+    const profile = newProfile(orgA);
+    await agents.forOrganization(orgA).insertProfile(profile);
     const agent = newAgent(a);
     await agents.forTeam(a).insertAgent(agent);
     await expect(agents.forTeam(b).insertAgent(newAgent(b, { profileId: profile.id }))).rejects.toMatchObject({ name: "UnknownProfileError" });
+    const own = newAgent(b);
+    await agents.forTeam(b).insertAgent(own);
+    await expect(agents.forTeam(b).updateAgent(own.id, 1, { profileId: profile.id })).rejects.toMatchObject({ name: "UnknownProfileError" });
     expect(await agents.forTeam(b).findAgent(agent.id)).toBeUndefined();
     expect(await agents.forTeam(b).findProfile(profile.id)).toBeUndefined();
+    expect(await agents.forOrganization(orgB).findProfile(profile.id)).toBeUndefined();
+    expect(await agents.forOrganization(orgB).updateProfile(profile.id, 1, { name: "Mine" })).toBeUndefined();
     expect(await agents.forTeam(b).updateAgent(agent.id, 1, { paused: true })).toBeUndefined();
-    expect(await agents.forTeam(b).deleteProfile(profile.id)).toBe("not-found");
+    expect(await agents.forOrganization(orgB).deleteProfile(profile.id)).toBe("not-found");
+    await expect(agents.forOrganization(orgB).insertProfile(newProfile(orgB, { id: profile.id }))).rejects.toThrow();
     expect((await db.query("SELECT id FROM agents")).rows).toEqual([]);
+    expect((await db.query("SELECT id FROM profiles")).rows, "row-level security: no scope bound, nothing read").toEqual([]);
+  });
+
+  it("OP2: the teams of one organization share its profiles: an agent of each runs on the same one, and its deletion waits for both", async () => {
+    const a = await directoryTeam(db);
+    const organizationId = await organizationOf(db, a);
+    const departmentId = (await db.query<{ id: string }>("SELECT department_id::text AS id FROM directory.teams WHERE id = $1", [a])).rows[0]!.id;
+    const b = randomUUID();
+    await db.query("INSERT INTO directory.teams (id, name, created_at, department_id) VALUES ($1, 'Sales', now(), $2)", [b, departmentId]);
+    const profile = newProfile(organizationId);
+    await agents.forOrganization(organizationId).insertProfile(profile);
+    expect((await agents.forTeam(b).listProfiles()).map((p) => p.id)).toEqual([profile.id]);
+    const [first, second] = [newAgent(a, { profileId: profile.id }), newAgent(b, { profileId: profile.id })];
+    await agents.forTeam(a).insertAgent(first);
+    await agents.forTeam(b).insertAgent(second);
+    expect((await agents.forTeam(b).findAgent(second.id))?.effective.limits).toEqual(profile.limits);
+    await agents.forTeam(a).updateAgent(first.id, 1, { profileId: null });
+    expect(await agents.forOrganization(organizationId).deleteProfile(profile.id), "the other team's agent still names it").toBe("in-use");
+    await agents.forTeam(b).updateAgent(second.id, 1, { profileId: null });
+    expect(await agents.forOrganization(organizationId).deleteProfile(profile.id)).toBe("deleted");
   });
 });
 

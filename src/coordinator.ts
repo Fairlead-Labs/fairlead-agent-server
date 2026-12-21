@@ -1113,7 +1113,7 @@ export function createCoordination(deps: CoordinationDependencies) {
     recordView,
 
     /**
-     * The space's admins' setting (CO1): on with one of the space's profiles,
+     * The space's admins' setting (CO1): on with one of its organization's profiles,
      * the run cap, off. Made at its first setting, one per space. Switched
      * off, what waits on it is declined and its run stopped.
      */

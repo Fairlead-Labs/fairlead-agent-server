@@ -11,6 +11,7 @@ import {
   PostgresConnectionStore,
   PostgresRunStore,
   type Agent,
+  type OrganizationProfileStore,
   type Notifier,
   type RunTool,
   type TeamIdentity,
@@ -93,7 +94,11 @@ export interface World {
   logs: string[];
   scheduler: ReturnType<typeof createScheduler>;
   /** A team with an admin, a member and an agent on a Claude profile. */
-  team(overrides?: Partial<Agent>): Promise<{ teamId: string; admin: string; member: string; agent: Agent }>;
+  team(overrides?: Partial<Agent>): Promise<{ teamId: string; organizationId: string; admin: string; member: string; agent: Agent }>;
+  /** The profiles of the team's organization. */
+  profiles(teamId: string): Promise<OrganizationProfileStore>;
+  /** The organization a team sits in. */
+  organizationOf(teamId: string): Promise<string>;
   /** One scheduler pass, awaiting the runs it started. */
   tick(): Promise<void>;
   close(): Promise<void>;
@@ -149,12 +154,14 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
     const [admin, member] = [await sign("ada"), await sign("bob")];
     const team = await world.directory.createTeam(admin.id, "Finance");
     await world.directory.addMember(team.id, member.id, "member");
-    const profile = newProfile(team.id, { model: MODEL, apiKey: await world.sealer.seal(team.id, "model-key", world.anthropic.apiKey) });
-    await world.agents.forTeam(team.id).insertProfile(profile);
+    const profile = newProfile(team.organizationId, { model: MODEL, apiKey: await world.sealer.seal(team.organizationId, "model-key", world.anthropic.apiKey) });
+    await world.agents.forOrganization(team.organizationId).insertProfile(profile);
     const agent = newAgent(team.id, { profileId: profile.id, ...overrides });
     await world.agents.forTeam(team.id).insertAgent(agent);
-    return { teamId: team.id, admin: admin.id, member: member.id, agent };
+    return { teamId: team.id, organizationId: team.organizationId, admin: admin.id, member: member.id, agent };
   };
+  world.organizationOf = async (teamId) => (await world.directory.findTeam(teamId))!.organizationId;
+  world.profiles = async (teamId) => world.agents.forOrganization(await world.organizationOf(teamId));
   world.close = async () => {
     await world.anthropic.close();
     await world.host.close();

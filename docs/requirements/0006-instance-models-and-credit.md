@@ -62,19 +62,20 @@ accounts, which any team may pick, paid from the team's credit.
   (`recommended` on `PATCH /instance-models/:id`, an installation admin's;
   a fourth is 409 `Three are recommended already`). Every signed-in user
   sees the mark in the list. Retiring a model takes its mark.
-- **A team recommends** up to three of its own profiles (`recommended` on
-  a profile's `POST` and `PATCH`, the team's admins'; a fourth is 409 the
-  same way). Every member sees the mark. Which marks a picker shows first
-  is the client's: the installation's while the team has credit and any
-  model is recommended, else the team's.
+- **An organization recommends** up to three of its own profiles
+  (`recommended` on a profile's `POST` and `PATCH`, the organization's
+  admins'; a fourth is 409 the same way). Every member of its teams sees
+  the mark. Which marks a picker shows first is the client's: the
+  installation's while the team has credit and any model is recommended,
+  else the organization's.
 - **Choosing a recommended model.** `POST
   /teams/:teamId/profiles/recommended` with `{ instanceModelId }` answers
-  the team's profile on that model: the one it has (200), else a new one
+  the team's organization's profile on that model: the one it has (200), else a new one
   with the model's name (201). Every member may call it, since the
   installation recommended the model and the profile holds nothing but its
   name. A model that is not recommended, retired or unknown is 404
   `Instance model not found`; a team without credit is 409 `No model
-  credit`. Any other profile stays the admins' to make.
+  credit`. Any other profile stays the organization's admins' to make.
 
 ## Cost of every call
 
@@ -152,8 +153,9 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   the balance falls below the team's threshold, once until a grant; and
   `prepaid.empty` when a call is refused with grants made and the balance
   at zero or below, once until a grant.
-- **Profiles.** A team without credit cannot make or switch a profile to
-  an instance model (409 `No model credit`).
+- **Profiles.** A team without credit makes no profile on a recommended
+  instance model (409 `No model credit`); an organization's admins make
+  one whatever its teams' credit, each run paid from its own team's.
 - **The host's view.** A host on the same database reads each team's
   credit and holds in the view `agent_server.host_credit`
   ([ADR 0006](../adr/0006-the-host.md) §5), granted to its role by the
@@ -184,8 +186,8 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | IM7 | Negative: a run on a retired instance model fails `model-retired`, one whose key is no longer configured `instance-model-unavailable`, each without a model call | `test/runner.test.ts` |
 | IM8 | Every call's step records its cache-read and cache-write tokens, on a team's own account too, without a cost | `test/runner.test.ts` |
 | RM1 | Installation admins recommend up to three live instance models, the mark shown to every user; a retired model loses it. Negative: a fourth is 409, a value that is no boolean 400, a team admin recommends none | `test/server/instance-models-api.test.ts` |
-| RM2 | A team's admins recommend up to three of its profiles, the mark shown to every member. Negative: a fourth is 409, a member recommends none, another team's marks do not count | `test/server/instance-models-api.test.ts` |
-| RM3 | A member choosing a recommended instance model gets the team's profile on it, the one it has or a new one with the model's name. Negative: a model not recommended, retired or unknown is 404 and makes nothing; a team without credit 409; another team's member 404 | `test/server/instance-models-api.test.ts` |
+| RM2 | An organization's admins recommend up to three of its profiles, the mark shown to every member of its teams. Negative: a fourth is 409, a member recommends none, another organization's marks do not count | `test/server/instance-models-api.test.ts` |
+| RM3 | A member choosing a recommended instance model gets the organization's profile on it, the one it has or a new one with the model's name. Negative: a model not recommended, retired or unknown is 404 and makes nothing; a team without credit 409; another team's member 404 | `test/server/instance-models-api.test.ts` |
 | CR1 | Each call's worst case is reserved before it, then its exact cost charged and the reserve released; the month's budget is spent before the prepaid balance | `test/runner.test.ts` |
 | CR2 | Negative: a call that cannot be reserved is never made; the run waits in the queue on credit from its checkpoint, the host told once of the wait and of the pool at the threshold it spent to, never of 100 % for a refusal; a threshold reached by spending is told (CR1) | `test/runner.test.ts` |
 | CR3 | A raised budget, a grant or a new month makes a waiting run claimable at the next tick, going on from its checkpoint. Negative: a team without credit makes no call on an instance model | `test/runner.test.ts` |
