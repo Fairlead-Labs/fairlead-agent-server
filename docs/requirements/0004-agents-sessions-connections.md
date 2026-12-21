@@ -108,6 +108,9 @@
   organization's profiles, so no agent uses another organization's
   (400 `Unknown profile`); one profile is deleted only while no agent of
   any of its teams names it. A profile goes with its organization.
+  A team moved to another organization leaves the old one's profiles with
+  the move: its agents have none until one of the new organization's is
+  chosen, and its coordinator is switched off.
   (A vendor's app subscription is
   not API access; a profile needs an API address and key, or a cloud
   account of the space.) A profile may instead name one of the
@@ -518,8 +521,9 @@ is held while either is set.
 
 There is no UI. Signed-in users manage their spaces, agents, model
 profiles and connections through the API, each call judged by the caller's
-own roles: a team's admins for its team agents and connections, an
-organization's admins for its model profiles, an owner for their
+own roles: a team's admins for its team agents and connections (the
+admins of its organization and of its department among them,
+[requirement 0003](0003-directory.md), OR6), an organization's admins for its model profiles, an owner for their
 personal agent. Where the host manages some of it
 ([requirement 0002](0002-hosting-and-keys.md), *What a host manages*),
 people change the rest. There is no credential that manages every team.
@@ -568,6 +572,7 @@ the services with the fake MCP server over real HTTP.
 | AS2 | A member keeps their own personal agent on the organization's profiles; the team's admins never edit it, but pause and remove it; a personal agent whose owner left starts no run and works again once they are back; a personal agent runs on the organization's profiles; a member's own profile from before is removed from a team (its agents left without one). Negative: a member never adds, changes or deletes a profile, `personal` or not | `test/server/api.test.ts`, `test/runner.test.ts`, `test/migrations.test.ts` |
 | OP1 | An organization's admins keep its profiles, every team of it reads them and its agents use one; its departments' admins and its teams' members read them. Negative: a team's admin who is no organization admin, a department admin and a member add, change and delete none (403); an outsider, an unknown or malformed organization 404; another organization's profile is never named by an agent (400), changed or deleted | `test/server/api.test.ts` |
 | OP2 | The teams of one organization share its profiles: an agent of each runs on one, its deletion waits for both. Negative: a team never inserts or switches an agent to another organization's profile; another organization never finds, changes, deletes or takes the id of one; no scope bound reads none | `test/stores.test.ts` |
+| OP4 | A team moved to another organization's department leaves the old one's profiles in the same step: its agents name none, its enabled coordinator is off, the old profile can be deleted, and the new organization's are chosen. Negative: a move within the organization, and another team's agents, change nothing | `test/stores.test.ts` |
 | OP3 | Profiles move to their team's organization: API keys cleared, a fourth recommended unmarked, an agent's choice kept; a team the directory lacks loses its profiles. Negative: an unknown profile is refused by its key; a live organization's key is no gone team's, a gone one's is purged | `test/migrations.test.ts`, `test/runner.test.ts` |
 | AS3 | A paused agent starts no run and its working run goes back to the queue; resumed, it goes on; a stopped run is cancelled with its question withdrawn | `test/runner.test.ts` |
 | AS4 | A held call waits on the service's task, polled no faster than its interval and doubling; its outcome is the call's result; a cancelled task is said so; a task waiting on a person at the service puts the run in `input_required` until it completes | `test/runner.test.ts` |

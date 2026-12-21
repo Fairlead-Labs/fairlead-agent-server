@@ -204,6 +204,33 @@ describe("the directory (requirement 0003)", () => {
     expect((await db.query("SELECT name FROM directory.departments WHERE id = $1", [team.departmentId])).rows).toEqual([{ name: "Written" }]);
   });
 
+  it("OR5: an organization's admin stands as an admin in every team of it, a department's admin in that department's, without membership; a member keeps their role, the higher of the two holding", async () => {
+    const [ada, bob, chief, deputy] = [await user(), await user(), await user(), await user()];
+    const first = await directory.createTeam(ada.id, "First");
+    const second = await directory.createTeam(bob.id, "Second", { departmentId: first.departmentId });
+    const elsewhere = randomUUID();
+    await db.query("INSERT INTO directory.departments (id, organization_id, name, created_at) VALUES ($1, $2, 'Elsewhere', now())", [elsewhere, first.organizationId]);
+    const third = await directory.createTeam(bob.id, "Third", { departmentId: elsewhere });
+    const foreign = await directory.createTeam((await user()).id, "Foreign");
+    await db.query("INSERT INTO directory.organization_admins (organization_id, user_id, granted_at) VALUES ($1, $2, now())", [first.organizationId, chief.id]);
+    await db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, now())", [first.departmentId, deputy.id]);
+    const standings = (userId: string) => Promise.all([first, second, third, foreign].map((team) => directory.standingIn(team.id, userId)));
+    expect(await standings(chief.id)).toEqual(["admin", "admin", "admin", undefined]);
+    expect(await standings(deputy.id)).toEqual(["admin", "admin", undefined, undefined]);
+    expect(await standings(bob.id)).toEqual([undefined, "admin", "admin", undefined]);
+    expect(await directory.roleOf(first.id, chief.id), "no membership comes of it").toBeUndefined();
+    await directory.addMember(first.id, deputy.id, "member");
+    expect(await directory.standingIn(first.id, deputy.id)).toBe("admin");
+
+    // Negative: a grant taken away holds nothing at once, a member's own role stays; an id that cannot be one stands nowhere.
+    await db.query("DELETE FROM directory.department_admins WHERE user_id = $1", [deputy.id]);
+    await db.query("DELETE FROM directory.organization_admins WHERE user_id = $1", [chief.id]);
+    expect(await standings(deputy.id)).toEqual(["member", undefined, undefined, undefined]);
+    expect(await standings(chief.id)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(await directory.standingIn("nope", chief.id)).toBeUndefined();
+    expect(await directory.standingIn(first.id, "nope")).toBeUndefined();
+  });
+
   it("OR3: removing a team removes its organization with its last team, and keeps one that holds another. Negative: a department with a team cannot be deleted", async () => {
     const ada = await user();
     const alone = await directory.createTeam(ada.id, "Alone");
