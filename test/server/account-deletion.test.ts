@@ -217,8 +217,12 @@ describe("the deletion check (requirement 0003, DL6)", () => {
     expect((await deletion(cy.subject)).status).toBe(204);
     const before = await directoryRows();
 
-    // Finance alone: Legal has a second admin, Mine is Ada's alone, Audit's other member is deleted.
-    expect(await asked(ada.subject)).toEqual({ status: 200, body: { onlyAdminOf: [{ id: finance.id, name: "Finance" }] } });
+    // Finance alone of the teams: Legal has a second admin, Mine is Ada's alone, Audit's other member is deleted.
+    // Its organization with it, and Legal's: Bob is no organization admin.
+    const { status, body } = await asked(ada.subject);
+    const [team, ...organizations] = (body as { onlyAdminOf: { id: string; name: string }[] }).onlyAdminOf;
+    expect([status, team]).toEqual([200, { id: finance.id, name: "Finance" }]);
+    expect(organizations.sort((a, b) => a.name.localeCompare(b.name))).toEqual([{ id: finance.organizationId, name: "Finance" }, { id: legal.organizationId, name: "Legal" }]);
     // Negative: Bob, a plain member of Finance and Desk and an admin beside Ada in Legal; Cy, deleted though Desk's only admin; someone never seen.
     expect(await asked(bob.subject)).toEqual({ status: 200, body: { onlyAdminOf: [] } });
     expect(await asked(cy.subject)).toEqual({ status: 200, body: { onlyAdminOf: [] } });
@@ -247,7 +251,42 @@ describe("the deletion check (requirement 0003, DL6)", () => {
 
     const { status, body } = await asked(ada.subject);
     expect(status).toBe(200);
-    expect((body as { onlyAdminOf: { name: string }[] }).onlyAdminOf.map((team) => team.name).sort()).toEqual(["Closing", "Desk"]);
+    expect((body as { onlyAdminOf: { name: string }[] }).onlyAdminOf.map((team) => team.name).sort()).toEqual(["Closing", "Closing", "Desk", "Desk"]);
+  });
+
+  it("DL7: lists an organization whose only live admin the user is while somebody else is in it, by a team or a department's right; negative: with a second live admin, with nobody else, for whoever is no organization admin, and once its teams are gone or moved away", async () => {
+    const [ada, bob, cy, dee] = [await person(), await person(), await person(), await person()];
+    const organizationOf = async (name: string) => {
+      const team = await w.directory.createTeam(ada.id, name);
+      await w.directory.addMember(team.id, bob.id, "admin");
+      return team;
+    };
+    const admin = (organizationId: string, userId: string) => w.db.query("INSERT INTO directory.organization_admins (organization_id, user_id, granted_at) VALUES ($1, $2, $3)", [organizationId, userId, w.at]);
+    const names = async (subject: string) => ((await asked(subject)).body as { onlyAdminOf: { name: string }[] }).onlyAdminOf.map((one) => one.name).sort();
+    const acme = await organizationOf("Acme");
+    // Alone in it but for a department's admin, who is in no team.
+    const quiet = await w.directory.createTeam(ada.id, "Quiet");
+    await w.db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, $3)", [quiet.departmentId, dee.id, w.at]);
+    await w.directory.createTeam(ada.id, "Alone");
+    const shared = await organizationOf("Shared");
+    await admin(shared.organizationId, cy.id);
+    const gone = await organizationOf("Gone");
+    await w.db.query("UPDATE directory.teams SET gone_at = $2 WHERE id = $1", [gone.id, new Date(w.at.getTime() - 1)]);
+
+    // Its only team moved to another organization, a department's admin left behind: no team, so gone for the product too.
+    const moved = await w.directory.createTeam(ada.id, "Moved");
+    await w.db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, $3)", [moved.departmentId, dee.id, w.at]);
+    await w.db.query("UPDATE directory.teams SET department_id = $2 WHERE id = $1", [moved.id, gone.departmentId]);
+
+    // Made in the same moment, so in either order.
+    const { onlyAdminOf } = (await asked(ada.subject)).body as { onlyAdminOf: { id: string; name: string }[] };
+    expect(onlyAdminOf.sort((a, b) => a.name.localeCompare(b.name))).toEqual([{ id: acme.organizationId, name: "Acme" }, { id: quiet.organizationId, name: "Quiet" }]);
+    for (const { subject } of [bob, cy, dee]) expect(await names(subject)).toEqual([]);
+    // A second admin whose account is deleted is none.
+    expect((await deletion(cy.subject)).status).toBe(204);
+    expect(await names(ada.subject)).toEqual(["Acme", "Quiet", "Shared"]);
+    await admin(acme.organizationId, bob.id);
+    expect(await names(ada.subject)).toEqual(["Quiet", "Shared"]);
   });
 
   it("negative (DL6): the host's credential, a person's token, a token for another audience or subject, a forged one or none is 401; without the sign-in service configured it is 401 too; a body without an issuer or subject is 400", async () => {

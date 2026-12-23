@@ -104,6 +104,8 @@ describe("a team's credit (requirement 0006)", () => {
     expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-1" })).status).toBe(201);
     expect((await request(root.token, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 200_000_000, reference: "deal-1", note: "By contract" })).status).toBe(201);
     expect(await request(HOST, "GET", `/teams/${teamId}/credit`)).toMatchObject({ status: 200, body: { prepaidMicros: 300_000_000, grantMaxMicros: 100_000_000 } });
+    // The host lists them too, for a product where somebody else than the team's admins manages what was paid.
+    expect((await request(HOST, "GET", `/teams/${teamId}/credit/grants`)).body.grants.map((g: { reference: string }) => g.reference)).toEqual(["charge-1", "deal-1"]);
     // A reference already granted answers its first grant even once the cap went below it (a paid charge granted again after a downgrade).
     await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: 50_000_000 });
     expect(await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 100_000_000, reference: "charge-1" })).toMatchObject({ status: 200, body: { reference: "charge-1", amountMicros: 100_000_000 } });
@@ -115,8 +117,10 @@ describe("a team's credit (requirement 0006)", () => {
     expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: null })).body).toMatchObject({ grantMaxMicros: null });
     expect((await request(HOST, "POST", `/teams/${teamId}/credit/grants`, { amountMicros: 500_000_000, reference: "charge-2" })).status).toBe(201);
     // Negative: another credential reads nothing, an unknown team is 404, a cap below zero is 400.
-    expect((await request("not-the-host", "GET", `/teams/${teamId}/credit`)).status).toBe(401);
-    expect((await request(HOST, "GET", `/teams/${randomUUID()}/credit`)).status).toBe(404);
+    for (const path of ["credit", "credit/grants"]) {
+      expect((await request("not-the-host", "GET", `/teams/${teamId}/${path}`)).status).toBe(401);
+      expect((await request(HOST, "GET", `/teams/${randomUUID()}/${path}`)).status).toBe(404);
+    }
     expect((await request(HOST, "PUT", `/teams/${teamId}/credit`, { monthlyMicros: null, grantMaxMicros: -1 })).status).toBe(400);
   });
 

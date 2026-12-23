@@ -394,7 +394,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.body(null, 204);
   });
 
-  // The sign-in service asks, before deleting an account, which teams it is the only admin of; nothing changes.
+  // The sign-in service asks, before deleting an account, which teams and organizations it is the only admin of; nothing changes.
   app.post("/users/deletion-check", async (c) => {
     const call = await signInServiceCall(c);
     if (!call.identity) return call.response;
@@ -459,6 +459,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     for (const key of optional) if (key in given) more[key] = given[key] as number | null;
     await host.credit.setMonthly(given["monthlyMicros"] as number | null, more, now());
     return c.json(await host.credit.get(now()));
+  });
+
+  // And the prepaid grants, for whoever manages them in its product.
+  app.get("/teams/:teamId/credit/grants", async (c, next) => {
+    const host = await hostFor(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    return c.json({ grants: await host.credit.listGrants() });
   });
 
   app.post("/teams/:teamId/credit/grants", async (c, next) => {

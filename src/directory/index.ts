@@ -87,8 +87,10 @@ export interface Directory {
   markDeleted(identity: { issuer: string; subject: string }): Promise<{ userId: string }>;
   /**
    * The teams whose only admin this live account is while another member's
-   * account is live, oldest first: what keeps the account from being
-   * deleted. A team of their own, an unknown or a deleted account: none. Reads only.
+   * account is live, then the organizations whose only admin it is while
+   * anybody else live is in them, each oldest first: what keeps the account
+   * from being deleted. A team or an organization of their own, an unknown or
+   * a deleted account: none. Reads only.
    */
   onlyAdminOf(identity: { issuer: string; subject: string }): Promise<{ id: string; name: string }[]>;
   /** The team's retention in days (null: none set; the server's records then keep 30). */
@@ -207,7 +209,23 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
          ORDER BY t.created_at, t.id`,
         [issuer, subject, now()],
       );
-      return rows.map((row) => ({ id: row.id, name: row.name }));
+      // In an organization: a member of one of its live teams, or a department's admin. Without a live team it is not listed: this directory cannot tell whether the product still has it.
+      const live = "(t.gone_at IS NULL OR t.gone_at > $3)";
+      const teamsOf = "directory.teams t JOIN directory.departments d ON d.id = t.department_id";
+      const other = (table: string, where: string) => `EXISTS (SELECT 1 FROM ${table} JOIN directory.users ou ON ou.id = x.user_id WHERE ${where} AND x.user_id <> u.id AND ou.deleted_at IS NULL)`;
+      const organizations = await db.query<{ id: string; name: string }>(
+        `SELECT o.id, o.name FROM directory.users u
+         JOIN directory.organization_admins a ON a.user_id = u.id
+         JOIN directory.organizations o ON o.id = a.organization_id
+         WHERE u.issuer = $1 AND u.subject = $2 AND u.deleted_at IS NULL
+           AND NOT ${other("directory.organization_admins x", "x.organization_id = o.id")}
+           AND EXISTS (SELECT 1 FROM ${teamsOf} WHERE d.organization_id = o.id AND ${live})
+           AND (${other(`${teamsOf} JOIN directory.members x ON x.team_id = t.id`, `d.organization_id = o.id AND ${live}`)}
+             OR ${other("directory.departments d JOIN directory.department_admins x ON x.department_id = d.id", "d.organization_id = o.id")})
+         ORDER BY o.created_at, o.id`,
+        [issuer, subject, now()],
+      );
+      return [...rows, ...organizations.rows].map((row) => ({ id: row.id, name: row.name }));
     },
 
     async retentionDays(teamId) {

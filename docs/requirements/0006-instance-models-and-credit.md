@@ -115,8 +115,8 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   reference already granted is answered first, whatever the maximum is
   now). An
   installation admin also adds grants, negative ones too (a correction),
-  each with a note. The team's admins and installation admins list them in
-  the order they were made.
+  each with a note. The team's admins, installation admins and the host
+  (`GET …/credit/grants`) list them in the order they were made.
 - **Caps** per agent and per user inside the team's pool are set by the
   team's admins (`PUT` and `DELETE /teams/:teamId/credit/caps/agent/:agentId`
   or `…/user/:userId`): the agent must be live in the team, the user a
@@ -198,5 +198,5 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
 | CR8 | The host sets the month's budget and threshold and adds grants; an installation admin overrides and corrects; the team's admins set caps; every member reads it. Negative: the host sets no override and no negative grant; a team admin sets no budget and adds no grant; a member sets no cap; a cap on an agent or user outside the team is refused; no one reads another team's credit; a team without credit cannot put a profile on an instance model (409) | `test/server/credit-api.test.ts` |
 | CR9 | Negative: another team's credit, grants, caps and months are never read or changed (row-level security) | `test/stores.test.ts` |
 | CR10 | Reserves are kept per call: one released or charged leaves the run's others; a charge whose reserve is gone still charges, once; an ended run's reserve no longer counts; a call of no run keeps its reserve whatever runs end | `test/stores.test.ts` |
-| CR11 | The host reads its team's credit and sets the largest grant it may add. Negative: a new host grant above it is 400 (an installation admin's is not held to it), while a reference already granted answers its grant with 200 whatever the maximum is now; another credential reads nothing, an unknown team is 404, a maximum below zero is 400 | `test/server/credit-api.test.ts` |
+| CR11 | The host reads its team's credit and its grants, and sets the largest grant it may add. Negative: a new host grant above it is 400 (an installation admin's is not held to it), while a reference already granted answers its grant with 200 whatever the maximum is now; another credential reads nothing, an unknown team is 404, a maximum below zero is 400 | `test/server/credit-api.test.ts` |
 | CR12 | `host_credit` has a row per team with a credit row or a hold: the host's monthly budget (an override never in its place), threshold, largest grant, prepaid balance (0 without a credit row) and each hold; read across teams by a role granted only it. Negative: a team with neither has no row; the view's grant reads no table of the schema and no other view | `test/migrations.test.ts` |
