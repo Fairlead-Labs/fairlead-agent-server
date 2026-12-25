@@ -13,7 +13,7 @@ export const SESSION_SETTINGS = {
   /** Who reads a tool call's input and answer in a session's history: nobody (names only), every reader, or the agent's owner: a personal agent's owner alone, the whole team for a team agent. */
   toolDetails: { values: ["names", "team", "owners"], default: "names" },
   /** Who reads a personal agent's sessions: every member, or the agent's owner alone. */
-  personalSessions: { values: ["team", "owner"], default: "team" },
+  personalSessions: { values: ["team", "owner"], default: "owner" },
   /** Sessions an agent may work on at once, unless the agent names its own number (requirement 0004, *Active sessions*). */
   maxActiveSessions: { range: [1, 100], default: 3 },
 } as const satisfies Record<string, { values: readonly string[]; default: string } | { range: readonly [number, number]; default: number }>;

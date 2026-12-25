@@ -224,6 +224,32 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
 
 export type MemoryService = ReturnType<typeof createMemoryService>;
 
+/**
+ * Saves a statement as `judge`, a model of the team's, answers the service's
+ * question whether it is known: asked once more when the memory changed
+ * meanwhile (`stale`) or the service could not read the answer. Undefined
+ * when the service took it, whatever became of it there; else why not.
+ */
+export async function saveStatement(service: MemoryService, teamId: string, agentId: string, statement: Omit<StatementToSave, "candidates" | "answer">, judge: (question: StatementCheck["question"]) => Promise<string | undefined>): Promise<string | undefined> {
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { question, candidates } = await service.check(teamId, statement);
+      const answer = await judge(question);
+      if (answer === undefined) return "no model answered";
+      const outcome = await service.remember(teamId, agentId, { ...statement, candidates, answer }).catch((error: unknown) => {
+        // An answer the service could not read is asked for once more, as after `stale`.
+        if (error instanceof MemoryServiceError && error.reason === "Refused") return "stale" as const;
+        throw error;
+      });
+      if (outcome !== "stale") return undefined;
+    }
+  } catch (error) {
+    if (!(error instanceof MemoryServiceError)) throw error;
+    return error.name;
+  }
+  return "asked twice, no answer to use";
+}
+
 // ---- what an agent reads and says
 
 export const SERVICE_RECALL_TOOL: FunctionTool = {

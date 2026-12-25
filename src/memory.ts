@@ -130,13 +130,17 @@ export async function sourcesOfSession(runs: RunStore, teamId: string, session: 
 
 // ---- the host's source check
 
-/** May this agent read these objects? In order; any doubt is not true: false, or undefined when the check failed before answering it. */
+export type ObjectOwner = "team" | "person" | null;
+
 export interface SourceCheck {
+  /** May this agent read these objects? In order; any doubt is not true: false, or undefined when the check failed before answering it. */
   readable(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<(boolean | undefined)[]>;
+  /** Whose are these objects a personal agent read: the team's (whatever its rules of who reads them), its owner's own, or null when the host can't say. In order; undefined when the check failed. */
+  owners(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<ObjectOwner[] | undefined>;
 }
 
 /** Without a check, no host source is readable: entries holding one are not recalled. */
-export const noSourceCheck: SourceCheck = { readable: async (_team, _agent, sources) => sources.map(() => false) };
+export const noSourceCheck: SourceCheck = { readable: async (_team, _agent, sources) => sources.map(() => false), owners: async (_team, _agent, sources) => sources.map(() => null) };
 
 export const SOURCE_CHECK_BATCH = 100;
 
@@ -147,16 +151,18 @@ export const SOURCE_CHECK_BATCH = 100;
  * check. A failure, the deadline or a malformed answer ends the check: that
  * call's sources and every later one's are undefined (not answered), so an
  * entry is then not recalled, never one recalled wrongly, and the caller
- * knows to ask nothing more.
+ * knows to ask nothing more. The same with `whose: true` asks whose they
+ * are, answered `{ owners: ("team" | "person" | null)[] }`; there any failure
+ * leaves the whole question unanswered.
  */
 export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, timeoutMs = 10_000 }: { url: string; token: () => Promise<string>; fetch?: typeof fetch; timeoutMs?: number }): SourceCheck {
-  /** One call's answers; undefined when it failed. */
-  async function batch(teamId: string, agentId: string, sources: readonly HostSource[], signal: AbortSignal): Promise<boolean[] | undefined> {
+  /** One call's answers under `field`; undefined when it failed. */
+  async function batch<T>(about: { teamId: string; agentId: string; whose?: true }, field: string, isAnswer: (value: unknown) => value is T, sources: readonly HostSource[], signal: AbortSignal): Promise<T[] | undefined> {
     try {
       const response = await fetchImpl(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${await token()}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ teamId, agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })) }),
+        body: JSON.stringify({ teamId: about.teamId, agentId: about.agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })), ...(about.whose ? { whose: true } : {}) }),
         redirect: "error",
         signal,
       });
@@ -164,9 +170,8 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
         await response.body?.cancel().catch(() => {});
         return undefined;
       }
-      const answer = (await response.json()) as { readable?: unknown };
-      const readable = answer?.readable;
-      return Array.isArray(readable) && readable.length === sources.length && readable.every((r) => typeof r === "boolean") ? (readable as boolean[]) : undefined;
+      const answers = ((await response.json()) as Record<string, unknown> | null)?.[field];
+      return Array.isArray(answers) && answers.length === sources.length && answers.every(isAnswer) ? answers : undefined;
     } catch {
       return undefined;
     }
@@ -176,9 +181,19 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
       const out: (boolean | undefined)[] = sources.map(() => undefined);
       const signal = AbortSignal.timeout(timeoutMs);
       for (let i = 0; i < sources.length; i += SOURCE_CHECK_BATCH) {
-        const answers = await batch(teamId, agentId, sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
+        const answers = await batch({ teamId, agentId }, "readable", (value) => typeof value === "boolean", sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
         if (!answers) break;
         answers.forEach((readable, j) => (out[i + j] = readable));
+      }
+      return out;
+    },
+    async owners(teamId, agentId, sources) {
+      const out: ObjectOwner[] = [];
+      const signal = AbortSignal.timeout(timeoutMs);
+      for (let i = 0; i < sources.length; i += SOURCE_CHECK_BATCH) {
+        const answers = await batch({ teamId, agentId, whose: true }, "owners", (value) => value === "team" || value === "person" || value === null, sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
+        if (!answers) return undefined;
+        out.push(...answers);
       }
       return out;
     },

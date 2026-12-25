@@ -44,7 +44,8 @@ import {
 } from "./store.js";
 import { COORDINATOR_TOOL_NAMES, COORDINATOR_TOOLS, coordinatorPrompt, HAND_OVER, HAND_OVER_TOOL, type Coordination } from "./coordinator.js";
 import { hostSourcesOf, RECALL, RECALL_TOOL, recalledText, REMEMBER, sourcesOfSession, uniqueSources, type Memory, type Source } from "./memory.js";
-import { foundText, learnedOf, MemoryServiceError, REMEMBER_TOOL, SERVICE_RECALL_TOOL, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
+import type { Notes } from "./notes.js";
+import { foundText, learnedOf, REMEMBER_TOOL, saveStatement, SERVICE_RECALL_TOOL, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
 /**
@@ -79,6 +80,8 @@ export interface RunnerDependencies {
   memory?: Memory;
   /** A memory service, asked instead of `memory`; only with it a team's agents have `remember` (ADR 0012). */
   memoryService?: MemoryService;
+  /** A personal agent's notes, waiting for its owner; only with them it has `remember` (ME10). */
+  notes?: Notes;
   now?: () => Date;
   /** Characters of one tool answer the model sees (RN5). */
   answerBudget?: number;
@@ -361,8 +364,8 @@ export function createRunner(deps: RunnerDependencies) {
         this.tools = { tools: [], unavailable: [], call: none, getTask: none };
       } else {
         this.handsOver = coordinatorOn !== undefined && this.agent.ownerUserId === null;
-        // What a person tells their personal agent is theirs, and a team that keeps no transcripts keeps nothing of them here either (ME2).
-        if (this.agent.ownerUserId === null && deps.memoryService && (await deps.directory.retentionDays(this.teamId)) !== 0) this.savesAt = deps.memoryService;
+        // A team that keeps no transcripts keeps nothing of them there either (ME2).
+        if (deps.memoryService && (this.agent.ownerUserId === null || deps.notes) && (await deps.directory.retentionDays(this.teamId)) !== 0) this.savesAt = deps.memoryService;
         try {
           this.tools = await deps.tools.open(this.teamId, this.agent.id, this.run.id, [ASK_PERSON, READ_PLAYBOOK, HAND_OVER, RECALL, ...(deps.memoryService ? [REMEMBER] : []), ...COORDINATOR_TOOL_NAMES]);
         } catch (error) {
@@ -699,41 +702,36 @@ export function createRunner(deps: RunnerDependencies) {
      * source its session read or recalled, never the model's word for them.
      * Undefined when the service took it: what became of it (known already,
      * waiting for a person) may tell of facts the agent can't read, so it is
-     * never told. Else why it was not noted.
+     * never told. Else why it was not noted. A personal agent's note waits
+     * for its owner unless its work drew on what is the team's alone (ME10).
      */
     private async remember(service: MemoryService, call: ToolCallPart): Promise<string | undefined> {
       const learned = learnedOf(call.input);
       if (typeof learned === "string") return learned;
-      const { read, recalled } = await sourcesOfSession(deps.store, this.teamId, this.session);
-      const sources = uniqueSources([...read, ...recalled]);
-      if (sources.length > STATEMENT_SOURCES_MAX) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
-      const suspicious = this.run.injectionSuspected || (await this.runs.injectionSuspected(this.session.id));
+      const personal = this.agent.ownerUserId !== null;
+      const drawn = personal ? await deps.notes!.drawnOn(this.teamId, this.session) : await this.drawnOn();
+      if (drawn.tooMany) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
       // The same id when a run cut off here answers the call again: the service then saves nothing twice.
       const hash = sha(`${this.run.id} ${call.id}`);
-      const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+      const statement = { ...learned, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources };
       await this.addStep("tool", REMEMBER, call.id, { sources: [] });
-      let why = "asked twice, no answer to use";
-      try {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          const { question, candidates } = await service.check(this.teamId, learned);
-          const answer = await this.judge(question);
-          if (answer === undefined) {
-            why = "no model answered";
-            break;
-          }
-          const outcome = await service.remember(this.teamId, this.agent.id, { ...learned, id, sources, origin: this.session.id, suspicious, candidates, answer }).catch((error: unknown) => {
-            // An answer the service could not read is asked for once more, as after `stale`.
-            if (error instanceof MemoryServiceError && error.reason === "Refused") return "stale" as const;
-            throw error;
-          });
-          if (outcome !== "stale") return undefined;
-        }
-      } catch (error) {
-        if (!(error instanceof MemoryServiceError)) throw error;
-        why = error.name;
+      if (!drawn.teams) {
+        await deps.notes!.keep(this.teamId, this.session.id, statement);
+        return undefined;
       }
+      const suspicious = this.run.injectionSuspected || (await this.runs.injectionSuspected(this.session.id));
+      // A personal agent's session is its owner's to read: the team is told what the work was about instead.
+      const why = await saveStatement(service, this.teamId, this.agent.id, { ...statement, origin: personal ? this.session.origin : this.session.id, suspicious }, (question) => this.judge(question));
+      if (why === undefined) return undefined;
       log(`fairlead-agent-server: a statement was not saved (${why}); answered as a tool error`);
       return "the team's memory is not available now; go on without it.";
+    }
+
+    /** What a team's agent's session read and recalled: all of it the team's. */
+    private async drawnOn() {
+      const { read, recalled } = await sourcesOfSession(deps.store, this.teamId, this.session);
+      const sources = uniqueSources([...read, ...recalled]);
+      return { sources, teams: true, tooMany: sources.length > STATEMENT_SOURCES_MAX };
     }
 
     /**

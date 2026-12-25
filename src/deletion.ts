@@ -8,7 +8,7 @@ import type { Work } from "./work.js";
  * sign-in service at `POST /users/deleted`: the user's directory row is
  * marked (`deleted_at`, kept from the first time; the email cleared), then
  * their personal agents in teams are removed (their open sessions closed,
- * their credentials deleted), and they leave every session's, agent's and
+ * their credentials and unshared notes deleted), and they leave every session's, agent's and
  * memory proposal's owners. A team's own records stay, a team they were
  * alone in too: a team is removed as a team, never by an account deletion.
  *
@@ -23,7 +23,7 @@ import type { Work } from "./work.js";
  */
 
 /** A team's tables, children first (foreign keys), its key last. */
-const TEAM_TABLES = ["memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_holds", "team_keys"];
+const TEAM_TABLES = ["memory_notes", "memory_proposals", "memory_entries", "questions", "steps", "triggers", "hand_overs", "coordination_records", "runs", "agent_credentials", "oauth_pending", "session_activity", "sessions", "team_session_settings", "coordinators", "agents", "connections", "instance_usage", "usage", "credit_reserves", "credit_months", "credit_caps", "credit_grants", "credit", "team_holds", "team_keys"];
 
 /** Every row of the server's in a team, and its agents' directory rows: one transaction, safe to repeat. */
 function emptyTeam(db: TransactionalSqlDatabase, teamId: string): Promise<void> {
@@ -76,6 +76,8 @@ export function createAccountDeletion({
         );
         await tx.query(`UPDATE agents SET profile_id = NULL WHERE team_id = $1 AND id IN (${owned}) AND profile_id IS NOT NULL`, [teamId, userId]);
         await tx.query(`DELETE FROM agent_credentials WHERE team_id = $1 AND agent_id IN (${owned})`, [teamId, userId]);
+        // What their agents noted for them alone; what they shared is the team's.
+        await tx.query(`DELETE FROM memory_notes WHERE team_id = $1 AND session_id IN (SELECT id FROM sessions WHERE team_id = $1 AND agent_id IN (${owned}))`, [teamId, userId]);
         await tx.query(`DELETE FROM oauth_pending WHERE team_id = $1 AND (user_id = $2 OR agent_id IN (${owned}))`, [teamId, userId]);
         await tx.query(
           `UPDATE sessions SET owner_user_ids = array_remove(owner_user_ids, $2), updated_at = $3, version = version + 1 WHERE team_id = $1 AND $2 = ANY (owner_user_ids)`,

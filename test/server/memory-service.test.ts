@@ -5,6 +5,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PostgresConnectionStore } from "../../src/connections.js";
 import { inTeam } from "../../src/db/sql-database.js";
+import { createAccountDeletion } from "../../src/deletion.js";
 import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresMemoryStore, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source } from "../../src/index.js";
 import { createServer, hostTokenSender, type AgentServer } from "../../src/server/server.js";
 import { startFakeAnthropic, startFakeMcp, startFakeOidcIssuer, startFakeSourceCheck, type FakeAnthropic, type FakeMcp, type FakeOidcIssuer, type FakeSourceCheck, type FakeTool, type FakeToolAnswer } from "../../src/testing/index.js";
@@ -13,7 +14,7 @@ import { call, HOST_TOKEN, MODEL, say } from "../support/world.js";
 
 /**
  * A memory service in place of the server's own memory (requirement 0005,
- * ME2, ME5–ME9; ADR 0012): the server wired as its entry point wires it, the
+ * ME2, ME5–ME11; ADR 0012): the server wired as its entry point wires it, the
  * service a real MCP endpoint over loopback HTTP whose answers a test sets.
  */
 
@@ -294,7 +295,7 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
     ]);
   });
 
-  it("negative (ME2): a personal agent recalls but has no `remember`, since what its person tells it is theirs; nor has any agent of a team that keeps no transcripts. A call of it is unknown and asks nothing", async () => {
+  it("negative (ME2): no agent of a team that keeps no transcripts has `remember`, a personal one neither. A call of it is unknown and asks nothing", async () => {
     const t = await team();
     const refused = async (agentId: string) => {
       const before = anthropic.requests.length;
@@ -305,8 +306,8 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
       expect(toolsIn(before)).not.toContain(REMEMBER);
       expect(sent(before + 1)).toContain("Unknown tool");
     };
-    await refused(t.mine);
     await db.query("UPDATE directory.teams SET retention_days = 0 WHERE id = $1", [t.teamId]);
+    await refused(t.mine);
     await refused(t.clerk);
     expect(service.requests.filter((r) => ["check_statement", "remember"].includes(r.body?.params?.name))).toEqual([]);
   });
@@ -541,14 +542,14 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     sourceCheck.calls.splice(0);
     const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory`);
     expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: true } });
-    for (const who of [t.member, t.other]) expect(await read(who)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: false } });
+    for (const who of [t.member, t.other]) expect(await read(who)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: false, mayDelete: [] } });
     expect(sourceCheck.calls).toEqual([]);
     expect((await read(t.outsider)).status).toBe(404);
     expect(asked("list_facts").every((r) => r.team === t.teamId && r.agent === undefined)).toBe(true);
     expect(await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).toEqual({ status: 200, body: { proposals: [] } });
   });
 
-  it("ME8: the team's admins read the history, decide what is held on the statements they were shown and delete facts, named by their id. Negative: a member 403, an outsider 404, neither reaching the service; a malformed call 400, an unknown fact 404", async () => {
+  it("ME8: the team's admins read the history, decide what is held on the statements they were shown and delete facts, named by their id. Negative: a member 403, an outsider 404, nothing changed at the service; a malformed call 400, an unknown fact 404", async () => {
     const t = await team();
     const base = `/teams/${t.teamId}/memory`;
     const [id, old, seen] = [randomUUID(), randomUUID(), randomUUID()];
@@ -561,7 +562,7 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
       expect(await request(t.member, method, base + path, body), path).toEqual({ status: 403, body: { error: "Team admin required" } });
       expect((await request(t.outsider, method, base + path, body)).status, path).toBe(404);
     }
-    expect(service.requests).toEqual([]);
+    expect(service.requests.map((r) => r.body?.params?.name).filter((name) => name && !["list_facts", "list_documents"].includes(name)), "only whose fact it is").toEqual([]);
 
     expect(await request(t.admin, "GET", `${base}/history?before=9`)).toEqual({ status: 200, body: { events } });
     await request(t.admin, "GET", `${base}/history`);
@@ -590,6 +591,204 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     answers["list_facts"] = () => ({ facts: [{ id: "1", text: CANARY }] });
     expect((await request(t.admin, "GET", `/teams/${t.teamId}/memory`)).status).toBe(503);
     expect(logs).toEqual([expect.stringContaining("MemoryServiceRefused"), expect.stringContaining("MemoryServiceUnexpectedAnswer")]);
+  });
+});
+
+describe("a personal agent and a memory service (requirement 0005, ME10, ME11)", () => {
+  const TASK = S("dGFzaw");
+  const MAIL = S("bWFpbA", "message", "mail");
+  const minutes = (n: number) => void (at = new Date(at.getTime() + n * 60_000));
+  /** Whose the host's objects are, by id; any other nobody can say. */
+  const whose = (owners: Record<string, "team" | "person">) => void (sourceCheck.owner = (_team, _agent, source) => owners[source.id] ?? null);
+  const waiting = async (who: Person, teamId: string) => (await request(who, "GET", `/teams/${teamId}/memory/proposals`)).body.proposals;
+  const decide = (who: Person, teamId: string, sessionId: string, lines: unknown) => request(who, "POST", `/teams/${teamId}/memory/proposals/${sessionId}/apply`, { lines });
+  /** What the agent heard of its `n`th note of the run whose first model call was `from`. */
+  const heard = (from: number, n = 1) => anthropic.requests[from + n]!.body.messages.at(-1).content.at(-1);
+  /** Work of the agent that saves `said`, reading `sources` from the task it was sent with. */
+  const learns = async (teamId: string, agentId: string, sources: HostSource[], ...said: object[]) => {
+    const { sessionId } = await trigger(teamId, agentId, { sources });
+    anthropic.script(...said.map((one) => call(REMEMBER, one as Record<string, unknown>)), say("Done."), say("Summary."));
+    await tick();
+    return sessionId;
+  };
+  const held = (teamId: string) => inTeam(db, teamId, async (tx) => (await tx.query("SELECT 1 FROM memory_notes WHERE team_id = $1", [teamId])).rows.length);
+  beforeEach(() => void (sourceCheck.owner = () => null));
+
+  it("ME10: a note from work on what is the team's alone is saved at once, its origin the work's own, not the private session", async () => {
+    const t = await team();
+    whose({ [TASK.id]: "team" });
+    sourceCheck.calls.splice(0);
+    const { sessionId } = await server.work.receive({ teamId: t.teamId, agentId: t.mine, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "Book them", sources: [TASK], origin: "task:p1:t1" });
+    anthropic.script(call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(asked("remember")).toEqual([{ args: expect.objectContaining({ ...statement(), sources: [TASK], origin: "task:p1:t1" }), team: t.teamId, agent: t.mine }]);
+    expect(sourceCheck.calls.map((c) => c.body), "whose they are, not whether it may read them").toEqual([{ teamId: t.teamId, agentId: t.mine, sources: [TASK], whose: true }]);
+    expect(await waiting(t.member, t.teamId)).toEqual([]);
+    expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === REMEMBER)[0]).toEqual({ kind: "tool", tool: REMEMBER, sources: [] });
+  });
+
+  it("ME10, negative: after a person's message or answer, a personal object, one nobody can say whose it is, an answer or trigger that named none, a team connection's or a failed check, nothing is saved: the note waits for the owner alone, and the agent hears the same", async () => {
+    const t = await team();
+    const connection = (await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "crm", url: crm.url, auth: "key" })).body.id as string;
+    await request(t.member, "PUT", `/teams/${t.teamId}/agents/${t.mine}/credentials/${connection}`, { key: "key-of-the-agent-at-the-crm-0001" });
+    hostTools.push({ name: "read_mail", readOnly: true, answer: () => ({ text: "By transfer", sources: [MAIL] }) }, { name: "list_mail", readOnly: true, answer: () => ({ text: "Three" }) });
+    whose({ [TASK.id]: "team", [MAIL.id]: "person" });
+    const task = { teamId: t.teamId, agentId: t.mine, sender: "host" as const, userId: null, event: "task.assigned", reference: "r", body: "Book them", sources: [TASK] };
+    const ways: [string, () => Promise<unknown>][] = [
+      ["a message", async () => (await message(t.teamId, t.mine, t.member.id), anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+      ["an answer", async () => {
+        await server.work.receive({ ...task, reference: randomUUID() });
+        anthropic.script(call("ask_person", { question: "How do they pay?" }));
+        await tick();
+        const [question] = (await request(t.member, "GET", `/teams/${t.teamId}/questions`)).body.questions;
+        expect((await request(t.member, "POST", `/teams/${t.teamId}/questions/${question.id}/answer`, { answer: "By transfer" })).status).toBeLessThan(300);
+        anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary."));
+      }],
+      ["a personal mail", async () => (await server.work.receive({ ...task, reference: randomUUID() }), anthropic.script(call("read_mail"), call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+      ["an answer that named none", async () => (await server.work.receive({ ...task, reference: randomUUID() }), anthropic.script(call("list_mail"), call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+      ["a team connection", async () => (await server.work.receive({ ...task, reference: randomUUID() }), anthropic.script(call("crm__find"), call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+      ["nobody can say", async () => (await server.work.receive({ ...task, reference: randomUUID(), sources: [TASK, S("amlyYQ", "issue", "jira")] }), anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+      ["a trigger that named none", async () => {
+        const { sources: _none, ...unnamed } = task;
+        await server.work.receive({ ...unnamed, reference: randomUUID() });
+        anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary."));
+      }],
+      ["a failed check", async () => ((sourceCheck.mode = "fail"), await server.work.receive({ ...task, reference: randomUUID() }), anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary.")))],
+    ];
+    for (const [i, [way, start]] of ways.entries()) {
+      await start();
+      await tick();
+      const said = anthropic.requests.map((r) => r.body.messages.at(-1).content.at(-1)).filter((part) => part?.type === "tool_result" && part.content === "Noted.");
+      expect(said, `${way}: noted`).toHaveLength(i + 1);
+      const list = await waiting(t.member, t.teamId);
+      expect(list, way).toHaveLength(i + 1);
+      expect(list[0], way).toMatchObject({ agentId: t.mine, ownerUserIds: [t.member.id], mayApply: true, lines: [{ n: 1, op: "add", text: statement().text }] });
+    }
+    sourceCheck.mode = "ok";
+    for (const who of [t.admin, t.other]) expect(await waiting(who, t.teamId), "no one else, an admin neither").toEqual([]);
+    minutes(60);
+    await tick();
+    expect(asked("check_statement"), "nothing reaches the service before the owner decides").toEqual([]);
+    expect(asked("remember")).toEqual([]);
+  });
+
+  it("ME10: one list per piece of work, shown once it has stopped working; what its owner shares is saved as theirs, what was personal lifted and what is the team's kept; an edit in the new words, a note not shared gone for good", async () => {
+    const t = await team();
+    whose({ [TASK.id]: "team", [MAIL.id]: "person" });
+    const issue = S("amlyYQ", "issue", "jira");
+    const sessionId = await learns(t.teamId, t.mine, [TASK, MAIL, issue], statement({ text: "ACME pays by transfer", until: "2027-01-31" }), statement({ text: "ACME moves to Bremen" }), statement({ text: "Kim is on leave" }));
+    const [list] = await waiting(t.member, t.teamId);
+    expect(list).toEqual({
+      id: sessionId, sessionId, agentId: t.mine, origin: sessionId, ownerUserIds: [t.member.id], createdAt: at.toISOString(), expiresAt: new Date(at.getTime() + 7 * 86_400_000).toISOString(), mayApply: true, personal: true,
+      lines: ["ACME pays by transfer", "ACME moves to Bremen", "Kim is on leave"].map((text, i) => ({ n: i + 1, op: "add", text, sources: [TASK, MAIL, issue], origin: sessionId })),
+    });
+    await trigger(t.teamId, t.mine, { sessionId, sources: [TASK] });
+    expect(await waiting(t.member, t.teamId), "not while the agent has work of it to do").toEqual([]);
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+    expect(await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }, { n: 2, action: "edit", text: " ACME moves to Bremen in May " }, { n: 3, action: "discard" }])).toEqual({ status: 200, body: { applied: true, stale: [] } });
+    expect(await waiting(t.member, t.teamId)).toEqual([]);
+    expect((await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }])).status, "decided once").toBe(409);
+    const from = anthropic.requests.length;
+    anthropic.script(say(NEW), say(NEW));
+    await tick();
+    expect(sent(from), "the service's question, put to the agent's model").toContain("of another agent");
+    const shared = { sources: [TASK, issue], origin: `person:${t.member.id}`, suspicious: false, about: ["ACME"], answer: NEW };
+    expect(asked("remember").map((r) => ({ ...r, args: { ...r.args, id: undefined } }))).toEqual([
+      { args: { ...shared, id: undefined, kind: "fact", text: "ACME pays by transfer", until: "2027-01-31", candidates: [] }, team: t.teamId, agent: t.mine },
+      { args: { ...shared, id: undefined, kind: "fact", text: "ACME moves to Bremen in May", until: null, candidates: [] }, team: t.teamId, agent: t.mine },
+    ]);
+    expect(await held(t.teamId), "nothing of them is kept here").toBe(0);
+  });
+
+  it("ME10: a shared note the service or the host's check could not take is tried again after 10 minutes, under the same id, one from a suspected injection as suspicious; negative: with the check away it is never saved without knowing whose its sources are", async () => {
+    const t = await team();
+    whose({ [TASK.id]: "team", [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [TASK, MAIL], statement());
+    await inTeam(db, t.teamId, (tx) => tx.query("UPDATE runs SET injection_suspected = true WHERE team_id = $1 AND session_id = $2", [t.teamId, sessionId]));
+    const second = await learns(t.teamId, t.mine, [MAIL], statement());
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }]);
+    sourceCheck.mode = "fail";
+    await tick();
+    expect(asked("remember")).toEqual([]);
+    sourceCheck.mode = "ok";
+    await tick();
+    expect(asked("check_statement"), "not before 10 minutes").toEqual([]);
+    minutes(11);
+    answers["remember"] = () => `refused, naming ${CANARY}`;
+    anthropic.script(say(NEW), say(NEW));
+    await tick();
+    minutes(11);
+    answers["remember"] = DEFAULTS["remember"]!;
+    anthropic.script(say(NEW));
+    await tick();
+    const ids = asked("remember").map((r) => r.args.id);
+    expect(ids, "a refused answer is asked for once more each time").toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    expect(asked("remember").at(-1)!.args).toMatchObject({ sources: [TASK], suspicious: true });
+    expect((await waiting(t.member, t.teamId)).map((p: { id: string }) => p.id), "the other piece of work's still waits").toEqual([second]);
+  });
+
+  it("negative (ME10): a shared note that does not open is one line of no content and holds none behind it back; a note of work that read more than 100 of the team's things is refused in plain words, what was personal not counted", async () => {
+    const t = await team();
+    whose({ [TASK.id]: "team", ...Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`cGVyc29uYWw${i}`, "person" as const])) });
+    const personal = Array.from({ length: 100 }, (_, i) => S(`cGVyc29uYWw${i}`, "message", "mail"));
+    const many = Array.from({ length: 101 }, (_, i) => S(`c29tZW9uZXM${i}`, "issue", "jira"));
+    const from = anthropic.requests.length;
+    await learns(t.teamId, t.mine, many, statement());
+    expect(heard(from)).toMatchObject({ is_error: true, content: expect.stringContaining("more than 100") });
+    const sessionId = await learns(t.teamId, t.mine, [TASK, ...personal], statement({ text: "broken" }), statement({ text: "whole" }));
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }, { n: 2, action: "save" }]);
+    await inTeam(db, t.teamId, (tx) => tx.query("UPDATE memory_notes SET note = '{}' WHERE team_id = $1 AND session_id = $2 AND n = 1", [t.teamId, sessionId]));
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember").map((r) => ({ text: r.args.text, sources: r.args.sources }))).toEqual([{ text: "whole", sources: [TASK] }]);
+    expect(logs.filter((line) => line.includes("shared note"))).toHaveLength(1);
+  });
+
+  it("negative (ME10): another member or an admin 404, a malformed call 400, a line there is none of named `stale`; unanswered for 7 days it is dropped, unsaved; an account's deletion takes its agents' notes at once", async () => {
+    const t = await team();
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement(), statement({ text: "ACME moves" }));
+    const theirs = await learns(t.teamId, t.theirs, [MAIL], statement());
+    for (const who of [t.admin, t.other, t.outsider]) expect((await decide(who, t.teamId, sessionId, [{ n: 1, action: "save" }])).status).toBe(404);
+    expect((await decide(t.member, t.teamId, randomUUID(), [{ n: 1, action: "save" }])).status).toBe(404);
+    const elsewhere = await team();
+    expect((await decide(elsewhere.member, elsewhere.teamId, sessionId, [{ n: 1, action: "save" }])).status, "another team's").toBe(404);
+    expect(await waiting(elsewhere.member, elsewhere.teamId)).toEqual([]);
+    for (const lines of [undefined, [], [{ n: 1, action: "keep" }], [{ n: "1", action: "save" }], [{ n: 1, action: "edit" }], [{ n: 1, action: "edit", text: " " }], [{ n: 1, action: "edit", text: "x".repeat(2_001) }], [{ n: 1, action: "save" }, { n: 1, action: "discard" }]])
+      expect((await decide(t.member, t.teamId, sessionId, lines)).status, JSON.stringify(lines)?.slice(0, 80)).toBe(400);
+    expect((await waiting(t.member, t.teamId))[0].lines).toHaveLength(2);
+    expect((await decide(t.member, t.teamId, sessionId, [{ n: 2, action: "discard" }, { n: 9, action: "save" }])).body).toEqual({ applied: true, stale: [9] });
+    minutes(7 * 24 * 60 + 61);
+    expect(await waiting(t.member, t.teamId), "past its 7 days, whether or not a purge has run").toEqual([]);
+    expect((await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }])).status).toBe(409);
+    await tick();
+    expect(await held(t.teamId)).toBe(0);
+    expect(asked("remember")).toEqual([]);
+
+    await learns(t.teamId, t.theirs, [MAIL], statement());
+    expect(await held(t.teamId)).toBe(1);
+    const { rows } = await db.query<{ issuer: string; subject: string }>("SELECT issuer, subject FROM directory.users WHERE id = $1", [t.other.id]);
+    await createAccountDeletion({ db, directory: server.directory, work: server.work, now: () => at })(rows[0]!);
+    expect(await held(t.teamId)).toBe(0);
+    expect(theirs).toBeDefined();
+  });
+
+  it("ME11: a member deletes a fact only their own agents saved, and the list names those. Negative: one another's agent added to, or an unknown one, is an admin's to delete", async () => {
+    const t = await team();
+    const by = (...agents: string[]) => ({
+      id: randomUUID(), kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+      statements: agents.map((agent) => ({ id: randomUUID(), text: "ACME moves", about: [], sources: [], origin: "s-1", agent, learnedAt: "2026-11-20T09:00:00.000Z" })),
+    });
+    const [own, both, clerks] = [by(t.mine, t.mine), by(t.mine, t.clerk), by(t.clerk)];
+    answers["list_facts"] = () => ({ facts: [own, both, clerks] });
+    expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body).toMatchObject({ mayDecide: false, mayDelete: [own.id] });
+    expect((await request(t.other, "GET", `/teams/${t.teamId}/memory`)).body.mayDelete).toEqual([]);
+    for (const id of [both.id, clerks.id, randomUUID()]) expect(await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${id}`)).toEqual({ status: 403, body: { error: "Team admin required" } });
+    expect((await request(t.other, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(403);
+    expect(asked("forget_fact")).toEqual([]);
+    expect((await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(204);
+    expect(asked("forget_fact").map((r) => r.args)).toEqual([{ fact: own.id, by: t.member.id }]);
   });
 });
 

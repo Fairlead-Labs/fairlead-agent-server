@@ -40,6 +40,7 @@ people decide what replaces a fact. Usage limits are next
 | `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents (derived from the directory), the hand-overs parked with them, given back or withdrawn |
 | `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
 | `src/memory-service.ts` | The client of a memory service in place of `src/memory.ts`'s entries: recall, the agents' `remember`, what people list, decide and delete there |
+| `src/notes.ts` | A personal agent's notes, with a memory service: which its owner decides on, their list, and the hand-over of what they share |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
 | `src/prompt.ts`, `playbooks/` | The system prompt and the playbooks, English and German |

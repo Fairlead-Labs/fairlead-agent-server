@@ -12,7 +12,8 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
-import { DECISIONS, MemoryServiceError, type MemoryDecision, type MemoryService } from "../memory-service.js";
+import { DECISIONS, MemoryServiceError, type MemoryDecision, type MemoryFact, type MemoryService } from "../memory-service.js";
+import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
@@ -62,6 +63,8 @@ export interface ApiDependencies {
   memory?: Memory;
   /** A memory service in place of `memory`'s own entries (requirement 0005, ME5, ME8; ADR 0012); needs `memory` for who may read what. */
   memoryService?: MemoryService;
+  /** The notes of personal agents waiting for their owners (ME10), with a memory service. */
+  notes?: Notes;
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
   sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
@@ -1371,9 +1374,18 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.get("/teams/:teamId/memory", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
-    if (deps.memoryService) return c.json({ service: true, ...(await deps.memoryService.list(teamOf(c))), mayDecide: role === "admin" });
+    if (deps.memoryService) {
+      const all = await deps.memoryService.list(teamOf(c));
+      return c.json({ service: true, ...all, mayDecide: role === "admin", ...(role === "admin" ? {} : { mayDelete: await ownFacts(c, all.facts) }) });
+    }
     return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
   });
+
+  /** Of these facts, those only the person's own agents saved (ME11): theirs to delete. */
+  const ownFacts = async (c: Context<Env>, facts: readonly MemoryFact[]) => {
+    const own = new Set((await agents.forTeam(teamOf(c)).listAgents()).filter((agent) => agent.ownerUserId === me(c)).map((agent) => agent.id));
+    return facts.filter((fact) => fact.statements.length > 0 && fact.statements.every((statement) => own.has(statement.agent))).map((fact) => fact.id);
+  };
 
   /** The memory service for a call of the space's admins; else its refusal. */
   const adminService = async (c: Context<Env>) => {
@@ -1405,10 +1417,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   });
 
   app.delete("/teams/:teamId/memory/facts/:factId", async (c) => {
-    const admin = await adminService(c);
-    if ("response" in admin) return admin.response;
+    const role = await roleIn(c);
+    if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
-    return UUID.test(fact) && (await admin.service.forget(teamOf(c), { fact, by: me(c) })) ? c.body(null, 204) : notFound(c, "Fact not found");
+    if (role !== "admin" && !(await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).includes(fact)) return forbidden(c, "Team admin required");
+    return UUID.test(fact) && (await deps.memoryService.forget(teamOf(c), { fact, by: me(c) })) ? c.body(null, 204) : notFound(c, "Fact not found");
   });
 
   app.delete("/teams/:teamId/memory/:entryId", async (c) => {
@@ -1443,11 +1456,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.get("/teams/:teamId/memory/proposals", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
-    // With a memory service agents save themselves: nothing is proposed.
-    if (deps.memoryService) return c.json({ proposals: [] });
+    const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
+    // With a memory service agents save themselves: nothing is proposed but what the person's own agents noted (ME10).
+    if (deps.memoryService) return c.json({ proposals: (await deps.notes?.waiting(teamOf(c), me(c), retentionDays)) ?? [] });
     const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
     const seen = new Map<string, Agent | undefined>();
-    const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
     const proposals = [];
     for (const proposal of await deps.memory.store.forTeam(teamOf(c)).listOpenProposals()) {
       const found = deps.memory.isOpen(proposal, retentionDays) ? await proposalOf(c, proposal, settings, seen) : undefined;
@@ -1459,11 +1472,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   app.post("/teams/:teamId/memory/proposals/:proposalId/apply", async (c) => {
     if (!deps.memory || !(await roleIn(c))) return notFound(c, "Team not found");
-    if (deps.memoryService) return notFound(c, "Proposal not found");
-    const proposal = await deps.memory.store.forTeam(teamOf(c)).findProposal(c.req.param("proposalId"));
+    // With a memory service a list is a session's notes, and its agent's owner alone decides on them (ME10).
+    const session = deps.notes ? await store.forTeam(teamOf(c)).findSession(c.req.param("proposalId")) : undefined;
+    const proposal = deps.memoryService ? undefined : await deps.memory.store.forTeam(teamOf(c)).findProposal(c.req.param("proposalId"));
     const found = proposal && (await proposalOf(c, proposal, await deps.sessionSettings.forTeam(teamOf(c)).effective()));
-    if (!proposal || !found) return notFound(c, "Proposal not found");
-    if (!found.owns) return forbidden(c, "Not an owner");
+    if (deps.memoryService ? !session || (await agents.forTeam(teamOf(c)).findAgent(session.agentId))?.ownerUserId !== me(c) : !found) return notFound(c, "Proposal not found");
+    if (found && !found.owns) return forbidden(c, "Not an owner");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
     const answers = (given["lines"] as Json[]).map((line) => {
@@ -1471,7 +1485,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       check(line["text"] === undefined || typeof line["text"] === "string");
       return { n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}) };
     });
-    const outcome = await deps.memory.apply(teamOf(c), proposal, answers, me(c), (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS);
+    const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
+    const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!.id, me(c), answers, days));
     if (outcome === "invalid") return c.json({ error: "Invalid request" }, 400);
     if (outcome === "closed") return c.json({ error: "Closed" }, 409);
     return c.json({ applied: true, stale: outcome.stale });
