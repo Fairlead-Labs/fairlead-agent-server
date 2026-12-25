@@ -1376,7 +1376,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.memory || !role) return notFound(c, "Team not found");
     if (deps.memoryService) {
       const all = await deps.memoryService.list(teamOf(c));
-      return c.json({ service: true, ...all, mayDecide: role === "admin", ...(role === "admin" ? {} : { mayDelete: await ownFacts(c, all.facts) }) });
+      return c.json({ service: true, ...all, mayDecide: role === "admin", ...(role === "admin" ? {} : { mayDelete: (await ownFacts(c, all.facts)).map((fact) => fact.id) }) });
     }
     return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
   });
@@ -1384,7 +1384,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   /** Of these facts, those only the person's own agents saved (ME11): theirs to delete. */
   const ownFacts = async (c: Context<Env>, facts: readonly MemoryFact[]) => {
     const own = new Set((await agents.forTeam(teamOf(c)).listAgents()).filter((agent) => agent.ownerUserId === me(c)).map((agent) => agent.id));
-    return facts.filter((fact) => fact.statements.length > 0 && fact.statements.every((statement) => own.has(statement.agent))).map((fact) => fact.id);
+    return facts.filter((fact) => fact.statements.length > 0 && fact.statements.every((statement) => own.has(statement.agent)));
   };
 
   /** The memory service for a call of the space's admins; else its refusal. */
@@ -1420,8 +1420,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
-    if (role !== "admin" && !(await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).includes(fact)) return forbidden(c, "Team admin required");
-    return UUID.test(fact) && (await deps.memoryService.forget(teamOf(c), { fact, by: me(c) })) ? c.body(null, 204) : notFound(c, "Fact not found");
+    const own = role === "admin" ? undefined : (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
+    if (role !== "admin" && !own) return forbidden(c, "Team admin required");
+    // A member's holds for the wordings just looked at: another's agent may add one meanwhile.
+    if (UUID.test(fact) && (await deps.memoryService.forget(teamOf(c), { fact, by: me(c), ...(own ? { statements: own.statements.map((one) => one.id) } : {}) }))) return c.body(null, 204);
+    return own ? c.json({ error: "Changed meanwhile" }, 409) : notFound(c, "Fact not found");
   });
 
   app.delete("/teams/:teamId/memory/:entryId", async (c) => {
@@ -1480,10 +1483,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (found && !found.owns) return forbidden(c, "Not an owner");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
+    // A note's answer names it by its own id: its number may be a later note's by now.
     const answers = (given["lines"] as Json[]).map((line) => {
-      check(typeof line === "object" && line !== null && only(line, ["n", "action", "text"]) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
+      check(typeof line === "object" && line !== null && only(line, session ? ["id", "n", "action", "text"] : ["n", "action", "text"]) && (!session || (typeof line["id"] === "string" && UUID.test(line["id"]))) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
       check(line["text"] === undefined || typeof line["text"] === "string");
-      return { n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}) };
+      return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}) };
     });
     const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
     const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!.id, me(c), answers, days));

@@ -1373,7 +1373,7 @@ export function createRunner(deps: RunnerDependencies) {
     } catch (error) {
       await release(teamId, reserved);
       if (error instanceof ModelHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
-        log(`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (${error.status}); dropped`);
+        log(`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (${error.status})`);
         return null;
       }
       return undefined;

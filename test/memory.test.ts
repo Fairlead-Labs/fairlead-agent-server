@@ -1410,7 +1410,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(requestsOf("memory")).toHaveLength(1);
     expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: expect.anything() });
     const line = w.logs.filter((l) => l.includes(sessionId));
-    expect(line).toEqual([`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (400); dropped`]);
+    expect(line).toEqual([`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (400)`]);
     expect(w.logs.join("\n")).not.toContain(CANARY);
     w.advance(CLAIM_RETRY_MS + 60_000);
     await w.tick();

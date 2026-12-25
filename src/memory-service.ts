@@ -216,8 +216,8 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. */
     decide: async (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
       (await call<{ outcome: "done" | "stale" }>("decide", decision, shape({ outcome: oneOf(["done", "stale"]) }), teamId)).outcome,
-    /** Whether there was such a fact to delete. */
-    forget: async (teamId: string, what: { fact: string; by: string }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: (value) => typeof value === "boolean" }), teamId)).forgotten,
+    /** Whether there was such a fact to delete; with `statements`, one of exactly these. */
+    forget: async (teamId: string, what: { fact: string; by: string; statements?: string[] }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: (value) => typeof value === "boolean" }), teamId)).forgotten,
     forgetTeam: async (teamId: string) => void (await call("forget_team", {}, shape({ forgotten: number }), teamId)),
   };
 }

@@ -21,8 +21,9 @@ const RETRY_MS = 10 * 60_000;
 /** Handed over per pass and team, one after another. */
 const PER_PASS = 5;
 
-/** A note waiting for its owner, `n` its number in its session's list. */
+/** A note waiting for its owner, `n` its number in its session's list: free again once the note is gone, so an answer names `id`. */
 interface Waiting {
+  id: string;
   sessionId: string;
   agentId: string;
   origin: string;
@@ -33,6 +34,9 @@ interface Waiting {
 }
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
+const wordsOf = (text: string) => ` ${(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ")} `;
+/** The note in its owner's words, with only the names they still hold: one edited out is not to be saved beside them. */
+const reworded = (note: Learned, text: string): Learned => ({ ...note, text, about: note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
 
 export function createNotes({
   db, runs, sealer, service, check, now = () => new Date(), log = (line) => console.error(line),
@@ -60,9 +64,15 @@ export function createNotes({
     return (source) => of.get(JSON.stringify([source.feature, source.kind, source.id])) ?? null;
   }
 
-  /** One shared note to the service, its row gone once the service took it or never can. */
+  const drop = (teamId: string, id: string) => tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND id = $2", [teamId, id]));
+
+  /** One shared note to the service, its row gone once the service took it, or with the agent whose model would be asked. */
   async function give(teamId: string, row: Row, ask: ProposalCall): Promise<void> {
     const { id, session_id: sessionId, agent_id: agentId, approved_by: approvedBy } = row as Record<string, string>;
+    if (row["agent_gone"]) {
+      log("fairlead-agent-server: a shared note was not saved (its agent is gone); dropped");
+      return void (await drop(teamId, id!));
+    }
     const sources = row["sources"] as Source[];
     const owners = await ownersOf(teamId, agentId!, sources);
     if (!owners) return;
@@ -73,14 +83,10 @@ export function createNotes({
       origin: `person:${approvedBy}`,
       suspicious: await runs.forTeam(teamId).injectionSuspected(sessionId!),
     };
-    let never = false;
-    const why = await saveStatement(service, teamId, agentId!, statement, async ({ system, text }) => {
-      const answer = await ask(teamId, sessionId!, system, text);
-      never = answer === null;
-      return typeof answer === "string" ? answer : undefined;
-    });
-    if (why !== undefined) log(`fairlead-agent-server: a shared note was not saved (${why}); ${never ? "dropped" : "tried again later"}`);
-    if (why === undefined || never) await tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND id = $2", [teamId, id]));
+    // A call the model account refuses is no answer either: its key or its credit may be back within the note's 7 days.
+    const why = await saveStatement(service, teamId, agentId!, statement, async ({ system, text }) => (await ask(teamId, sessionId!, system, text)) || undefined);
+    if (why === undefined) await drop(teamId, id!);
+    else log(`fairlead-agent-server: a shared note was not saved (${why}); tried again later`);
   }
 
   return {
@@ -116,28 +122,40 @@ export function createNotes({
       );
     },
 
-    /** The person's own waiting notes, a list per piece of work, newest first, once the agent has stopped working on it; in the shape of a proposal. */
+    /**
+     * The person's own waiting notes, a list per piece of work, newest
+     * first, in the shape of a proposal, all there is to a note with them.
+     * Once the agent has stopped working on it, or cannot go on: paused, the
+     * team held, or out of credit, or its notes would lapse unseen.
+     */
     async waiting(teamId: string, userId: string, retentionDays: number) {
       const { rows } = await tx(teamId, (t) =>
         t.query<Row>(
-          `SELECT n.session_id, n.n, n.note, n.sources, n.created_at, s.agent_id, s.origin
+          `SELECT n.id, n.session_id, n.n, n.note, n.sources, n.created_at, s.agent_id, s.origin
              FROM memory_notes n JOIN sessions s ON s.team_id = n.team_id AND s.id = n.session_id JOIN directory.agents d ON d.id = s.agent_id
+             JOIN agents a ON a.team_id = n.team_id AND a.id = s.agent_id
             WHERE n.team_id = $1 AND d.owner_user_id::text = $2 AND d.removed_at IS NULL AND n.approved_at IS NULL AND n.created_at > $3
-              AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = n.team_id AND r.session_id = n.session_id AND r.state IN ('queued', 'working'))
+              AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = n.team_id AND r.session_id = n.session_id
+                AND (r.state = 'working' OR r.state = 'queued' AND NOT a.paused AND r.waiting_on->>'kind' IS DISTINCT FROM 'credit' AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = n.team_id)))
             ORDER BY n.n`,
           [teamId, userId, cutoff(retentionDays)],
         ),
       );
       const lists = new Map<string, Waiting[]>();
       for (const row of rows) {
-        const one: Waiting = { sessionId: row["session_id"] as string, agentId: row["agent_id"] as string, origin: row["origin"] as string, n: Number(row["n"]), note: row["note"] as SealedValue, sources: row["sources"] as Source[], createdAt: iso(row["created_at"]) };
+        const one: Waiting = { id: row["id"] as string, sessionId: row["session_id"] as string, agentId: row["agent_id"] as string, origin: row["origin"] as string, n: Number(row["n"]), note: row["note"] as SealedValue, sources: row["sources"] as Source[], createdAt: iso(row["created_at"]) };
         lists.set(one.sessionId, [...(lists.get(one.sessionId) ?? []), one]);
       }
       const out = [];
       for (const [sessionId, notes] of lists) {
         const { agentId, origin, createdAt } = notes[0]!;
         try {
-          const lines = await Promise.all(notes.map(async ({ n, note, sources }) => ({ n, op: "add" as const, text: (JSON.parse(await sealer.open(teamId, "memory-proposal", note)) as Learned).text, sources, origin })));
+          const lines = await Promise.all(
+            notes.map(async ({ id, n, note, sources }) => {
+              const { text, about, kind, until } = JSON.parse(await sealer.open(teamId, "memory-proposal", note)) as Learned;
+              return { id, n, op: "add" as const, text, about, kind, until, sources, origin };
+            }),
+          );
           const expiresAt = new Date(Date.parse(createdAt) + Math.min(PROPOSAL_DAYS, retentionDays) * DAY_MS).toISOString();
           out.push({ id: sessionId, sessionId, agentId, origin, ownerUserIds: [userId], lines, createdAt, expiresAt, mayApply: true, personal: true });
         } catch {
@@ -148,19 +166,19 @@ export function createNotes({
       return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
     },
 
-    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers no longer waiting, or `closed` when none was. */
-    async decide(teamId: string, sessionId: string, userId: string, answers: readonly { n: number; action: "save" | "edit" | "discard"; text?: string }[], retentionDays: number): Promise<{ stale: number[] } | "closed" | "invalid"> {
+    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. */
+    async decide(teamId: string, sessionId: string, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string }[], retentionDays: number): Promise<{ stale: number[] } | "closed" | "invalid"> {
       const text = (answer: (typeof answers)[number]) => answer.text?.trim() ?? "";
       if (answers.length === 0 || new Set(answers.map((a) => a.n)).size < answers.length || answers.some((a) => a.action === "edit" && (text(a).length < 1 || text(a).length > ENTRY_TEXT_MAX))) return "invalid";
       return tx(teamId, async (t) => {
-        const open = "team_id = $1 AND session_id = $2 AND n = $3 AND approved_at IS NULL AND created_at > $4";
+        const open = "team_id = $1 AND session_id = $2 AND id = $3 AND approved_at IS NULL AND created_at > $4";
         const stale: number[] = [];
         for (const answer of answers) {
-          const key = [teamId, sessionId, answer.n, cutoff(retentionDays)];
+          const key = [teamId, sessionId, answer.id, cutoff(retentionDays)];
           const { rows } = await t.query<{ note: SealedValue }>(answer.action === "discard" ? `DELETE FROM memory_notes WHERE ${open} RETURNING note` : `SELECT note FROM memory_notes WHERE ${open} FOR UPDATE`, key);
           if (!rows[0]) stale.push(answer.n);
           else if (answer.action !== "discard") {
-            const note = answer.action === "edit" ? await sealer.seal(teamId, "memory-proposal", JSON.stringify({ ...(JSON.parse(await sealer.open(teamId, "memory-proposal", rows[0].note)) as Learned), text: text(answer) })) : rows[0].note;
+            const note = answer.action === "edit" ? await sealer.seal(teamId, "memory-proposal", JSON.stringify(reworded(JSON.parse(await sealer.open(teamId, "memory-proposal", rows[0].note)) as Learned, text(answer)))) : rows[0].note;
             await t.query(`UPDATE memory_notes SET approved_by = $5, approved_at = $6, note = $7 WHERE ${open}`, [...key, userId, now().toISOString(), JSON.stringify(note)]);
           }
         }
@@ -180,10 +198,10 @@ export function createNotes({
       const at = now();
       const { rows } = await tx(teamId, (t) =>
         t.query<Row>(
-          `UPDATE memory_notes n SET tried_at = $2 FROM sessions s
+          `UPDATE memory_notes n SET tried_at = $2 FROM sessions s JOIN directory.agents d ON d.id = s.agent_id
             WHERE s.team_id = n.team_id AND s.id = n.session_id
               AND n.id IN (SELECT id FROM memory_notes WHERE team_id = $1 AND approved_at IS NOT NULL AND (tried_at IS NULL OR tried_at <= $3) ORDER BY approved_at, session_id, n LIMIT ${PER_PASS} FOR UPDATE SKIP LOCKED)
-            RETURNING n.id, n.session_id, n.n, n.note, n.sources, n.approved_by, s.agent_id`,
+            RETURNING n.id, n.session_id, n.n, n.note, n.sources, n.approved_by, s.agent_id, d.removed_at IS NOT NULL AS agent_gone`,
           [teamId, at.toISOString(), new Date(at.getTime() - RETRY_MS).toISOString()],
         ),
       );

@@ -63,7 +63,10 @@ an agent that could never have read where it came from.
    metered and billed to the run. The service holds no model account of a
    space.
 6. **The agent hears only that it was noted.** Whether the statement was
-   saved, known or held may tell of facts it cannot read.
+   saved, known or held may tell of facts it cannot read. Known limit: an
+   agent that recalls its own statement afterwards finds it when it was
+   saved and not when it was held, so it can learn that something it may
+   not read contradicts it, never what.
 7. **`remember` is not stopped by a suspected injection.** The mark goes
    with the statement, and a person decides there. Stopping the run as
    well would ask a second person the same question. The mark also goes

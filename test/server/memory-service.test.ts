@@ -601,12 +601,18 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
   /** Whose the host's objects are, by id; any other nobody can say. */
   const whose = (owners: Record<string, "team" | "person">) => void (sourceCheck.owner = (_team, _agent, source) => owners[source.id] ?? null);
   const waiting = async (who: Person, teamId: string) => (await request(who, "GET", `/teams/${teamId}/memory/proposals`)).body.proposals;
-  const decide = (who: Person, teamId: string, sessionId: string, lines: unknown) => request(who, "POST", `/teams/${teamId}/memory/proposals/${sessionId}/apply`, { lines });
+  /** The owner's answers, each naming the note that has its number now unless it names one itself. */
+  const decide = async (who: Person, teamId: string, sessionId: string, lines: unknown) => {
+    const { rows } = await inTeam(db, teamId, (tx) => tx.query<{ id: string; n: number }>("SELECT id, n FROM memory_notes WHERE team_id = $1 AND session_id = $2", [teamId, sessionId]));
+    const named = Array.isArray(lines) ? lines.map((line) => ({ id: rows.find((row) => row.n === line.n)?.id ?? randomUUID(), ...line })) : lines;
+    return request(who, "POST", `/teams/${teamId}/memory/proposals/${sessionId}/apply`, { lines: named });
+  };
   /** What the agent heard of its `n`th note of the run whose first model call was `from`. */
   const heard = (from: number, n = 1) => anthropic.requests[from + n]!.body.messages.at(-1).content.at(-1);
-  /** Work of the agent that saves `said`, reading `sources` from the task it was sent with. */
-  const learns = async (teamId: string, agentId: string, sources: HostSource[], ...said: object[]) => {
-    const { sessionId } = await trigger(teamId, agentId, { sources });
+  /** Work of the agent that saves `said`, reading `sources` from the task it was sent with; in `on`'s session, if given. */
+  const learns = async (teamId: string, agentId: string, sources: HostSource[], ...said: object[]) => goesOn({}, teamId, agentId, sources, ...said);
+  const goesOn = async (on: { sessionId?: string }, teamId: string, agentId: string, sources: HostSource[], ...said: object[]) => {
+    const { sessionId } = await trigger(teamId, agentId, { sources, ...on });
     anthropic.script(...said.map((one) => call(REMEMBER, one as Record<string, unknown>)), say("Done."), say("Summary."));
     await tick();
     return sessionId;
@@ -680,7 +686,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     const [list] = await waiting(t.member, t.teamId);
     expect(list).toEqual({
       id: sessionId, sessionId, agentId: t.mine, origin: sessionId, ownerUserIds: [t.member.id], createdAt: at.toISOString(), expiresAt: new Date(at.getTime() + 7 * 86_400_000).toISOString(), mayApply: true, personal: true,
-      lines: ["ACME pays by transfer", "ACME moves to Bremen", "Kim is on leave"].map((text, i) => ({ n: i + 1, op: "add", text, sources: [TASK, MAIL, issue], origin: sessionId })),
+      lines: ["ACME pays by transfer", "ACME moves to Bremen", "Kim is on leave"].map((text, i) => ({ id: expect.any(String), n: i + 1, op: "add", text, about: ["ACME"], kind: "fact", until: i === 0 ? "2027-01-31" : null, sources: [TASK, MAIL, issue], origin: sessionId })),
     });
     await trigger(t.teamId, t.mine, { sessionId, sources: [TASK] });
     expect(await waiting(t.member, t.teamId), "not while the agent has work of it to do").toEqual([]);
@@ -746,6 +752,74 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     expect(logs.filter((line) => line.includes("shared note"))).toHaveLength(1);
   });
 
+  it("negative (ME10): the names of a note are its owner's to see, and one edited out of the text is not saved, nor kept for a part of another word", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const about = ["Kim", "Dr. Weber", "oncology", "Mon"];
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement({ text: "Kim is at Dr. Weber's oncology practice on Monday", about }));
+    expect((await waiting(t.member, t.teamId))[0].lines[0].about).toEqual(about);
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "edit", text: "KIM is away on Monday" }]);
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember").map((r) => ({ text: r.args.text, about: r.args.about }))).toEqual([{ text: "KIM is away on Monday", about: ["Kim"] }]);
+  });
+
+  it("negative (ME10): an answer to an old list never decides a note made since", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement({ text: "harmless" }));
+    const [{ id }] = (await waiting(t.member, t.teamId))[0].lines;
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "discard" }]);
+    await goesOn({ sessionId }, t.teamId, t.mine, [MAIL], statement({ text: "very private" }));
+    // The other view still shows "harmless", Share preselected.
+    expect((await decide(t.member, t.teamId, sessionId, [{ id, n: 1, action: "save" }])).status).toBe(409);
+    await tick();
+    expect(asked("remember")).toEqual([]);
+    expect((await waiting(t.member, t.teamId))[0].lines.map((line: { text: string }) => line.text)).toEqual(["very private"]);
+  });
+
+  it("ME10: work that cannot go on hides no list: its agent paused, its team held, its model credit used up", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+    const listed = async () => (await waiting(t.member, t.teamId)).length;
+    const pause = async (paused: boolean) => expect((await request(t.member, "POST", `/teams/${t.teamId}/agents/${t.mine}/${paused ? "pause" : "resume"}`)).status).toBeLessThan(300);
+    await pause(true);
+    await trigger(t.teamId, t.mine, { sessionId, sources: [MAIL] });
+    expect(await listed(), "paused").toBe(1);
+    await pause(false);
+    expect(await listed(), "about to work").toBe(0);
+    await inTeam(db, t.teamId, (tx) => tx.query(`UPDATE runs SET waiting_on = '{"kind":"credit"}' WHERE team_id = $1 AND session_id = $2 AND state = 'queued'`, [t.teamId, sessionId]));
+    expect(await listed(), "without credit").toBe(1);
+    await inTeam(db, t.teamId, (tx) => tx.query("UPDATE runs SET waiting_on = NULL WHERE team_id = $1 AND session_id = $2 AND state = 'queued'", [t.teamId, sessionId]));
+    await store.forTeam(t.teamId).setHeld("host", true, at.toISOString());
+    expect(await listed(), "held").toBe(1);
+  });
+
+  it("ME10: a shared note whose question the model account refuses is kept and tried again. Negative: with its agent removed it is gone, nobody asked", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }]);
+    anthropic.script({ status: 401, body: { type: "error", error: { type: "authentication_error", message: "no" } } });
+    await tick();
+    expect(await held(t.teamId)).toBe(1);
+    expect(asked("remember")).toEqual([]);
+    minutes(11);
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember")).toHaveLength(1);
+    expect(await held(t.teamId)).toBe(0);
+
+    const later = await learns(t.teamId, t.mine, [MAIL], statement());
+    await decide(t.member, t.teamId, later, [{ n: 1, action: "save" }]);
+    expect((await request(t.member, "DELETE", `/teams/${t.teamId}/agents/${t.mine}`)).status).toBeLessThan(300);
+    const calls = anthropic.requests.length;
+    await tick();
+    expect(await held(t.teamId)).toBe(0);
+    expect(anthropic.requests.length).toBe(calls);
+  });
+
   it("negative (ME10): another member or an admin 404, a malformed call 400, a line there is none of named `stale`; unanswered for 7 days it is dropped, unsaved; an account's deletion takes its agents' notes at once", async () => {
     const t = await team();
     const sessionId = await learns(t.teamId, t.mine, [MAIL], statement(), statement({ text: "ACME moves" }));
@@ -755,7 +829,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     const elsewhere = await team();
     expect((await decide(elsewhere.member, elsewhere.teamId, sessionId, [{ n: 1, action: "save" }])).status, "another team's").toBe(404);
     expect(await waiting(elsewhere.member, elsewhere.teamId)).toEqual([]);
-    for (const lines of [undefined, [], [{ n: 1, action: "keep" }], [{ n: "1", action: "save" }], [{ n: 1, action: "edit" }], [{ n: 1, action: "edit", text: " " }], [{ n: 1, action: "edit", text: "x".repeat(2_001) }], [{ n: 1, action: "save" }, { n: 1, action: "discard" }]])
+    for (const lines of [undefined, [], [{ n: 1, action: "keep" }], [{ n: "1", action: "save" }], [{ n: 1, action: "edit" }], [{ n: 1, action: "edit", text: " " }], [{ n: 1, action: "edit", text: "x".repeat(2_001) }], [{ n: 1, action: "save" }, { n: 1, action: "discard" }], [{ n: 1, action: "save", id: undefined }], [{ n: 1, action: "save", id: "1" }]])
       expect((await decide(t.member, t.teamId, sessionId, lines)).status, JSON.stringify(lines)?.slice(0, 80)).toBe(400);
     expect((await waiting(t.member, t.teamId))[0].lines).toHaveLength(2);
     expect((await decide(t.member, t.teamId, sessionId, [{ n: 2, action: "discard" }, { n: 9, action: "save" }])).body).toEqual({ applied: true, stale: [9] });
@@ -788,7 +862,12 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     expect((await request(t.other, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(403);
     expect(asked("forget_fact")).toEqual([]);
     expect((await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(204);
-    expect(asked("forget_fact").map((r) => r.args)).toEqual([{ fact: own.id, by: t.member.id }]);
+    expect(asked("forget_fact").map((r) => r.args), "only as it was checked").toEqual([{ fact: own.id, by: t.member.id, statements: own.statements.map((s) => s.id) }]);
+    // Another's agent added a wording since: the service deletes nothing.
+    answers["forget_fact"] = () => ({ forgotten: false });
+    expect(await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).toEqual({ status: 409, body: { error: "Changed meanwhile" } });
+    expect((await request(t.admin, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status, "an admin's names no wording: gone is gone").toBe(404);
+    expect(asked("forget_fact").at(-1)!.args).toEqual({ fact: own.id, by: t.admin.id });
   });
 });
 

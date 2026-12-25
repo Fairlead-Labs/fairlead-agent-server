@@ -76,7 +76,7 @@ export function createAccountDeletion({
         );
         await tx.query(`UPDATE agents SET profile_id = NULL WHERE team_id = $1 AND id IN (${owned}) AND profile_id IS NOT NULL`, [teamId, userId]);
         await tx.query(`DELETE FROM agent_credentials WHERE team_id = $1 AND agent_id IN (${owned})`, [teamId, userId]);
-        // What their agents noted for them alone; what they shared is the team's.
+        // What their agents noted and the memory does not hold yet, shared or not: no agent is left whose model is asked. What it holds is the team's.
         await tx.query(`DELETE FROM memory_notes WHERE team_id = $1 AND session_id IN (SELECT id FROM sessions WHERE team_id = $1 AND agent_id IN (${owned}))`, [teamId, userId]);
         await tx.query(`DELETE FROM oauth_pending WHERE team_id = $1 AND (user_id = $2 OR agent_id IN (${owned}))`, [teamId, userId]);
         await tx.query(
