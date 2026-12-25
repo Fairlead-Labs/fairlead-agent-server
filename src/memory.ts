@@ -113,30 +113,36 @@ export const readsNothing = (step: Pick<Step, "tool" | "sources">) => step.sourc
  * unknown or an empty list bound to the agent as `@host`, but one that
  * read nothing (`readsNothing`). `recalled`: the
  * sources of its recall steps (entries already confirmed), apart.
+ * `opened`: of what it read, the host's objects a trigger or an answer
+ * named alone; one that names several listed them.
  */
-export async function sourcesOfSession(runs: RunStore, teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ read: Source[]; recalled: Source[] }> {
+export async function sourcesOfSession(runs: RunStore, teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ read: Source[]; recalled: Source[]; opened: HostSource[] }> {
   const team = runs.forTeam(teamId);
-  const read: Source[] = (await team.listTriggers(session.id)).flatMap((trigger) => triggerSources(trigger, session.agentId));
+  const lists: Source[][] = (await team.listTriggers(session.id)).map((trigger) => triggerSources(trigger, session.agentId));
   const recalled: Source[] = [];
   for (const step of await team.listSessionSteps(session.id)) {
     if (step.kind !== "tool" || !step.tool) continue;
     if (step.tool === RECALL) recalled.push(...(step.sources ?? []));
     else if (readsNothing(step)) continue;
-    else if (step.sources && step.sources.length > 0) read.push(...step.sources);
-    else read.push({ connection: HOST_BOUND, agent: session.agentId });
+    else lists.push(step.sources && step.sources.length > 0 ? step.sources : [{ connection: HOST_BOUND, agent: session.agentId }]);
   }
-  return { read: uniqueSources(read), recalled: uniqueSources(recalled) };
+  const alone = lists.flatMap((list) => (list.length === 1 ? list : []));
+  return { read: uniqueSources(lists.flat()), recalled: uniqueSources(recalled), opened: uniqueSources(alone).filter(isHostSource) };
 }
 
 // ---- the host's source check
 
-/** May this agent read these objects? In order; any doubt is not true: false, or undefined when the check failed before answering it. */
+export type ObjectOwner = "team" | "person" | null;
+
 export interface SourceCheck {
+  /** May this agent read these objects? In order; any doubt is not true: false, or undefined when the check failed before answering it. */
   readable(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<(boolean | undefined)[]>;
+  /** Whose are these objects a personal agent read: the team's (whatever its rules of who reads them), its owner's own, or null when the host can't say. In order; undefined when the check failed. */
+  owners(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<ObjectOwner[] | undefined>;
 }
 
 /** Without a check, no host source is readable: entries holding one are not recalled. */
-export const noSourceCheck: SourceCheck = { readable: async (_team, _agent, sources) => sources.map(() => false) };
+export const noSourceCheck: SourceCheck = { readable: async (_team, _agent, sources) => sources.map(() => false), owners: async (_team, _agent, sources) => sources.map(() => null) };
 
 export const SOURCE_CHECK_BATCH = 100;
 
@@ -147,16 +153,18 @@ export const SOURCE_CHECK_BATCH = 100;
  * check. A failure, the deadline or a malformed answer ends the check: that
  * call's sources and every later one's are undefined (not answered), so an
  * entry is then not recalled, never one recalled wrongly, and the caller
- * knows to ask nothing more.
+ * knows to ask nothing more. The same with `whose: true` asks whose they
+ * are, answered `{ owners: ("team" | "person" | null)[] }`; there any failure
+ * leaves the whole question unanswered.
  */
 export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, timeoutMs = 10_000 }: { url: string; token: () => Promise<string>; fetch?: typeof fetch; timeoutMs?: number }): SourceCheck {
-  /** One call's answers; undefined when it failed. */
-  async function batch(teamId: string, agentId: string, sources: readonly HostSource[], signal: AbortSignal): Promise<boolean[] | undefined> {
+  /** One call's answers under `field`; undefined when it failed. */
+  async function batch<T>(about: { teamId: string; agentId: string; whose?: true }, field: string, isAnswer: (value: unknown) => value is T, sources: readonly HostSource[], signal: AbortSignal): Promise<T[] | undefined> {
     try {
       const response = await fetchImpl(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${await token()}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ teamId, agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })) }),
+        body: JSON.stringify({ teamId: about.teamId, agentId: about.agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })), ...(about.whose ? { whose: true } : {}) }),
         redirect: "error",
         signal,
       });
@@ -164,9 +172,8 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
         await response.body?.cancel().catch(() => {});
         return undefined;
       }
-      const answer = (await response.json()) as { readable?: unknown };
-      const readable = answer?.readable;
-      return Array.isArray(readable) && readable.length === sources.length && readable.every((r) => typeof r === "boolean") ? (readable as boolean[]) : undefined;
+      const answers = ((await response.json()) as Record<string, unknown> | null)?.[field];
+      return Array.isArray(answers) && answers.length === sources.length && answers.every(isAnswer) ? answers : undefined;
     } catch {
       return undefined;
     }
@@ -176,9 +183,19 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
       const out: (boolean | undefined)[] = sources.map(() => undefined);
       const signal = AbortSignal.timeout(timeoutMs);
       for (let i = 0; i < sources.length; i += SOURCE_CHECK_BATCH) {
-        const answers = await batch(teamId, agentId, sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
+        const answers = await batch({ teamId, agentId }, "readable", (value) => typeof value === "boolean", sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
         if (!answers) break;
         answers.forEach((readable, j) => (out[i + j] = readable));
+      }
+      return out;
+    },
+    async owners(teamId, agentId, sources) {
+      const out: ObjectOwner[] = [];
+      const signal = AbortSignal.timeout(timeoutMs);
+      for (let i = 0; i < sources.length; i += SOURCE_CHECK_BATCH) {
+        const answers = await batch({ teamId, agentId, whose: true }, "owners", (value) => value === "team" || value === "person" || value === null, sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
+        if (!answers) return undefined;
+        out.push(...answers);
       }
       return out;
     },
@@ -535,8 +552,9 @@ export function parseProposal(answer: string, shown: ReadonlySet<string>): { op:
  * One model call for a proposal, charged as the session's agent's: the
  * answer's text; `false` when no call was made now (the agent may not run,
  * its model or credit is not available): tried again, the attempt not
- * counted; undefined when the call failed (an outage, a refused or cut-off
- * answer): tried again, counted; null when it never can be made (the agent
+ * counted; undefined when the call failed (an outage), "" when it was paid
+ * for in vain (an answer refused, cut off, unknown or too late): tried
+ * again, counted; null when it never can be made (the agent
  * gone or without a model, a request the provider refused as such).
  */
 export type ProposalCall = (teamId: string, sessionId: string, system: string, text: string) => Promise<string | false | undefined | null>;
@@ -716,7 +734,7 @@ export function createMemory(deps: MemoryDependencies) {
       return undefined;
     }
     // A failed call (an outage, a refused or cut-off answer): the claim stays open for the retry.
-    if (answer === undefined) return failed();
+    if (answer === undefined || answer === "") return failed();
     if (answer === null) return drop();
     const parsed = parseProposal(answer, new Set(shown.map((e) => e.id)));
     if (!parsed || parsed.length === 0) return drop();

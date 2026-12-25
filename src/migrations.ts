@@ -853,6 +853,32 @@ const MOVED_TEAMS = [
      FOR EACH ROW WHEN (OLD.department_id IS DISTINCT FROM NEW.department_id) EXECUTE FUNCTION leave_profiles()`,
 ];
 
+/**
+ * A personal agent's notes (requirement 0005, *A personal agent's notes*):
+ * each waits for the agent's owner, sealed, until they share or discard it;
+ * a shared one until the memory service took it. They go with their session.
+ */
+const NOTES = [
+  `CREATE TABLE memory_notes (
+        id          uuid PRIMARY KEY,
+        team_id     text NOT NULL,
+        session_id  uuid NOT NULL,
+        n           integer NOT NULL,
+        note        jsonb NOT NULL,
+        sources     jsonb NOT NULL,
+        opened      jsonb NOT NULL,
+        created_at  timestamptz NOT NULL,
+        approved_by text,
+        approved_at timestamptz,
+        tried_at    timestamptz,
+        paid_tries  integer NOT NULL DEFAULT 0,
+        UNIQUE (team_id, session_id, n),
+        FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id) ON DELETE CASCADE,
+        CHECK ((approved_by IS NULL) = (approved_at IS NULL))
+      )`,
+  ...rls("memory_notes"),
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -878,6 +904,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0022-trigger-instruction", statements: TRIGGER_INSTRUCTION },
   { name: "0023-organization-profiles", statements: ORGANIZATION_PROFILES },
   { name: "0024-moved-teams-profiles", statements: MOVED_TEAMS },
+  { name: "0025-memory-notes", statements: NOTES },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */
