@@ -119,6 +119,8 @@ export interface StatementToSave extends Learned {
   /** The same when the call is made again. */
   id: string;
   sources: Source[];
+  /** Those of them the work opened itself, not only listed or recalled. */
+  opened: HostSource[];
   origin: string;
   suspicious: boolean;
   candidates: string[];
@@ -216,13 +218,39 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. */
     decide: async (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
       (await call<{ outcome: "done" | "stale" }>("decide", decision, shape({ outcome: oneOf(["done", "stale"]) }), teamId)).outcome,
-    /** Whether there was such a fact to delete. */
-    forget: async (teamId: string, what: { fact: string; by: string }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: (value) => typeof value === "boolean" }), teamId)).forgotten,
+    /** Whether there was such a fact to delete; with `statements`, one of exactly these. */
+    forget: async (teamId: string, what: { fact: string; by: string; statements?: string[] }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: (value) => typeof value === "boolean" }), teamId)).forgotten,
     forgetTeam: async (teamId: string) => void (await call("forget_team", {}, shape({ forgotten: number }), teamId)),
   };
 }
 
 export type MemoryService = ReturnType<typeof createMemoryService>;
+
+/**
+ * Saves a statement as `judge`, a model of the team's, answers the service's
+ * question whether it is known: asked once more when the memory changed
+ * meanwhile (`stale`) or the service could not read the answer. Undefined
+ * when the service took it, whatever became of it there; else why not.
+ */
+export async function saveStatement(service: MemoryService, teamId: string, agentId: string, statement: Omit<StatementToSave, "candidates" | "answer">, judge: (question: StatementCheck["question"]) => Promise<string | undefined>): Promise<string | undefined> {
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { question, candidates } = await service.check(teamId, statement);
+      const answer = await judge(question);
+      if (answer === undefined) return "no model answered";
+      const outcome = await service.remember(teamId, agentId, { ...statement, candidates, answer }).catch((error: unknown) => {
+        // An answer the service could not read is asked for once more, as after `stale`.
+        if (error instanceof MemoryServiceError && error.reason === "Refused") return "stale" as const;
+        throw error;
+      });
+      if (outcome !== "stale") return undefined;
+    }
+  } catch (error) {
+    if (!(error instanceof MemoryServiceError)) throw error;
+    return error.name;
+  }
+  return "asked twice, no answer to use";
+}
 
 // ---- what an agent reads and says
 
@@ -275,7 +303,7 @@ export const REMEMBER_TOOL: FunctionTool = {
   },
 };
 
-const isDay = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
+export const isDay = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
 
 /** The model's input to `remember`, checked as data; any other field of it counts for nothing. A string says what is wrong. */
 export function learnedOf(input: JsonObject): Learned | string {

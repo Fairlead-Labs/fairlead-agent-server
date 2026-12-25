@@ -31,18 +31,28 @@ an agent that could never have read where it came from.
    as [ADR 0005](0005-coordinators-summaries-memory.md) describes. The
    server signs in with its own credential and names the team and the
    agent in each call; the service trusts it for both.
-2. **A team's agents save themselves**, with the tool `remember`: one
-   statement per call. The coordinator has no such tool: it reads no source
-   itself. Nor has a personal agent: what a person tells it is theirs, and
-   the whole space reads what the memory holds. Nor has any agent
-   of a space that keeps no transcripts (a retention of 0 days): it would
-   keep here what it chose not to keep.
+2. **Agents save themselves**, with the tool `remember`: one statement per
+   call. The coordinator has no such tool: it reads no source itself. Nor
+   has any agent of a space that keeps no transcripts (a retention of 0
+   days): it would keep here what it chose not to keep. **A personal
+   agent's owner decides first**, unless its work drew on what is the
+   space's alone: whatever its person told it, whatever only they can read
+   and whatever nobody can say whose it is may be theirs, and the whole
+   space reads what the memory holds. The host says whose an object is.
+   A note its owner shares is the owner's word: it names them, not what it
+   came from, and every agent may use it that may read the space's own
+   sources of that work.
 3. **The server names a statement's sources, never the model.** A
    statement carries everything its session has read or recalled so far,
    and only an agent that may read all of it recalls the statement. The
    model may be wrong about where it learned something, or be told by what
    it read to leave a source out; either would show the statement to
-   agents that may not read its source.
+   agents that may not read its source. It also names those of them the
+   work opened itself, told from its steps: an answer that names one
+   object opened it, one that names several listed them. That decides
+   nobody's access. The service needs it to hold back what comes back from
+   the source of a deleted fact, without holding whatever was in the same
+   list.
 4. **What replaces a fact waits for the space's admins**, and so does a
    statement saved in a session with a suspected injection. Whatever else
    the service holds back waits for them too. They decide on what they
@@ -58,7 +68,10 @@ an agent that could never have read where it came from.
    metered and billed to the run. The service holds no model account of a
    space.
 6. **The agent hears only that it was noted.** Whether the statement was
-   saved, known or held may tell of facts it cannot read.
+   saved, known or held may tell of facts it cannot read. Known limit: an
+   agent that recalls its own statement afterwards finds it when it was
+   saved and not when it was held, so it can learn that something it may
+   not read contradicts it, never what.
 7. **`remember` is not stopped by a suspected injection.** The mark goes
    with the statement, and a person decides there. Stopping the run as
    well would ask a second person the same question. The mark also goes
@@ -66,8 +79,9 @@ an agent that could never have read where it came from.
    was written after the suspected read.
 8. **People see the whole memory, agents what their sources allow.** The
    memory is the space's: every member reads every statement and document
-   pointer, whatever an agent of theirs could recall. Admins alone decide,
-   delete and read what happened.
+   pointer, whatever an agent of theirs could recall. Admins alone decide
+   and read what happened, and delete; a member deletes what only their own
+   agents saved.
 9. **An outage costs a run its memory, never its work**: at a run's start
    it goes on without, and in a tool it is an error answer.
 
@@ -88,9 +102,16 @@ an agent that could never have read where it came from.
 - **The service calling a model itself:** it would need a model account of
   its own, and the space's text would go to a provider the space did not
   choose.
+- **A personal agent saving nothing:** what it learns from the space's own
+  work is the space's, and its owner is the one person who can say of the
+  rest what may be shared.
 - **A personal agent saving, its statements bound to itself:** nobody
   else's work would gain, and the space would read what a member told
   their own agent.
+- **Asking the owner in the run:** the work would wait for an answer it does
+  not need. The notes are collected, and the owner is asked once, after.
+- **The admins seeing what waits for an owner:** the question itself would
+  tell them what it asks permission for.
 - **People seeing only what an agent they may use could recall:** two
   members would see different memories, a check that fails would empty the
   list, and a contradiction of a fact only some may see could be shown to
@@ -104,7 +125,12 @@ an agent that could never have read where it came from.
 
 - A statement learned late in a long session has many sources, and few
   agents recall it. Beyond 100 the server refuses to save it.
-- Personal agents read the space's memory and add nothing to it.
+- A personal agent's note is judged by what its session had read and been
+  told until then: one made before anything personal is saved at once. A
+  host that does not say whose its objects are makes its owner decide on
+  every note.
+- What an owner lifts by sharing is their own claim to it. A source of the
+  space's that only some agents may read still binds the shared note.
 - What an agent read can become memory without a person seeing it, as
   long as it contradicts nothing and no injection was suspected. It is
   recalled in the untrusted envelope, by agents that may read its sources

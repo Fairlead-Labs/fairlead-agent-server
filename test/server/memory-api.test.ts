@@ -201,9 +201,8 @@ describe("proposals through the API (requirement 0005, ME1)", () => {
     expect((await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals, "nothing applied").toHaveLength(1);
   });
 
-  it("negative (ME1): under `personalSessions: owner` a proposal of another's personal agent's session is hidden from a member", async () => {
+  it("negative (ME1): by default (`personalSessions: owner`) a proposal of another's personal agent's session is hidden from a member", async () => {
     const t = await team();
-    expect((await request(t.admin, "PUT", `/teams/${t.teamId}/session-settings`, { personalSessions: "owner" })).status).toBe(200);
     const p = await proposal(t.teamId, t.theirs, [], [{ op: "add", text: "Theirs alone", sources: [], origin: "o" }]);
     expect((await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals).toEqual([]);
     expect((await request(t.member, "POST", `/teams/${t.teamId}/memory/proposals/${p.id}/apply`, { lines: [{ n: 1, action: "save" }] })).status).toBe(404);

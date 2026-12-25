@@ -927,7 +927,10 @@ export function createCoordination(deps: CoordinationDependencies) {
     for (const id of new Set(sessionIds)) {
       const session = await runs.forTeam(teamId).findSession(id);
       if (!session) known = false;
-      else for (const part of Object.values(await sourcesOfSession(runs, teamId, session))) read.push(...part);
+      else {
+        const drew = await sourcesOfSession(runs, teamId, session);
+        read.push(...drew.read, ...drew.recalled);
+      }
     }
     return carriedSources(read, binding, agent, known);
   }

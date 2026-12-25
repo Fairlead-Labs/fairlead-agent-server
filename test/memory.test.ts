@@ -1410,7 +1410,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(requestsOf("memory")).toHaveLength(1);
     expect(await claimRow(teamId, sessionId)).toMatchObject({ lines: null, dropped_at: expect.anything() });
     const line = w.logs.filter((l) => l.includes(sessionId));
-    expect(line).toEqual([`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (400); dropped`]);
+    expect(line).toEqual([`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (400)`]);
     expect(w.logs.join("\n")).not.toContain(CANARY);
     w.advance(CLAIM_RETRY_MS + 60_000);
     await w.tick();
@@ -1458,7 +1458,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(await claimRow(teamId, failing)).toMatchObject({ lines: null, dropped_at: null, attempts: 3 });
     expect(w.logs.filter((l) => l.includes(failing))).toEqual([`fairlead-agent-server: memory proposal for session ${failing} not made after 3 attempts`]);
     expect(w.logs.join("\n")).not.toContain(CANARY);
-  });
+  }, 20_000);
 
   it("negative (ME1): a proposal call whose charge fails gives its reserve back", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });

@@ -52,8 +52,10 @@ reads them at all.
    of values or a whole number in a range; an agent's cap of active
    sessions is one (`maxActiveSessions`), which an agent may replace with
    its own number, up to the installation's while teams may not change it.
-5. **A personal agent's sessions may be its owner's alone**
-   (`personalSessions: owner`). Everyone else, a team's admins included,
+5. **A personal agent's sessions are its owner's alone**, unless a team
+   opens them to its members (`personalSessions`, by default `owner`: such
+   an agent reads its owner's own things, and what of them reaches the
+   team is the owner's to say). Everyone else, a team's admins included,
    gets `404`, as for a session that does not exist, and the list and its
    counts leave them out. The host's triggers are not affected: the host
    is trusted for every team ([ADR 0006](0006-the-host.md)). A personal

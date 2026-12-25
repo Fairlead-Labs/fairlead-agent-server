@@ -5,7 +5,8 @@ import type { AddressInfo } from "node:net";
  * The host's source check over loopback HTTP, for tests (requirement 0005,
  * *The memory*): `POST` with the configured bearer, `{ teamId, agentId,
  * sources }` of at most 100, answered `{ readable }` in order by the
- * test's `readable` rule. `mode` makes it fail (500), answer malformed, or
+ * test's `readable` rule; with `whose: true` whose they are, `{ owners }` by
+ * its `owner` rule. `mode` makes it fail (500), answer malformed, or
  * hang (never answer), so a test sees each treated as unreadable.
  */
 export interface FakeSourceCheckSource {
@@ -18,9 +19,11 @@ export interface FakeSourceCheck {
   readonly url: string;
   readonly token: string;
   /** Every call as it came. */
-  readonly calls: { authorization: string; body: { teamId: string; agentId: string; sources: FakeSourceCheckSource[] } }[];
+  readonly calls: { authorization: string; body: { teamId: string; agentId: string; sources: FakeSourceCheckSource[]; whose?: true } }[];
   /** Whether the agent may read the object; default none. */
   readable: (teamId: string, agentId: string, source: FakeSourceCheckSource) => boolean;
+  /** Whose the object is, the team's or the agent's person's; default null, nobody can say. */
+  owner: (teamId: string, agentId: string, source: FakeSourceCheckSource) => "team" | "person" | null;
   mode: "ok" | "fail" | "malformed" | "hang";
   close(): Promise<void>;
 }
@@ -34,7 +37,7 @@ const read = (request: IncomingMessage) =>
   });
 
 export async function startFakeSourceCheck({ token = "source-check-token-of-the-host-0001" }: { token?: string } = {}): Promise<FakeSourceCheck> {
-  const fake = { token, calls: [], readable: () => false, mode: "ok" } as unknown as FakeSourceCheck & { url: string };
+  const fake = { token, calls: [], readable: () => false, owner: () => null, mode: "ok" } as unknown as FakeSourceCheck & { url: string };
   const server = createServer((incoming, outgoing) => {
     void read(incoming).then((raw) => {
       const send = (status: number, payload: unknown) => {
@@ -54,7 +57,8 @@ export async function startFakeSourceCheck({ token = "source-check-token-of-the-
       if (fake.mode === "hang") return;
       if (fake.mode === "fail") return send(500, { error: "failed" });
       if (fake.mode === "malformed") return send(200, { readable: body.sources.slice(1).map(() => true) });
-      return send(200, { readable: body.sources.map((source) => fake.readable(body.teamId, body.agentId, source)) });
+      const { teamId, agentId, sources, whose } = body;
+      return send(200, whose ? { owners: sources.map((source) => fake.owner(teamId, agentId, source)) } : { readable: sources.map((source) => fake.readable(teamId, agentId, source)) });
     });
   });
   // An idle connection is closed by the client only: a server timeout racing the client reusing it (a busy event loop) fails a call with ECONNRESET.
