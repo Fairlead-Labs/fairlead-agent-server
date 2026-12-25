@@ -91,6 +91,16 @@ start. Where the host manages `agents`, a leaked host credential makes
 and removes agents in every team: prefer a workload identity to a bearer
 token.
 
+**A memory service** (optional, [ADR 0012](adr/0012-a-memory-service.md)):
+`MEMORY_URL` is its MCP endpoint, asked and told in place of the server's
+own memory for every team ([requirement 0005](requirements/0005-coordinators-and-memory.md),
+*With a memory service*), each call 30 seconds at most (a service that was asleep first loads its model) and naming its team
+and agent (`Fairlead-Team`, `Fairlead-Agent`). The server signs in there
+with exactly one of `MEMORY_TOKEN`, a bearer token, and `MEMORY_AUDIENCE`,
+the audience of a Google identity token read from the metadata server.
+Keep `HOST_SOURCE_CHECK_URL` set beside it: the lists people read are
+still checked here. Unset, the server keeps its own memory.
+
 **Deleted accounts** (optional, all three or none): the sign-in service
 asks which teams an account is the only admin of at
 `POST /users/deletion-check` before it deletes the account, and tells the

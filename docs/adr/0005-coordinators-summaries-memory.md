@@ -6,7 +6,9 @@
   correcting them is not built yet), progress in the API (7) and
   information cheapest first (4: side questions and summaries read), and
   the memory in the server's own tables (8–10), and agents of the host
-  taking part (3, 8). A team's memory connection (9) is not built yet.
+  taking part (3, 8).
+- Amended by: [ADR 0012](0012-a-memory-service.md) (a memory service in
+  place of the server's own memory: 8 and 9).
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 
@@ -95,8 +97,9 @@ a space shows each of them what only one agent's grants reached.
 7. **Progress is in the API.** A session's state, its current run's state
    and its latest summary are readable through the API by whoever may read
    the session, so a client can show that work moves on.
-8. **One memory per space, and nothing enters it without a person.** No
-   agent, the coordinator included, writes memory. When a session ends,
+8. **One memory per space, and nothing enters the server's own without a
+   person.** No agent, the coordinator included, writes it (with a memory
+   service agents save themselves, [ADR 0012](0012-a-memory-service.md)). When a session ends,
    the server proposes what its work would change: entries new, changed
    and dropped. The session's owners save, edit or discard each one; what
    is not answered in 7 days is dropped. Every entry names its sources (the
@@ -115,11 +118,10 @@ a space shows each of them what only one agent's grants reached.
    no source (people's messages only), it carries none; another
    agent's binding is never carried over. An agent of the host recalls
    through the host by the same rule. People read and delete entries.
-9. **A default memory in the server, replaceable behind a small contract**
-   (`recall` for agents; confirmed changes written by the server). The
-   server implements it in its own tables with row-level security. A team
-   may mark one of its connections as its **memory**, which then receives
-   the confirmed changes and answers `recall` instead.
+9. **A default memory in the server, replaceable by a memory service.** The
+   server implements it in its own tables with row-level security. An
+   installation may configure a memory service in its place, for every
+   space ([ADR 0012](0012-a-memory-service.md)).
 10. **The same rules for every memory:** each entry records its source;
     recalled entries come back in the untrusted envelope; people can read
     and delete every entry; nothing crosses spaces.
@@ -148,8 +150,9 @@ a space shows each of them what only one agent's grants reached.
   visible to the whole project although a summary may draw on private
   sources, and editable there by anyone, so untrusted input to the next
   run.
-- **The coordinator, or any agent, writing memory:** content an agent read
-  would become memory without a person ever seeing it.
+- **The coordinator, or any agent, writing the server's own memory:**
+  content an agent read would become memory without a person ever seeing
+  it, and this memory cannot tell what contradicts a fact it holds.
 - **A memory per project only:** the same fact is learned again in every
   project.
 - **A space's memory open to every agent of the space:** an agent would
@@ -168,9 +171,10 @@ a space shows each of them what only one agent's grants reached.
   host connection offers one; a team's own connection without one makes
   its entries recalled by no agent but the one that read them.
 - The server gains tools of its own (`hand_over` for agents; delegating,
-  side questions and the records for the coordinator; `recall`); each
+  side questions and the records for the coordinator; `recall`; `remember`
+  with a memory service); each
   needs a negative test that it reaches nothing beyond the work.
-- Every memory change waits for a person, so memory grows only as fast as
-  people confirm it.
+- Every change of the server's own memory waits for a person, so it grows
+  only as fast as people confirm it.
 - The records, the summaries, the proposals and the progress read need
   tables and API routes, specified in requirement 0005.

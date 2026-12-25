@@ -9,7 +9,7 @@ import type { SealedValue, TeamSealer } from "./keys.js";
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { envelope } from "./prompt.js";
-import { carriedSources, heldConnections, HOST_BOUND, isAgentOnly, isHostSource, noSourceCheck, RECALL, sourcesOfSession, TRIGGER_BOUND, triggerSources, uniqueSources, type BoundSource, type HostSource, type Source, type SourceCheck } from "./memory.js";
+import { carriedSources, heldConnections, HOST_BOUND, isAgentOnly, isHostSource, noSourceCheck, readsNothing, RECALL, sourcesOfSession, TRIGGER_BOUND, triggerSources, uniqueSources, type BoundSource, type HostSource, type Source, type SourceCheck } from "./memory.js";
 import { ENDED_RUN_STATES, OPEN_RUN_STATES, sessionStatus, type Question, type Run, type RunStore, type Session } from "./store.js";
 import { WorkError, type Work } from "./work.js";
 
@@ -962,8 +962,8 @@ export function createCoordination(deps: CoordinationDependencies) {
         }
       for (const step of await runs.forTeam(teamId).listSessionSteps(sessionId)) {
         if (step.kind !== "tool" || !step.tool) continue;
-        // A recall of entries without sources only (what people told the team) used nothing of anyone's.
-        if (!step.sources || (step.sources.length === 0 && step.tool !== RECALL)) return sessionId;
+        // A recall of entries without sources only (what people told the team), or a statement saved, used nothing of anyone's.
+        if (!step.sources || (step.sources.length === 0 && !readsNothing(step))) return sessionId;
         for (const source of step.sources) {
           if (isHostSource(source)) host.push(source);
           else if (!bound(source, step.tool === RECALL)) return sessionId;

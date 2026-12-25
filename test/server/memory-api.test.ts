@@ -322,4 +322,12 @@ describe("entries through the API (requirement 0005, ME4)", () => {
     expect(await w.memory.recall(t.teamId, t.clerk, "ACME invoices"), "gone from recall at once").toEqual([]);
     expect(await texts(t.admin, t.teamId)).toEqual(["ACME invoices are secret"]);
   });
+
+  it("negative (ME8): without a memory service there is no history and no fact to decide or delete, an admin's call included", async () => {
+    const t = await team();
+    const id = randomUUID();
+    expect((await request(t.admin, "GET", `/teams/${t.teamId}/memory/history`)).status).toBe(404);
+    expect((await request(t.admin, "POST", `/teams/${t.teamId}/memory/facts/${id}/decision`, { decision: "add", replaces: null, statements: [id] })).status).toBe(404);
+    expect((await request(t.admin, "DELETE", `/teams/${t.teamId}/memory/facts/${id}`)).status).toBe(404);
+  });
 });
