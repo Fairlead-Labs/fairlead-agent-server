@@ -27,7 +27,8 @@
      outside agent does. Every check of the service applies unchanged.
    - Its own tools are a fixed list about the work: `read_playbook` today;
      `hand_over`, the coordinator's own tools and `recall` once
-     coordinators are built ([ADR 0005](0005-coordinators-summaries-memory.md)).
+     coordinators are built ([ADR 0005](0005-coordinators-summaries-memory.md));
+     `remember` with a memory service ([ADR 0012](0012-a-memory-service.md)).
      None reaches the server's code, configuration, database or keys.
    - No shell, files, code, browser, open web, skill registry or
      provider-hosted tool.
