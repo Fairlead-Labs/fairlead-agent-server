@@ -117,7 +117,8 @@ a space shows each of them what only one agent's grants reached.
    sources and is otherwise bound to the agent receiving it; known to hold
    no source (people's messages only), it carries none; another
    agent's binding is never carried over. An agent of the host recalls
-   through the host by the same rule. People read and delete entries.
+   through the host by the same rule. People of the space read
+   every entry; its admins delete any, whoever confirmed one that one.
 9. **A default memory in the server, replaceable by a memory service.** The
    server implements it in its own tables with row-level security. An
    installation may configure a memory service in its place, for every
