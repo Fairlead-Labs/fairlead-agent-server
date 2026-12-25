@@ -845,24 +845,6 @@ describe("the memory's bounds and races (requirement 0005, ME1, ME3)", () => {
     }
   });
 
-  it("negative (ME3): a source the host could not check now is not readable, and it alone: the rest of its call and every later one are asked and answered", async () => {
-    const { teamId, agent } = await w.team({ name: "Clerk" });
-    const away = S("YXdheQ");
-    w.sourceCheck.readable = (_team, _agent, source) => (source.id === away.id ? null : true);
-    const many = [away, ...Array.from({ length: 149 }, (_, i) => S(`aGVyZQ${i}`))];
-    const check = createHostSourceCheck({ url: w.sourceCheck.url, token: async () => w.sourceCheck.token });
-    w.sourceCheck.calls.splice(0);
-    expect(await check.readable(teamId, agent.id, many)).toEqual(many.map((s) => (s === away ? null : true)));
-    expect(w.sourceCheck.calls.map((c) => c.body.sources.length)).toEqual([100, 50]);
-
-    // More entries than one step of the ranking holds, the best ones all of the source that is away.
-    for (let i = 0; i < 55; i += 1) await remember(teamId, `ACME contact number ${i}`, [away]);
-    await remember(teamId, "The ACME file names among other people a contact for the invoices of the last year", [S("aGVyZQ")]);
-    w.sourceCheck.calls.splice(0);
-    expect((await w.memory.recall(teamId, agent.id, "ACME contact number")).map((r) => r.text)).toEqual(["The ACME file names among other people a contact for the invoices of the last year"]);
-    expect(w.sourceCheck.calls, "the next step still asks").toHaveLength(2);
-  });
-
   it("ME1: the proposal reads the latest summaries up to a budget, the oldest left out", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });
     const { sessionId } = await hostTrigger(teamId, agent.id);

@@ -715,7 +715,7 @@ export function createRunner(deps: RunnerDependencies) {
       let why = "asked twice, no answer to use";
       try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const { question, candidates } = await service.check(this.teamId, this.agent.id, learned);
+          const { question, candidates } = await service.check(this.teamId, learned);
           const answer = await this.judge(question);
           if (answer === undefined) {
             why = "no model answered";

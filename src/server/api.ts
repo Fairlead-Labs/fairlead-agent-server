@@ -1365,41 +1365,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   // ---- the memory (requirement 0005, ME1, ME4, ME8): entries read and deleted, proposals applied by the session's owners; with a memory service its facts, decided and deleted by admins
 
-  /** The agents a person may use in the space: its team agents and their own personal agents (never the coordinator). */
-  const usableAgents = async (c: Context<Env>) =>
-    (await agents.forTeam(teamOf(c)).listAgents()).filter((a) => a.kind === "agent" && a.removedAt === null && (a.ownerUserId === null || a.ownerUserId === me(c)));
-  /** Per entry, whether an agent the person may use may read its every source; `unsure`: not every source could be checked, so one said to be unreadable may not be. */
-  const readableFor = async (c: Context<Env>, entries: readonly { sources: readonly Source[] }[]) => {
-    // The agents' checks at once, each under its own deadline: a failed one leaves that agent's host sources unreadable.
-    const checked = await Promise.all((await usableAgents(c)).map((agent) => deps.memory!.readable(teamOf(c), agent.id, entries)));
-    return { seen: entries.map((_, i) => checked.some((agent) => agent.readable[i])), unsure: checked.some((agent) => agent.unsure) };
-  };
-  /** The entries the reader may see: an admin every one; a member those an agent they may use would recall (every source readable). */
-  const visibleEntries = async (c: Context<Env>, role: string) => {
-    const entries = await deps.memory!.opened(teamOf(c));
-    if (role === "admin" || entries.length === 0) return entries;
-    const { seen } = await readableFor(c, entries);
-    return entries.filter((_, i) => seen[i]);
-  };
-  /** The service's memory by the same rule, per statement and document; a fact without a statement to show is left out, and no other fact names it. Not `complete`: what is left out may be readable, it could not be checked. */
-  const visibleMemory = async (c: Context<Env>, role: string, service: MemoryService) => {
-    const all = await service.list(teamOf(c));
-    if (role === "admin") return { ...all, complete: true };
-    const statements = all.facts.flatMap((f) => f.statements);
-    const { seen, unsure } = await readableFor(c, [...statements, ...all.documents.map((d) => ({ sources: [d.source] }))]);
-    const shown = new Set(statements.filter((_, i) => seen[i]));
-    const facts = all.facts.map((f) => ({ ...f, statements: f.statements.filter((s) => shown.has(s)) })).filter((f) => f.statements.length > 0);
-    const ids = new Set(facts.map((f) => f.id));
-    const named = (id: string | null) => (id !== null && ids.has(id) ? id : null);
-    return { facts: facts.map((f) => ({ ...f, replaces: named(f.replaces), replacedBy: named(f.replacedBy) })), documents: all.documents.filter((_, i) => seen[statements.length + i]), complete: !unsure || seen.every(Boolean) };
-  };
+  // Everyone in the space sees the whole memory; what an agent recalls is its sources' matter.
   const entryView = ({ id, text, sources, origin, entry }: Awaited<ReturnType<Memory["opened"]>>[number]) => ({ id, text, sources, origin, confirmedBy: entry.confirmedBy, createdAt: entry.createdAt, updatedAt: entry.updatedAt });
 
   app.get("/teams/:teamId/memory", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
-    if (deps.memoryService) return c.json({ service: true, ...(await visibleMemory(c, role, deps.memoryService)), mayDecide: role === "admin" });
-    return c.json({ entries: (await visibleEntries(c, role)).map(entryView) });
+    if (deps.memoryService) return c.json({ service: true, ...(await deps.memoryService.list(teamOf(c))), mayDecide: role === "admin" });
+    return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
   });
 
   /** The memory service for a call of the space's admins; else its refusal. */
@@ -1443,11 +1416,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.memory || !role) return notFound(c, "Team not found");
     const entry = await deps.memory.store.forTeam(teamOf(c)).findEntry(c.req.param("entryId"));
     if (!entry) return notFound(c, "Entry not found");
-    // The space's admins delete any entry, whoever confirmed it the ones they confirmed; a member sees no entry they could not recall.
-    if (role !== "admin" && entry.confirmedBy !== me(c)) {
-      const visible = (await visibleEntries(c, role)).some((e) => e.id === entry.id);
-      return visible ? forbidden(c, "Team admin required") : notFound(c, "Entry not found");
-    }
+    // The space's admins delete any entry, whoever confirmed one that one.
+    if (role !== "admin" && entry.confirmedBy !== me(c)) return forbidden(c, "Team admin required");
     await deps.memory.store.forTeam(teamOf(c)).deleteEntry(entry.id);
     return c.body(null, 204);
   });
@@ -1458,13 +1428,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!session || (await hidden(teamOf(c), session, me(c), settings, seen))) return undefined;
     return { session, owns: proposal.ownerUserIds.length === 0 || proposal.ownerUserIds.includes(me(c)) };
   };
-  /**
-   * A proposal as a reader sees it. A change or drop of an entry the reader
-   * may not see (`visibleEntries`) lists no `entryId` or `old`, nor the
-   * sources the entry gave the line (a change's, a drop's), nor a drop's
-   * origin (the entry's): only that it changes or drops an entry not shown.
-   */
-  const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number, visible: () => Promise<ReadonlySet<string>>) => {
+  const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number) => {
     let opened;
     try {
       opened = await deps.memory!.linesOf(teamOf(c), proposal);
@@ -1473,19 +1437,9 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       deps.memory!.log("fairlead-agent-server: a memory proposal's lines did not open; left out");
       return undefined;
     }
-    const lines = [];
-    for (const [i, line] of opened.entries()) {
-      if (line.op === "add" || (await visible()).has(line.entryId!)) lines.push({ n: i + 1, ...line });
-      else lines.push({ n: i + 1, op: line.op, ...(line.text !== undefined ? { text: line.text } : {}), ...(line.op === "change" ? { origin: line.origin } : {}), entryShown: false });
-    }
+    const lines = opened.map((line, i) => ({ n: i + 1, ...line }));
     return { id: proposal.id, sessionId: proposal.sessionId, agentId: session.agentId, origin: session.origin, ownerUserIds: proposal.ownerUserIds, lines, createdAt: proposal.createdAt, expiresAt: deps.memory!.expiresAt(proposal, retentionDays), mayApply: owns };
   };
-  /** The ids of the entries the reader may see, read once per request and only when a line needs them. */
-  const visibleIds = (c: Context<Env>, role: string) => {
-    let ids: Promise<ReadonlySet<string>> | undefined;
-    return () => (ids ??= visibleEntries(c, role).then((entries) => new Set(entries.map((e) => e.id))));
-  };
-
   app.get("/teams/:teamId/memory/proposals", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
@@ -1494,11 +1448,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
     const seen = new Map<string, Agent | undefined>();
     const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    const visible = visibleIds(c, role);
     const proposals = [];
     for (const proposal of await deps.memory.store.forTeam(teamOf(c)).listOpenProposals()) {
       const found = deps.memory.isOpen(proposal, retentionDays) ? await proposalOf(c, proposal, settings, seen) : undefined;
-      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays, visible));
+      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays));
       if (view) proposals.push(view);
     }
     return c.json({ proposals });

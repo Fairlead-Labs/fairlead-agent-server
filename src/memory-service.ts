@@ -200,11 +200,12 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
   return {
     /** What answers the query best, of what the agent may read now. */
     recall: async (teamId: string, agentId: string, query: string) => call<Found>("recall", { query: query.slice(0, QUERY_MAX), connections: await held(teamId, agentId) }, FOUND, teamId, agentId),
-    check: async (teamId: string, agentId: string, { text: said, about }: Pick<Learned, "text" | "about">) =>
-      call<StatementCheck>("check_statement", { text: said, about, connections: await held(teamId, agentId) }, shape({ question: shape({ system: text, text }), candidates: each(text) }), teamId, agentId),
+    /** Compared with every fact of the team, whoever may read it: the question is a model's, never the agent's. */
+    check: (teamId: string, { text: said, about }: Pick<Learned, "text" | "about">) =>
+      call<StatementCheck>("check_statement", { text: said, about }, shape({ question: shape({ system: text, text }), candidates: each(text) }), teamId),
     /** `stale`: to be asked again from `check`. */
     remember: async (teamId: string, agentId: string, learned: StatementToSave) =>
-      (await call<{ outcome: "saved" | "known" | "held" | "stale" }>("remember", { ...learned, connections: await held(teamId, agentId) }, shape({ outcome: oneOf(["saved", "known", "held", "stale"]) }), teamId, agentId)).outcome,
+      (await call<{ outcome: "saved" | "known" | "held" | "stale" }>("remember", learned, shape({ outcome: oneOf(["saved", "known", "held", "stale"]) }), teamId, agentId)).outcome,
     /** The whole memory, for people. */
     async list(teamId: string): Promise<{ facts: MemoryFact[]; documents: MemoryDocument[] }> {
       const [{ facts }, { documents }] = await Promise.all([call<{ facts: MemoryFact[] }>("list_facts", {}, FACTS, teamId), call<{ documents: MemoryDocument[] }>("list_documents", {}, DOCUMENTS, teamId)]);

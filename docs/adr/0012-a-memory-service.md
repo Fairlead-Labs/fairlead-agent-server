@@ -34,7 +34,7 @@ an agent that could never have read where it came from.
 2. **A team's agents save themselves**, with the tool `remember`: one
    statement per call. The coordinator has no such tool: it reads no source
    itself. Nor has a personal agent: what a person tells it is theirs, and
-   the space's admins read everything the memory holds. Nor has any agent
+   the whole space reads what the memory holds. Nor has any agent
    of a space that keeps no transcripts (a retention of 0 days): it would
    keep here what it chose not to keep.
 3. **The server names a statement's sources, never the model.** A
@@ -49,7 +49,10 @@ an agent that could never have read where it came from.
    were shown: a statement added since makes the decision `stale`. What is
    new is current at once.
 5. **A model of the space answers whether a statement is known.** The
-   service words the question, from facts the agent may read; the server
+   service words the question from all the space's facts, those the agent
+   may not read included: a contradiction of one is put to a person, who
+   sees both. Saving therefore asks no source check, and an outage of the
+   host's costs no statement. The server
    puts it to the coordinator's model while the coordinator is on, else to
    the agent's own, and hands back the answer as it is. The call is
    metered and billed to the run. The service holds no model account of a
@@ -61,9 +64,10 @@ an agent that could never have read where it came from.
    well would ask a second person the same question. The mark also goes
    with work handed on to another session, since what that session is told
    was written after the suspected read.
-8. **People see the memory by the rule for recall**: a member the
-   statements and documents an agent they may use could read, the space's
-   admins all. Admins alone decide, delete and read what happened.
+8. **People see the whole memory, agents what their sources allow.** The
+   memory is the space's: every member reads every statement and document
+   pointer, whatever an agent of theirs could recall. Admins alone decide,
+   delete and read what happened.
 9. **An outage costs a run its memory, never its work**: at a run's start
    it goes on without, and in a tool it is an error answer.
 
@@ -85,8 +89,14 @@ an agent that could never have read where it came from.
   its own, and the space's text would go to a provider the space did not
   choose.
 - **A personal agent saving, its statements bound to itself:** nobody
-  else's work would gain, and the space's admins would read what a member
-  told their own agent.
+  else's work would gain, and the space would read what a member told
+  their own agent.
+- **People seeing only what an agent they may use could recall:** two
+  members would see different memories, a check that fails would empty the
+  list, and a contradiction of a fact only some may see could be shown to
+  nobody but admins.
+- **Comparing a statement only with what its agent may read:** what it
+  contradicts would stay beside it, both current, and nobody told.
 - **Both memories at once:** a fact would have two places to be corrected
   and deleted in.
 

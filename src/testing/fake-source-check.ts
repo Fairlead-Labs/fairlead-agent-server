@@ -19,8 +19,8 @@ export interface FakeSourceCheck {
   readonly token: string;
   /** Every call as it came. */
   readonly calls: { authorization: string; body: { teamId: string; agentId: string; sources: FakeSourceCheckSource[] } }[];
-  /** Whether the agent may read the object, null where the host can't check it now; default none. */
-  readable: (teamId: string, agentId: string, source: FakeSourceCheckSource) => boolean | null;
+  /** Whether the agent may read the object; default none. */
+  readable: (teamId: string, agentId: string, source: FakeSourceCheckSource) => boolean;
   mode: "ok" | "fail" | "malformed" | "hang";
   close(): Promise<void>;
 }

@@ -272,14 +272,14 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
     expect(first).toMatchObject({ team: t.teamId, agent: t.clerk });
     expect(first!.args).toEqual({
       ...statement(), until: "2027-01-31", id: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
-      sources: expect.any(Array), origin: sessionId, suspicious: false, connections: [connection], candidates: [], answer: NEW,
+      sources: expect.any(Array), origin: sessionId, suspicious: false, candidates: [], answer: NEW,
     });
     expect(first!.args.sources).toHaveLength(all.length);
     expect(first!.args.sources).toEqual(expect.arrayContaining(all));
     expect(second!.args.until).toBeNull();
     expect(second!.args.id).not.toBe(first!.args.id);
     expect(second!.args.sources, "a host answer that named none binds it to the agent").toEqual(expect.arrayContaining([...all, { connection: "@host", agent: t.clerk }]));
-    expect(asked("check_statement")[0]!.args).toEqual({ text: statement().text, about: ["ACME"], connections: [connection] });
+    expect(asked("check_statement")[0]).toEqual({ args: { text: statement().text, about: ["ACME"] }, team: t.teamId, agent: undefined });
   });
 
   it("ME6: what a person tells a team's agent has no source, a statement saved before it none either", async () => {
@@ -527,35 +527,24 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
   });
   const indexed = (source: HostSource) => ({ collection: "st-1", source, name: "Terms.docx", path: "/Terms.docx", where: "{}", version: "v1", passages: 2, indexedAt: "2026-11-20T09:00:00.000Z" });
 
-  it("ME8: an admin reads every fact and document; a member only the statements and documents an agent they may use could read, a fact without one left out and never named", async () => {
+  it("ME8: everyone in the team reads every fact and document, whatever their agents may recall, and the host's check is not asked. Negative: only admins may decide, an outsider 404", async () => {
     const t = await team();
-    const s = { clerk: S("Y2xlcms"), nobody: S("bm9ib2R5"), mine: S("bWluZQ") };
-    allowed.add(`${t.clerk}:${s.clerk.id}`).add(`${t.mine}:${s.mine.id}`);
-    const [shown, hidden, bound] = [randomUUID(), randomUUID(), randomUUID()];
+    const [held, old] = [randomUUID(), randomUUID()];
     const facts = [
-      saved(shown, [{ id: "1", sources: [s.clerk] }, { id: "2", sources: [s.clerk, s.nobody] }], { state: "held", reason: "replaces", replaces: hidden }),
-      saved(hidden, [{ id: "3", sources: [s.nobody] }], { replacedBy: shown }),
-      saved(bound, [{ id: "4", sources: [{ connection: "@host", agent: t.mine }] }], { state: "replaced", replacedBy: shown }),
+      saved(held, [{ id: "1", sources: [S("bm9ib2R5")] }], { state: "held", reason: "replaces", replaces: old }),
+      saved(old, [{ id: "2", sources: [{ connection: "@host", agent: t.mine }] }]),
     ];
-    const documents = [indexed(s.nobody), indexed(s.mine)];
+    const documents = [indexed(S("bm9ib2R5"))];
     answers["list_facts"] = () => ({ facts });
     answers["list_documents"] = () => ({ documents });
+    sourceCheck.mode = "fail";
+    sourceCheck.calls.splice(0);
     const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory`);
-    expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, complete: true, mayDecide: true } });
-    expect(await read(t.member)).toEqual({
-      status: 200,
-      body: { service: true, facts: [{ ...facts[0], replaces: null, statements: [facts[0]!.statements[0]] }, facts[2]], documents: [documents[1]], complete: true, mayDecide: false },
-    });
-    expect((await read(t.other)).body).toMatchObject({ facts: [{ id: shown }], documents: [] });
+    expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: true } });
+    for (const who of [t.member, t.other]) expect(await read(who)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: false } });
+    expect(sourceCheck.calls).toEqual([]);
     expect((await read(t.outsider)).status).toBe(404);
     expect(asked("list_facts").every((r) => r.team === t.teamId && r.agent === undefined)).toBe(true);
-    const rule = sourceCheck.readable;
-    sourceCheck.readable = (team, agentId, source) => (source.id === s.mine.id ? null : rule(team, agentId, source));
-    expect((await read(t.member)).body, "a source the host can't check now is left out, the rest shown, and it is said").toMatchObject({ facts: [{ id: shown }, { id: bound }], documents: [], complete: false });
-    sourceCheck.readable = rule;
-    sourceCheck.mode = "fail";
-    expect((await read(t.member)).body, "a failing check hides every host source, and says so").toMatchObject({ facts: [{ id: bound, replacedBy: null }], documents: [], complete: false });
-    expect((await read(t.admin)).body.complete, "an admin's list asks no check").toBe(true);
     expect(await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).toEqual({ status: 200, body: { proposals: [] } });
   });
 
