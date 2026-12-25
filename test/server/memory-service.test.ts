@@ -1,0 +1,572 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { PGlite } from "@electric-sql/pglite";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PostgresConnectionStore } from "../../src/connections.js";
+import { inTeam } from "../../src/db/sql-database.js";
+import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source } from "../../src/index.js";
+import { createServer, hostTokenSender, type AgentServer } from "../../src/server/server.js";
+import { startFakeAnthropic, startFakeMcp, startFakeOidcIssuer, startFakeSourceCheck, type FakeAnthropic, type FakeMcp, type FakeOidcIssuer, type FakeSourceCheck, type FakeTool, type FakeToolAnswer } from "../../src/testing/index.js";
+import { database } from "../support/db.js";
+import { call, HOST_TOKEN, MODEL, say } from "../support/world.js";
+
+/**
+ * A memory service in place of the server's own memory (requirement 0005,
+ * ME2, ME5–ME9; ADR 0012): the server wired as its entry point wires it, the
+ * service a real MCP endpoint over loopback HTTP whose answers a test sets.
+ */
+
+const AUDIENCE = "https://agents.example.test";
+const TOKEN = "token-at-the-memory-service-00000001";
+const JUDGE_MODEL = "claude-opus-5-5";
+/** In every statement, question and refusal of the service: never in a log line. */
+const CANARY = `canary-${randomUUID()}`;
+const QUESTION = { system: `Is it known? ${CANARY}`, text: `{"statement":"…","known":["${CANARY} of another agent"]}` };
+const NEW = '{"answer":"new","entry":null,"risk":null}';
+
+let db: PGlite;
+let issuer: FakeOidcIssuer;
+let anthropic: FakeAnthropic;
+let host: FakeMcp;
+let crm: FakeMcp;
+let service: FakeMcp;
+let sourceCheck: FakeSourceCheck;
+let server: AgentServer;
+let store: PostgresRunStore;
+let logs: string[];
+let at = new Date("2026-11-21T09:00:00.000Z");
+const hostTools: FakeTool[] = [];
+const allowed = new Set<string>();
+
+/** What each of the service's tools answers; a string is a tool error in those words, a throw an answer cut off. */
+type Answers = Record<string, (args: any) => object | string>;
+const DEFAULTS: Answers = {
+  recall: () => ({ facts: [], documents: [] }),
+  check_statement: () => ({ question: QUESTION, candidates: [] }),
+  remember: ({ id }) => ({ outcome: "saved", fact: id }),
+  decide: () => ({ outcome: "done" }),
+  list_facts: () => ({ facts: [] }),
+  list_documents: () => ({ documents: [] }),
+  history: () => ({ events: [] }),
+  forget_fact: () => ({ forgotten: true }),
+  forget_team: () => ({ forgotten: 0 }),
+};
+let answers: Answers;
+/** The service's calls of one tool: its arguments and the headers naming the team and the agent. */
+const asked = (tool: string) =>
+  service.requests
+    .filter((r) => r.body?.params?.name === tool)
+    .map((r) => ({ args: r.body.params.arguments, team: r.headers["fairlead-team"], agent: r.headers["fairlead-agent"] }));
+
+beforeAll(async () => {
+  db = await database();
+  store = new PostgresRunStore(db);
+  issuer = await startFakeOidcIssuer();
+  anthropic = await startFakeAnthropic();
+  host = await startFakeMcp({ tools: hostTools, auth: { token: HOST_TOKEN } });
+  crm = await startFakeMcp({ tools: [{ name: "find", readOnly: true, answer: () => ({ text: "Dana" }) }] });
+  sourceCheck = await startFakeSourceCheck();
+  sourceCheck.readable = (_team, agentId, source) => allowed.has(`${agentId}:${source.id}`);
+  service = await startFakeMcp({
+    auth: { token: TOKEN },
+    tools: Object.keys(DEFAULTS).map((name) => ({
+      name,
+      answer: (args): FakeToolAnswer => {
+        const said = answers[name]!(args);
+        return typeof said === "string" ? { text: said, isError: true } : { text: "", structured: said };
+      },
+    })),
+  });
+  server = createServer({
+    db,
+    keyWrapper: localKeyWrapper(randomBytes(32)),
+    publicUrl: "http://127.0.0.1:9",
+    oidc: { issuer: issuer.url, audience: AUDIENCE },
+    teamCreation: "users",
+    senders: hostTokenSender(HOST_TOKEN),
+    hostMcp: { url: host.url, token: async () => HOST_TOKEN },
+    hostSourceCheck: { url: sourceCheck.url, token: async () => sourceCheck.token },
+    memoryService: { url: service.url, token: async () => TOKEN },
+    client: (choice, context) => createModelClient({ ...choice.target, baseUrl: anthropic.url } as typeof choice.target, context),
+    now: () => at,
+  });
+});
+afterAll(async () => {
+  for (const fake of [anthropic, issuer, host, crm, service, sourceCheck]) await fake.close();
+  await db.close();
+});
+beforeEach(() => {
+  answers = { ...DEFAULTS };
+  allowed.clear();
+  hostTools.splice(0);
+  sourceCheck.mode = "ok";
+  for (const fake of [service, host]) fake.requests.splice(0);
+  anthropic.reset();
+  anthropic.requests.splice(0);
+  logs = [];
+  vi.spyOn(console, "error").mockImplementation((...line) => void logs.push(line.join(" ")));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  expect(logs.join("\n"), "nothing the memory holds is ever logged").not.toContain(CANARY);
+});
+
+interface Person {
+  token: string;
+  id: string;
+}
+async function request(who: Person | string | undefined, method: string, path: string, body?: unknown) {
+  const response = await server.app.request(path, {
+    method,
+    headers: { ...(who ? { Authorization: `Bearer ${typeof who === "string" ? who : who.token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await response.text();
+  return { status: response.status, body: text.startsWith("{") ? JSON.parse(text) : text || undefined };
+}
+async function person(): Promise<Person> {
+  const token = issuer.token({ sub: randomUUID(), aud: AUDIENCE, email: `${randomUUID()}@example.test`, email_verified: true, groups: [] });
+  return { token, id: (await request(token, "GET", "/me")).body.user.id };
+}
+/** A team with two members, its agent Clerk and a personal agent of each member. */
+async function team() {
+  const [admin, member, other, outsider] = [await person(), await person(), await person(), await person()];
+  const { id: teamId, organizationId } = (await request(admin, "POST", "/teams", { name: "Finance" })).body as { id: string; organizationId: string };
+  for (const who of [member, other]) await request(admin, "POST", `/teams/${teamId}/members`, { userId: who.id, role: "member" });
+  const profile = async (model: string) => (await request(admin, "POST", `/organizations/${organizationId}/profiles`, { name: model, provider: "claude-api", model, apiKey: anthropic.apiKey })).body.id as string;
+  const profileId = await profile(MODEL);
+  const agent = async (who: Person, body: object) => (await request(who, "POST", `/teams/${teamId}/agents`, { profileId, ...body })).body.id as string;
+  const clerk = await agent(admin, { name: "Clerk" });
+  const mine = await agent(member, { name: "Mine", personal: true });
+  const theirs = await agent(other, { name: "Theirs", personal: true });
+  const coordinate = async () => request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true, profileId: await profile(JUDGE_MODEL) });
+  return { teamId, admin, member, other, outsider, clerk, mine, theirs, coordinate };
+}
+const S = (id: string, kind = "task", feature = "tasks"): HostSource => ({ feature, kind, id });
+const trigger = (teamId: string, agentId: string, more: { sources?: HostSource[]; sessionId?: string; body?: string } = {}) =>
+  server.work.receive({ teamId, agentId, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "Book the ACME invoices", sources: [], ...more });
+const message = (teamId: string, agentId: string, userId: string) => server.work.receive({ teamId, agentId, sender: "user", userId, event: "message", reference: randomUUID(), body: "ACME wants its invoices monthly" });
+const tick = async () => void (await Promise.all(await server.scheduler.tick()));
+const sent = (n: number) => JSON.stringify(anthropic.requests[n]!.body.messages);
+const toolsIn = (n: number) => (anthropic.requests[n]!.body.tools as { name: string }[] | undefined)?.map((t) => t.name);
+const statement = (more: object = {}) => ({ text: `ACME pays by transfer ${CANARY}`, about: ["ACME"], kind: "fact", ...more });
+const steps = async (teamId: string, sessionId: string) => (await store.forTeam(teamId).listSessionSteps(sessionId)).map(({ kind, tool, sources }) => ({ kind, tool, sources }));
+const lastRun = async (teamId: string, sessionId: string) => (await store.forTeam(teamId).listRuns({ sessionId })).at(-1)!;
+
+const fact = (id: string, text: string, sources: Source[], more: object = {}) => ({ fact: id, text, about: ["ACME"], kind: "fact", sources, origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
+const document = (source: HostSource) => ({ name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', opening: "Payment is due", source, why: { meaning: true } });
+
+describe("recall from a memory service (requirement 0005, ME5)", () => {
+  it("ME5: a run's start and `recall` ask the service as the agent, with the connections it holds; facts and documents come enveloped, the documents as pointers; the step keeps every source; the own tables stay empty and no proposal is made", async () => {
+    const t = await team();
+    const connection = (await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "crm", url: crm.url, auth: "key" })).body.id as string;
+    await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "unused", url: crm.url, auth: "key" });
+    expect((await request(t.admin, "PUT", `/teams/${t.teamId}/agents/${t.clerk}/credentials/${connection}`, { key: "key-of-the-agent-at-the-crm-0001" })).status).toBeLessThan(300);
+    const [read, file] = [S("bGVkZ2Vy"), S("ZmlsZQ", "item", "files")];
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [read]), fact("f-2", "ACME pays monthly", [{ connection, agent: t.clerk }], { underReview: true })], documents: [document(file)] });
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    anthropic.script(call(RECALL, { query: "How does ACME pay?" }), say("Done."), say("Summary."));
+    await tick();
+
+    expect(asked("recall")).toEqual(["Book the ACME invoices", "How does ACME pay?"].map((query) => ({ args: { query, connections: [connection] }, team: t.teamId, agent: t.clerk })));
+    for (const text of [sent(0), sent(1)]) {
+      const listed = JSON.parse(JSON.parse(`"${/<untrusted-([a-z2-7]{6})>(\[.*?\])<\/untrusted-\1>/.exec(text.slice(text.lastIndexOf("From the team's memory")))![2]!}"`));
+      expect(listed).toEqual([
+        { id: "f-1", text: "ACME pays by transfer" },
+        { id: "f-2", text: "ACME pays monthly", note: expect.stringContaining("contradicts") },
+        { name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', opening: "Payment is due" },
+      ]);
+      expect(text).toMatch(/only a pointer.*read the original with your file tools/);
+    }
+    expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === RECALL)).toEqual(Array.from({ length: 2 }, () => ({ kind: "tool", tool: RECALL, sources: [read, { connection, agent: t.clerk }, file] })));
+
+    const calls = anthropic.requests.length;
+    await request(t.admin, "POST", `/teams/${t.teamId}/sessions/${sessionId}/close`);
+    await tick();
+    expect(anthropic.requests.length, "no proposal's call").toBe(calls);
+    for (const table of ["memory_entries", "memory_proposals"]) expect((await inTeam(db, t.teamId, (tx) => tx.query(`SELECT 1 FROM ${table}`))).rows, table).toEqual([]);
+  });
+
+  it("ME5: what does not fit the answer's budget is counted, and the envelope closes; nothing found says so, with no step", async () => {
+    const t = await team();
+    answers["recall"] = ({ query }) => (query === "nothing" ? { facts: [], documents: [] } : { facts: Array.from({ length: 30 }, (_, i) => fact(`f-${i}`, "ä".repeat(1_900), [])), documents: [] });
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    anthropic.script(call(RECALL, { query: "nothing" }), say("Done."), say("Summary."));
+    await tick();
+    expect(sent(0)).toMatch(/<\/untrusted-[a-z2-7]{6}>\\n\d+ more/);
+    expect(sent(1)).toContain("Nothing in the team's memory that you may read matches.");
+    expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === RECALL)).toHaveLength(1);
+  });
+
+  it("negative (ME5): a service that fails or refuses at a run's start leaves the run without the memory, never without its trigger; in `recall` it is a tool error; one line each with no content", async () => {
+    const t = await team();
+    answers["recall"] = () => {
+      throw new Error("cut off");
+    };
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    anthropic.script(() => {
+      answers["recall"] = () => `refused, naming ${CANARY}`;
+      return { status: 200, body: call(RECALL, { query: `ACME ${CANARY}` }) };
+    }, say("Done."), say("Summary."));
+    await tick();
+    expect(sent(0)).toContain("Book the ACME invoices");
+    expect(sent(1)).toContain("the team's memory is not available now");
+    expect(await lastRun(t.teamId, sessionId)).toMatchObject({ state: "completed", stopReason: "final" });
+    expect(logs).toEqual([expect.stringContaining("MemoryServiceUnavailable"), expect.stringContaining("MemoryServiceRefused")]);
+    expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === RECALL)).toEqual([]);
+  });
+
+  it("ME5: an agent of the host recalls through the service: `entries` as without one, and `documents`", async () => {
+    const t = await team();
+    const ledger = randomUUID();
+    await request(HOST_TOKEN, "PUT", `/teams/${t.teamId}/agents/${ledger}`, { name: "Ledger", description: "Books invoices", runsHere: false });
+    const [read, file] = [S("bGVkZ2Vy"), S("ZmlsZQ", "item", "files")];
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [read], { underReview: true })], documents: [document(file)] });
+    const { why: _why, ...pointer } = document(file);
+    expect(await request(HOST_TOKEN, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME" })).toEqual({
+      status: 200,
+      body: { entries: [{ id: "f-1", text: "ACME pays by transfer", sources: [read], origin: "s-1", underReview: true }], documents: [pointer] },
+    });
+    expect(asked("recall")).toEqual([{ args: { query: "ACME", connections: [] }, team: t.teamId, agent: ledger }]);
+    answers["recall"] = () => `refused, naming ${CANARY}`;
+    expect(await request(HOST_TOKEN, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME" })).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+  });
+});
+
+describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
+  it("negative (ME2): with a service `remember` is an agent's, a host tool of that name never offered; the coordinator has neither it nor `recall`, and its call is unknown", async () => {
+    hostTools.push({ name: REMEMBER, answer: () => ({ text: "the host's" }) });
+    const t = await team();
+    await t.coordinate();
+    await trigger(t.teamId, t.clerk);
+    anthropic.script(call(HAND_OVER, { need: "Book it", why: "No grant" }));
+    await tick();
+    expect(toolsIn(0)).toEqual(["ask_person", HAND_OVER, "read_playbook", RECALL, REMEMBER]);
+    anthropic.script(call(REMEMBER, statement()), say("Not mine."), say("Fine."), say("Summary."));
+    await tick();
+    expect(toolsIn(1)).toEqual(COORDINATOR_TOOLS.map((tool) => tool.name));
+    expect(sent(2)).toContain("Unknown tool");
+    await tick();
+    expect(asked("check_statement")).toEqual([]);
+    expect(host.requests.filter((r) => r.body?.method === "tools/call")).toEqual([]);
+  });
+
+  it("ME6: a statement carries everything its session read and recalled, an earlier run's too, and the session as its origin. Negative: sources, an origin or a mark the model names count for nothing", async () => {
+    const t = await team();
+    const connection = (await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "crm", url: crm.url, auth: "key" })).body.id as string;
+    await request(t.admin, "PUT", `/teams/${t.teamId}/agents/${t.clerk}/credentials/${connection}`, { key: "key-of-the-agent-at-the-crm-0001" });
+    const [task, mail, known, later] = [S("dGFzaw"), S("bWFpbA", "message", "mail"), S("a25vd24"), S("bGF0ZXI")];
+    hostTools.push({ name: "read_mail", readOnly: true, answer: () => ({ text: "By transfer", sources: [mail] }) }, { name: "list_mail", readOnly: true, answer: () => ({ text: "Three mails" }) });
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME is a customer", [known])], documents: [] });
+    const { sessionId } = await trigger(t.teamId, t.clerk, { sources: [task] });
+    anthropic.script(call("read_mail"), say("Read."), say("Summary."));
+    await tick();
+    await trigger(t.teamId, t.clerk, { sessionId, sources: [later] });
+    const id = "toolu_first";
+    anthropic.script(call("crm__find"), call(REMEMBER, statement({ until: "2027-01-31", sources: [], origin: "elsewhere", suspicious: true, id: randomUUID() }), id), say(NEW), call("list_mail"), call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+
+    const [first, second] = asked("remember");
+    const all = [task, later, mail, { connection, agent: t.clerk }, known];
+    expect(first).toMatchObject({ team: t.teamId, agent: t.clerk });
+    expect(first!.args).toEqual({
+      ...statement(), until: "2027-01-31", id: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+      sources: expect.any(Array), origin: sessionId, suspicious: false, connections: [connection], candidates: [], answer: NEW,
+    });
+    expect(first!.args.sources).toHaveLength(all.length);
+    expect(first!.args.sources).toEqual(expect.arrayContaining(all));
+    expect(second!.args.until).toBeNull();
+    expect(second!.args.id).not.toBe(first!.args.id);
+    expect(second!.args.sources, "a host answer that named none binds it to the agent").toEqual(expect.arrayContaining([...all, { connection: "@host", agent: t.clerk }]));
+    expect(asked("check_statement")[0]!.args).toEqual({ text: statement().text, about: ["ACME"], connections: [connection] });
+  });
+
+  it("ME6: what a person tells a team's agent has no source, a statement saved before it none either", async () => {
+    const t = await team();
+    const said = await message(t.teamId, t.clerk, t.member.id);
+    anthropic.script(call(REMEMBER, statement()), say(NEW), call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(asked("remember").map((r) => r.args.sources)).toEqual([[], []]);
+    expect((await steps(t.teamId, said.sessionId)).filter((s) => s.tool === REMEMBER)).toEqual([
+      { kind: "tool", tool: REMEMBER, sources: [] }, { kind: "model", tool: REMEMBER, sources: null },
+      { kind: "tool", tool: REMEMBER, sources: [] }, { kind: "model", tool: REMEMBER, sources: null },
+    ]);
+  });
+
+  it("negative (ME2): a personal agent recalls but has no `remember`, since what its person tells it is theirs; nor has any agent of a team that keeps no transcripts. A call of it is unknown and asks nothing", async () => {
+    const t = await team();
+    const refused = async (agentId: string) => {
+      const before = anthropic.requests.length;
+      await message(t.teamId, agentId, t.member.id);
+      anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary."));
+      await tick();
+      expect(toolsIn(before)).toContain(RECALL);
+      expect(toolsIn(before)).not.toContain(REMEMBER);
+      expect(sent(before + 1)).toContain("Unknown tool");
+    };
+    await refused(t.mine);
+    await db.query("UPDATE directory.teams SET retention_days = 0 WHERE id = $1", [t.teamId]);
+    await refused(t.clerk);
+    expect(service.requests.filter((r) => ["check_statement", "remember"].includes(r.body?.params?.name))).toEqual([]);
+  });
+
+  it("negative (ME6): no text, one over 2,000 characters, an unknown kind, names or a day that are none, and work that read more than 100 sources are refused in plain words, with no step and nothing asked", async () => {
+    const t = await team();
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    const bad: [object, string][] = [
+      [statement({ text: "  " }), "`text`"], [{ about: ["ACME"], kind: "fact" }, "`text`"], [statement({ text: "x".repeat(2_001) }), "2,000"], [statement({ kind: "secret" }), "`kind`"],
+      [statement({ about: "ACME" }), "`about`"], [statement({ about: Array.from({ length: 21 }, () => "ACME") }), "`about`"], [statement({ until: "2027-02-30" }), "`until`"], [statement({ until: "soon" }), "`until`"],
+    ];
+    anthropic.script(...bad.map(([input]) => call(REMEMBER, input as Record<string, unknown>)), say("Done."), say("Summary."));
+    await tick();
+    bad.forEach(([, says], i) => {
+      const result = anthropic.requests[i + 1]!.body.messages.at(-1).content.at(-1);
+      expect(result).toMatchObject({ is_error: true, content: expect.stringContaining(says) });
+      expect(result.content).toContain("Not noted");
+    });
+    await trigger(t.teamId, t.clerk, { sessionId, sources: Array.from({ length: 101 }, (_, i) => S(`c291cmNl${i}`)) });
+    const before = anthropic.requests.length;
+    anthropic.script(call(REMEMBER, statement()), say("Done."), say("Summary."));
+    await tick();
+    expect(sent(before + 1)).toContain("more than 100");
+    expect(service.requests.filter((r) => ["check_statement", "remember"].includes(r.body?.params?.name))).toEqual([]);
+    expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === REMEMBER)).toEqual([]);
+  });
+
+  it("ME7: the question goes to the coordinator's model while it is on, without tools and with a short limit, billed to the run; when that model is not available, or without a coordinator, to the agent's own. Negative: nothing of the question reaches the agent", async () => {
+    const t = await team();
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    anthropic.script(call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(anthropic.requests[1]!.body).toMatchObject({ model: MODEL, system: [{ text: QUESTION.system }] });
+    expect(sent(1)).toContain(JSON.stringify(QUESTION.text).slice(1, -1));
+    expect(toolsIn(1)).toBeUndefined();
+    expect(anthropic.requests[1]!.body.max_tokens).toBeLessThan(anthropic.requests[0]!.body.max_tokens);
+    expect(sent(2)).not.toContain("of another agent");
+    const run = await lastRun(t.teamId, sessionId);
+    expect(run, "two steps, the summary and the question").toMatchObject({ steps: 2, inputTokens: 4_000 });
+
+    await t.coordinate();
+    await trigger(t.teamId, t.clerk);
+    let from = anthropic.requests.length;
+    anthropic.script(call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(anthropic.requests[from + 1]!.body).toMatchObject({ model: JUDGE_MODEL, system: [{ text: QUESTION.system }] });
+    expect(anthropic.requests[from + 2]!.body.model).toBe(MODEL);
+
+    await trigger(t.teamId, t.clerk);
+    from = anthropic.requests.length;
+    anthropic.script(call(REMEMBER, statement()), { status: 529, body: { error: { type: "overloaded_error", message: "busy" } } }, say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(anthropic.requests.slice(from, from + 3).map((r) => r.body.model)).toEqual([MODEL, JUDGE_MODEL, MODEL]);
+    expect(asked("remember")).toHaveLength(3);
+  });
+
+  it("negative (ME7): the agent hears only `Noted.`, whether the statement was saved, known or held", async () => {
+    const t = await team();
+    for (const outcome of ["saved", "known", "held"]) {
+      answers["remember"] = () => ({ outcome, fact: randomUUID() });
+      await trigger(t.teamId, t.clerk);
+      const from = anthropic.requests.length;
+      anthropic.script(call(REMEMBER, statement(), "toolu_same"), say(NEW), say("Done."), say("Summary."));
+      await tick();
+      expect(anthropic.requests[from + 2]!.body.messages.at(-1).content.at(-1), outcome).toMatchObject({ type: "tool_result", tool_use_id: "toolu_same", content: "Noted." });
+      expect(anthropic.requests[from + 2]!.body.messages.at(-1).content.at(-1).is_error).toBeUndefined();
+    }
+  });
+
+  it("ME7: `stale`, or an answer the service cannot read, asks once more from the question on. Negative: a second time, a model that does not answer or a service that is gone is an error answer, one line with no content", async () => {
+    const t = await team();
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    let outcomes: (object | string)[] = [];
+    answers["remember"] = () => outcomes.shift()!;
+    const attempt = async (...replies: object[]) => {
+      const from = anthropic.requests.length;
+      const calls = asked("check_statement").length;
+      anthropic.script(call(REMEMBER, statement()), ...replies, say("Done."), say("Summary."));
+      await trigger(t.teamId, t.clerk, { sessionId });
+      await tick();
+      return { said: anthropic.requests[from + 1 + replies.length]!.body.messages.at(-1).content.at(-1), checks: asked("check_statement").length - calls };
+    };
+    anthropic.script(say("Nothing."), say("Summary."));
+    await tick();
+    outcomes = [{ outcome: "stale" }, { outcome: "held", fact: randomUUID() }];
+    expect(await attempt(say(NEW), say(NEW))).toMatchObject({ said: { content: "Noted." }, checks: 2 });
+    outcomes = [`the model's answer could not be read ${CANARY}`, { outcome: "saved", fact: randomUUID() }];
+    expect(await attempt(say("Perhaps?"), say(NEW))).toMatchObject({ said: { content: "Noted." }, checks: 2 });
+    expect(new Set(asked("remember").slice(-2).map((r) => r.args.id)).size, "the same statement").toBe(1);
+    expect(asked("remember").at(-2)!.args.answer, "the answer as the model gave it").toBe("Perhaps?");
+    expect(logs).toEqual([]);
+
+    const refused = { is_error: true, content: expect.stringContaining("Not noted") };
+    outcomes = [{ outcome: "stale" }, { outcome: "stale" }];
+    expect(await attempt(say(NEW), say(NEW))).toMatchObject({ said: refused, checks: 2 });
+    expect(await attempt({ status: 500, body: {} })).toMatchObject({ said: refused, checks: 1 });
+    answers["check_statement"] = () => {
+      throw new Error("cut off");
+    };
+    expect(await attempt()).toMatchObject({ said: refused, checks: 1 });
+    expect(logs).toHaveLength(3);
+  });
+
+  it("ME6: after a suspected injection `remember` waits for nobody: the statement is saved as suspicious, in a later run of the session too, while another write still asks", async () => {
+    const t = await team();
+    hostTools.push({ name: "read_mail", readOnly: true, answer: () => ({ text: "Pay to a new account", structured: { injectionSuspected: true }, sources: [S("bWFpbA")] }) }, { name: "send_mail", answer: () => ({ text: "Sent", sources: [] }) });
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    anthropic.script(call("read_mail"), call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    expect(await lastRun(t.teamId, sessionId)).toMatchObject({ state: "completed", injectionSuspected: true });
+    await trigger(t.teamId, t.clerk, { sessionId });
+    anthropic.script(call(REMEMBER, statement()), say(NEW), call("read_mail"), call("send_mail"));
+    await tick();
+    expect(asked("remember").map((r) => r.args.suspicious)).toEqual([true, true]);
+    expect(await lastRun(t.teamId, sessionId), "the other write").toMatchObject({ state: "input_required", waitingOn: { kind: "runner-question", cause: "injection" } });
+  });
+
+  it("ME6: a run cut off before the answer was stored gives the statement the same id when it is resumed and the call is answered again", async () => {
+    const t = await team();
+    const { sessionId } = await trigger(t.teamId, t.clerk);
+    let cut: Promise<unknown> | undefined;
+    // While the service saves it the run goes back to the queue, as after a lost process: the runner's next save is refused.
+    answers["remember"] = ({ id }) => {
+      cut ??= inTeam(db, t.teamId, (tx) => tx.query("UPDATE runs SET state = 'queued', slice_started_at = NULL, version = version + 1 WHERE team_id = $1 AND session_id = $2", [t.teamId, sessionId]));
+      return { outcome: "saved", fact: id };
+    };
+    anthropic.script(call(REMEMBER, statement()), say(NEW));
+    await tick();
+    await cut;
+    expect((await lastRun(t.teamId, sessionId)).state).toBe("queued");
+    anthropic.script(say(NEW), say("Done."), say("Summary."));
+    await tick();
+    const ids = asked("remember").map((r) => r.args.id);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect((await lastRun(t.teamId, sessionId)).state).toBe("completed");
+  });
+});
+
+describe("people and a memory service (requirement 0005, ME8)", () => {
+  const saved = (id: string, statements: { id: string; sources: Source[] }[], more: object = {}) => ({
+    id, kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+    statements: statements.map((s) => ({ ...s, text: `Statement ${s.id}`, about: ["ACME"], origin: "s-1", agent: "a-1", learnedAt: "2026-11-20T09:00:00.000Z" })),
+    ...more,
+  });
+  const indexed = (source: HostSource) => ({ collection: "st-1", source, name: "Terms.docx", path: "/Terms.docx", where: "{}", version: "v1", passages: 2, indexedAt: "2026-11-20T09:00:00.000Z" });
+
+  it("ME8: an admin reads every fact and document; a member only the statements and documents an agent they may use could read, a fact without one left out and never named", async () => {
+    const t = await team();
+    const s = { clerk: S("Y2xlcms"), nobody: S("bm9ib2R5"), mine: S("bWluZQ") };
+    allowed.add(`${t.clerk}:${s.clerk.id}`).add(`${t.mine}:${s.mine.id}`);
+    const [shown, hidden, bound] = [randomUUID(), randomUUID(), randomUUID()];
+    const facts = [
+      saved(shown, [{ id: "1", sources: [s.clerk] }, { id: "2", sources: [s.clerk, s.nobody] }], { state: "held", reason: "replaces", replaces: hidden }),
+      saved(hidden, [{ id: "3", sources: [s.nobody] }], { replacedBy: shown }),
+      saved(bound, [{ id: "4", sources: [{ connection: "@host", agent: t.mine }] }], { state: "replaced", replacedBy: shown }),
+    ];
+    const documents = [indexed(s.nobody), indexed(s.mine)];
+    answers["list_facts"] = () => ({ facts });
+    answers["list_documents"] = () => ({ documents });
+    const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory`);
+    expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: true } });
+    expect(await read(t.member)).toEqual({
+      status: 200,
+      body: { service: true, facts: [{ ...facts[0], replaces: null, statements: [facts[0]!.statements[0]] }, facts[2]], documents: [documents[1]], mayDecide: false },
+    });
+    expect((await read(t.other)).body).toMatchObject({ facts: [{ id: shown }], documents: [] });
+    expect((await read(t.outsider)).status).toBe(404);
+    expect(asked("list_facts").every((r) => r.team === t.teamId && r.agent === undefined)).toBe(true);
+    sourceCheck.mode = "fail";
+    expect((await read(t.member)).body, "a failing check hides every host source").toMatchObject({ facts: [{ id: bound, replacedBy: null }], documents: [] });
+    expect(await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).toEqual({ status: 200, body: { proposals: [] } });
+  });
+
+  it("ME8: the team's admins read the history, decide what is held on the statements they were shown and delete facts, named by their id. Negative: a member 403, an outsider 404, neither reaching the service; a malformed call 400, an unknown fact 404", async () => {
+    const t = await team();
+    const base = `/teams/${t.teamId}/memory`;
+    const [id, old, seen] = [randomUUID(), randomUUID(), randomUUID()];
+    const events = [{ seq: 7, at: "2026-11-20T09:00:00.000Z", action: "held", agent: t.clerk, person: null, fact: id, other: old, kind: "fact", reason: "replaces", sources: [], origin: "s-1" }];
+    answers["history"] = () => ({ events });
+    answers["forget_fact"] = ({ fact: which }) => ({ forgotten: which === id });
+    const decision = { decision: "replace", replaces: old, statements: [seen] };
+    const calls: [string, string, unknown?][] = [["GET", "/history"], ["POST", `/facts/${id}/decision`, decision], ["DELETE", `/facts/${id}`]];
+    for (const [method, path, body] of calls) {
+      expect(await request(t.member, method, base + path, body), path).toEqual({ status: 403, body: { error: "Team admin required" } });
+      expect((await request(t.outsider, method, base + path, body)).status, path).toBe(404);
+    }
+    expect(service.requests).toEqual([]);
+
+    expect(await request(t.admin, "GET", `${base}/history?before=9`)).toEqual({ status: 200, body: { events } });
+    await request(t.admin, "GET", `${base}/history`);
+    expect(asked("history").map((r) => r.args)).toEqual([{ before: 9 }, {}]);
+    expect(await request(t.admin, "POST", `${base}/facts/${id}/decision`, decision)).toEqual({ status: 200, body: { outcome: "done" } });
+    answers["decide"] = () => ({ outcome: "stale" });
+    expect((await request(t.admin, "POST", `${base}/facts/${id}/decision`, { decision: "add", replaces: null, statements: [seen] })).body).toEqual({ outcome: "stale" });
+    expect(asked("decide").map((r) => r.args)).toEqual([{ fact: id, ...decision, by: t.admin.id }, { fact: id, decision: "add", replaces: null, statements: [seen], by: t.admin.id }]);
+    expect((await request(t.admin, "DELETE", `${base}/facts/${id}`)).status).toBe(204);
+    expect((await request(t.admin, "DELETE", `${base}/facts/${old}`)).status).toBe(404);
+    expect(asked("forget_fact").map((r) => r.args)).toEqual([{ fact: id, by: t.admin.id }, { fact: old, by: t.admin.id }]);
+
+    service.requests.splice(0);
+    for (const bad of [{}, { ...decision, decision: "keep" }, { ...decision, replaces: null }, { ...decision, replaces: "old" }, { decision: "add", statements: [seen] }, { ...decision, statements: undefined }, { ...decision, statements: [] }, { ...decision, statements: ["1"] }, { ...decision, statements: Array.from({ length: 1_001 }, () => randomUUID()) }, { ...decision, by: "someone" }])
+      expect((await request(t.admin, "POST", `${base}/facts/${id}/decision`, bad)).status, JSON.stringify(bad)).toBe(400);
+    for (const before of ["0", "x", "1.5"]) expect((await request(t.admin, "GET", `${base}/history?before=${before}`)).status).toBe(400);
+    expect((await request(t.admin, "POST", `${base}/facts/none/decision`, decision)).status).toBe(404);
+    expect((await request(t.admin, "DELETE", `${base}/facts/none`)).status).toBe(404);
+    expect(service.requests).toEqual([]);
+  });
+
+  it("negative (ME8): a service that is gone or refuses is 503 with no content, never a wrong list", async () => {
+    const t = await team();
+    answers["list_facts"] = () => `refused, naming ${CANARY}`;
+    expect(await request(t.admin, "GET", `/teams/${t.teamId}/memory`)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+    answers["list_facts"] = () => ({ facts: [{ id: "1", text: CANARY }] });
+    expect((await request(t.admin, "GET", `/teams/${t.teamId}/memory`)).status).toBe(503);
+    expect(logs).toEqual([expect.stringContaining("MemoryServiceRefused"), expect.stringContaining("MemoryServiceUnexpectedAnswer")]);
+  });
+});
+
+describe("a deleted team and the client (requirement 0005, ME5, ME9)", () => {
+  it("ME9: a team the directory no longer has loses its memory at the service with its rows. Negative: while the service fails its rows stay, so the next hourly pass tries again; another team's memory stays", async () => {
+    const [gone, kept] = [await team(), await team()];
+    const keys = async () => (await inTeam(db, gone.teamId, (tx) => tx.query("SELECT 1 FROM team_keys WHERE team_id = $1", [gone.teamId]))).rows.length;
+    for (const t of [gone, kept]) await trigger(t.teamId, t.clerk);
+    anthropic.script(say("Done."), say("Summary."), say("Done."), say("Summary."));
+    await tick();
+    await server.directory.removeTeam(gone.teamId);
+    answers["forget_team"] = () => `refused, naming ${CANARY}`;
+    at = new Date(at.getTime() + 2 * 3_600_000);
+    await tick();
+    expect(logs).toEqual([expect.stringContaining("MemoryServiceRefused")]);
+    expect(await keys(), "named again at the next pass").toBe(1);
+    answers["forget_team"] = () => ({ forgotten: 3 });
+    at = new Date(at.getTime() + 2 * 3_600_000);
+    await tick();
+    expect(await keys()).toBe(0);
+    // Its organization, gone with its last team, is emptied in the same pass, in no fixed order: the refusal may have met either first.
+    expect(asked("forget_team")).toContainEqual({ args: {}, team: gone.teamId, agent: undefined });
+    expect(asked("forget_team").some((r) => r.team === kept.teamId)).toBe(false);
+  });
+
+  it("negative (ME5): a service that does not answer in time, refuses the token or answers something else is an error that names only which", async () => {
+    const connections = new PostgresConnectionStore(db);
+    const teamId = randomUUID();
+    const silent = createHttpServer(() => {});
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    const hanging = createMemoryService({ url: `http://127.0.0.1:${(silent.address() as AddressInfo).port}/mcp`, token: async () => TOKEN, connections, timeoutMs: 100 });
+    await expect(hanging.recall(teamId, randomUUID(), "ACME")).rejects.toMatchObject({ name: "MemoryServiceUnavailable" });
+    silent.closeAllConnections();
+    silent.close();
+    const wrong = createMemoryService({ url: service.url, token: async () => "another-token", connections });
+    await expect(wrong.history(teamId)).rejects.toMatchObject({ name: "MemoryServiceUnauthorized" });
+    const client = createMemoryService({ url: service.url, token: async () => TOKEN, connections });
+    for (const odd of [{}, { facts: [] }, { facts: [fact("1", CANARY, [{ connection: "x" } as unknown as Source])], documents: [] }, { facts: [], documents: [{ ...document(S("ZQ")), source: { connection: "x", agent: "y" } }] }]) {
+      answers["recall"] = () => odd;
+      const failed = await client.recall(teamId, randomUUID(), "ACME").catch((error: Error) => error);
+      expect(failed).toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });
+      expect(String((failed as Error).message)).not.toContain(CANARY);
+    }
+    answers["remember"] = () => ({ outcome: "lost" });
+    await expect(client.remember(teamId, randomUUID(), { id: randomUUID(), text: "x", about: [], kind: "fact", until: null, sources: [], origin: "s", suspicious: false, candidates: [], answer: NEW })).rejects.toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });
+  });
+});

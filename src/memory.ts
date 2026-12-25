@@ -5,7 +5,7 @@ import type { ConnectionStore } from "./connections.js";
 import type { SealedValue, TeamSealer } from "./keys.js";
 import type { FunctionTool } from "./model/index.js";
 import { envelope } from "./prompt.js";
-import type { RunStore, Session, Trigger } from "./store.js";
+import type { RunStore, Session, Step, Trigger } from "./store.js";
 
 /**
  * A space's memory (requirement 0005, *The memory*; ADR 0005 §8–10), in the
@@ -104,10 +104,14 @@ export function hostSourcesOf(raw: unknown): HostSource[] | null {
   return uniqueSources(sources) as HostSource[];
 }
 
+/** The server's own step that says it read nothing: a recall of what people told the team, a statement saved (ADR 0012). */
+export const readsNothing = (step: Pick<Step, "tool" | "sources">) => step.sources?.length === 0 && (step.tool === RECALL || step.tool === REMEMBER);
+
 /**
  * What a session read: each of its triggers (`triggerSources`), then its
  * runs' tool steps, a step's sources as kept; a step whose sources are
- * unknown or an empty list bound to the agent as `@host`. `recalled`: the
+ * unknown or an empty list bound to the agent as `@host`, but one that
+ * read nothing (`readsNothing`). `recalled`: the
  * sources of its recall steps (entries already confirmed), apart.
  */
 export async function sourcesOfSession(runs: RunStore, teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ read: Source[]; recalled: Source[] }> {
@@ -117,6 +121,7 @@ export async function sourcesOfSession(runs: RunStore, teamId: string, session: 
   for (const step of await team.listSessionSteps(session.id)) {
     if (step.kind !== "tool" || !step.tool) continue;
     if (step.tool === RECALL) recalled.push(...(step.sources ?? []));
+    else if (readsNothing(step)) continue;
     else if (step.sources && step.sources.length > 0) read.push(...step.sources);
     else read.push({ connection: HOST_BOUND, agent: session.agentId });
   }
@@ -423,6 +428,8 @@ export class PostgresMemoryStore implements MemoryStore {
 // ---- recall, proposals, applying
 
 export const RECALL = "recall" as const;
+/** An agent's own tool to save a statement, only with a memory service (`src/memory-service.ts`). */
+export const REMEMBER = "remember" as const;
 export const RECALL_TOOL: FunctionTool = {
   name: RECALL,
   description:
@@ -830,17 +837,21 @@ export function recalledEntry({ id, text, sources, origin }: Recalled): Recalled
   return { id, text: text.length > ENTRY_TEXT_MAX ? `${text.slice(0, ENTRY_TEXT_MAX)}…` : text, sources: kept, ...(kept.length < sources.length ? { moreSources: sources.length - kept.length } : {}), origin };
 }
 
-export function recalledText(recalled: readonly Recalled[], budget: number): string {
+/** The entries that fit `budget` as JSON, the first always, and how many were left out. */
+export function fitting(entries: readonly object[], budget: number): { shown: object[]; left: number } {
   const shown: object[] = [];
   let used = 0;
-  for (const found of recalled) {
-    const entry = recalledEntry(found);
+  for (const entry of entries) {
     const size = JSON.stringify(entry).length + 1;
     if (shown.length > 0 && used + size > budget - 500) break;
     shown.push(entry);
     used += size;
   }
-  const left = recalled.length - shown.length;
+  return { shown, left: entries.length - shown.length };
+}
+
+export function recalledText(recalled: readonly Recalled[], budget: number): string {
+  const { shown, left } = fitting(recalled.map(recalledEntry), budget);
   return (
     `From the team's memory (entries people confirmed from earlier work; check before relying on them), with their sources:\n${envelope(JSON.stringify(shown))}` +
     (left > 0 ? `\n${left} more ${left === 1 ? "entry" : "entries"} left out for length: recall with a narrower query.` : "")

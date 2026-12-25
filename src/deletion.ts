@@ -1,5 +1,6 @@
 import { inTeam, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { Directory } from "./directory/index.js";
+import type { MemoryService } from "./memory-service.js";
 import type { Work } from "./work.js";
 
 /**
@@ -17,7 +18,8 @@ import type { Work } from "./work.js";
  *
  * A team the directory no longer has (ADR 0009, rule 9) is emptied by the
  * scheduler's hourly pass: every row of the server's in it, and its agents'
- * directory rows if any are left.
+ * directory rows if any are left, after its memory at the memory service
+ * where there is one (ADR 0012).
  */
 
 /** A team's tables, children first (foreign keys), its key last. */
@@ -31,10 +33,13 @@ function emptyTeam(db: TransactionalSqlDatabase, teamId: string): Promise<void> 
   });
 }
 
-/** The teams the server holds rows of that the directory no longer has (`gone_teams()`, across row-level security, ids only), each emptied (rule 9). */
-export async function emptyGoneTeams(db: TransactionalSqlDatabase): Promise<string[]> {
+/** The teams the server holds rows of that the directory no longer has (`gone_teams()`, across row-level security, ids only), each emptied (rule 9), its memory at the service first: a failure there leaves the rows, by which the next pass finds the team again. An organization's id may be among them (its key is kept like a team's): the service holds nothing under it. */
+export async function emptyGoneTeams(db: TransactionalSqlDatabase, memoryService?: Pick<MemoryService, "forgetTeam">): Promise<string[]> {
   const { rows } = await db.query<{ team_id: string }>("SELECT team_id FROM gone_teams() AS team_id");
-  for (const { team_id: teamId } of rows) await emptyTeam(db, teamId);
+  for (const { team_id: teamId } of rows) {
+    await memoryService?.forgetTeam(teamId);
+    await emptyTeam(db, teamId);
+  }
   return rows.map((row) => row.team_id);
 }
 

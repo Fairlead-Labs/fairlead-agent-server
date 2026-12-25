@@ -552,8 +552,7 @@ review.
 
 - Private sources in team sessions (the service's mark and hiding a tool
   answer from all but the owners).
-- A team's task service and memory connection, and the coordinators'
-  side questions and waking ([requirement 0005](0005-coordinators-and-memory.md)).
+- A team's task service, and the coordinators' side questions and waking ([requirement 0005](0005-coordinators-and-memory.md)).
 - Usage limits per team, agent and user.
 - Owners correcting a session's summary (they read it today).
 - Trigger senders with a credential for one team, and a webhook per team.

@@ -5,12 +5,13 @@
   and the coordinator's credit (CO1–CO5, HO1–HO5, LP1–LP3), side
   questions and summaries read (SQ1–SQ2), agents of the host (OA1–OA10),
   summaries and progress
-  ([requirement 0001](0001-runs.md)), and the server's own memory
-  (ME1–ME4). Not built: waking the coordinator at a session's end and for
-  a daily review, closing and purging records, hand-overs from and to
-  personal agents, and a memory connection (ME5).
+  ([requirement 0001](0001-runs.md)), the server's own memory
+  (ME1–ME4) and a memory service in its place (ME5–ME9). Not built: waking
+  the coordinator at a session's end and for a daily review, closing and
+  purging records, and hand-overs from and to personal agents.
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md);
-  [ADR 0009](../adr/0009-agents-in-the-directory.md) for agents of the host.
+  [ADR 0009](../adr/0009-agents-in-the-directory.md) for agents of the host;
+  [ADR 0012](../adr/0012-a-memory-service.md) for a memory service.
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,
   sessions, work intake, connections).
@@ -332,6 +333,19 @@
 | `GET /teams/{team}/memory/proposals` | members | `{ proposals: [{ id, sessionId, agentId, origin, ownerUserIds, lines: [{ n, op, text?, entryId?, old?, sources, origin, entryShown? }], createdAt, expiresAt, mayApply }] }`, the open ones of sessions the reader may read; a change or drop of an entry the reader may not see (the list's rule) shows no `entryId`, `old` or entry sources (a drop no sources or origin) and `entryShown: false`; `expiresAt` the earlier of 7 days after `createdAt` and the team's retention |
 | `POST /teams/{team}/memory/proposals/{proposal}/apply` | the session's owners (every member when it has none) | `{ lines: [{ n, action: "save" \| "discard" \| "edit", text? }] }`, every line exactly once, `edit` never on a drop; 200 `{ applied: true, stale: [n] }`, `stale` the change and drop lines skipped because their entry no longer holds the text shown as `old`; a non-owner 403 `Not an owner` (admins too), a malformed body 400, an applied, dropped or expired proposal 409 |
 
+With a memory service these routes answer from it instead (ME8), a service
+that gives no answer to use `503 Memory unavailable`:
+
+| Route | Who | What |
+|----|----|----|
+| `GET /teams/{team}/memory` | members | `{ service: true, facts, documents, mayDecide }`. A fact is `{ id, kind, state: "current" \| "held" \| "replaced" \| "rejected", until, reason: "replaces" \| "injection" \| "payment" \| "access" \| "deleted" \| "decided" \| null, replaces, replacedBy, decision, decidedBy, createdAt, endedAt, statements: [{ id, text, about, sources, origin, agent, learnedAt }] }`, a document `{ collection, source, name, path, where, version, passages, indexedAt }`. Admins all; a member the statements and documents readable by a team agent or one of their own personal agents, a fact without one left out, and `replaces` and `replacedBy` null where that fact is not shown. A held fact with the reason `replaces` and `replaces` null contradicts something no longer current: it can be added or rejected only. `mayDecide` is true for admins |
+| `GET /teams/{team}/memory/history?before={seq}` | admins; a member 403 `Team admin required` | `{ events: [{ seq, at, action: "saved" \| "source_added" \| "held" \| "replace" \| "add" \| "reject" \| "deleted", agent, person, fact, other, kind, reason, sources, origin }] }`, newest first and without any text; `before` the last `seq` of the page before, not a positive whole number 400 |
+| `POST /teams/{team}/memory/facts/{fact}/decision` | admins; a member 403 | `{ decision: "replace" \| "add" \| "reject", replaces, statements }`, all three given and nothing else: `replaces` the old fact the person was shown or null (never with `replace`), `statements` the ids of the held fact's statements they were shown, 1 to 1,000; else 400. `{ outcome: "done" \| "stale" }`, `stale` when the fact is not held any more as it was shown |
+| `DELETE /teams/{team}/memory/facts/{fact}` | admins; a member 403 | 204, the fact gone with every statement; an unknown one 404 |
+| `GET /teams/{team}/memory/proposals` | members | `{ proposals: [] }` |
+
+Without a service the history and the facts are 404.
+
 A session's read names its record as `recordId` when the reader may read
 it, and lists `parkedHandOvers: [{ id, agentId, agentName, need, createdAt,
 until }]`: its hand-overs parked with an agent of the host (`agentId` and
@@ -373,12 +387,13 @@ another team's) is `404`.
 | `GET /teams/{team}/outside-agents/{agent}/hand-overs` | `{ handOvers: [delivery] }`, those waiting for it, in the order they came; a delivery is `{ id, need, inHand, references, origin, createdAt, until }`, `need` the server's `in hand` text when `inHand` |
 | `POST /teams/{team}/outside-agents/{agent}/hand-overs/{handOver}/take` | `200` the delivery, the hand-over `started` by the agent; one not waiting for it (another's, taken, answered, withdrawn, past its wait, its handing run ended, unknown) `404` |
 | `POST /teams/{team}/outside-agents/{agent}/hand-overs/{handOver}/decline` | `204`, back to the coordinator; one not waiting for it `404` |
-| `POST /teams/{team}/outside-agents/{agent}/recall` | `{ query }` (1–2,000 characters, nothing else, else `400`): `{ entries: [{ id, text, sources, moreSources?, origin }] }`, at most 8, each text at 2,000 characters and its sources at 2,000 (the rest counted) |
+| `POST /teams/{team}/outside-agents/{agent}/recall` | `{ query }` (1–2,000 characters, nothing else, else `400`): `{ entries: [{ id, text, sources, moreSources?, origin }] }`, at most 8, each text at 2,000 characters and its sources at 2,000 (the rest counted); with a memory service an entry something newer contradicts is marked `underReview: true`, and `documents: [{ name, path, where, opening, source }]` comes beside `entries` |
 
 ## The memory
 
 - **One memory per space.** Nothing crosses spaces.
-- **Nothing is written without a person.** When a session ends (closed, or
+- **Nothing is written without a person** (but with a memory service,
+  below). When a session ends (closed, or
   idle past its close), the server makes one proposal from its runs'
   summaries: entries to add, to change (old and new text) and to drop, each
   with its sources (connection and object ids the session read) and its
@@ -396,9 +411,53 @@ another team's) is `404`.
 - **People** read the space's entries (the space's admins all; a member
   those they may recall through an agent they may use) and delete them; a
   deleted entry is gone at once from every recall.
-- **A memory connection.** A team may mark one connection as its memory;
-  it then receives the applied changes and answers `recall`, and the
-  server's own tables are not used.
+- **A memory service** may stand in place of the server's own memory, for
+  every space of the installation (*With a memory service*).
+
+### With a memory service
+
+`MEMORY_URL` ([configuration](../configuration.md)) names it. Then:
+
+- **Recall** asks it, at a run's start and by `recall`, as the agent and
+  with the ids of the team connections the agent holds an active
+  credential at. The agent reads facts (id, text, a note on one that
+  something newer contradicts) and documents (name, path, `where`,
+  `opening`), enveloped and within the answer's budget, and is told that
+  an opening is only a pointer and the original is read with its own file
+  tools. The step keeps the sources of everything that came back.
+- **`remember { text, about, kind, until? }`** is offered to a space's own
+  agents: not to the coordinator, not to a personal agent (what its person
+  tells it is theirs, and admins read the whole memory), and to none in a
+  space whose retention is 0 days. `text` 1 to 2,000 characters, `about` at most 20
+  full names of at most 200 characters, `kind` one of `practice`,
+  `decision`, `fact`, `lesson`, `preference`, `until` a day. Anything else
+  in the call counts for nothing.
+- **Sources** are everything the session has read and recalled so far, by
+  the rules below, whatever the model says. More than 100 and it is refused in plain words. The origin
+  is the session's id. A statement is `suspicious` when any run of the
+  session was marked for suspected injection; `remember` itself is not
+  held back by that mark.
+- **Known or new.** The service words a question from facts the agent may
+  read. The server puts it to the coordinator's model while the
+  coordinator is on, and to the agent's own model otherwise or when that
+  gives no answer: one call with no tools, at most 2,000 tokens out and 60
+  seconds, reserved, metered and billed to the run, a step of it named
+  `remember`. The answer goes back as the model gave it. `stale`, or an
+  answer the service refuses, and the question is asked once more.
+- **The agent hears `Noted.`** whether the statement was saved, known or
+  held; when it could not be handed over, an error answer. Its id comes
+  from the run and the call, so a call answered again after an
+  interruption saves nothing twice. The step reads nothing: it binds
+  nothing to the agent.
+- **People.** What replaces a fact, comes from a session with a suspected
+  injection or is held by the service for another reason waits for the
+  space's admins.
+- **No proposal is made** and the server's own tables stay empty. A team's
+  retention does not reach what the service keeps. A team the directory no
+  longer has loses its memory there before its rows here, so a failure is
+  tried again by the next hourly pass.
+- A failure is logged as its kind alone, never what the service or the
+  model said.
 
 ### How the memory is built
 
@@ -563,7 +622,11 @@ another team's) is `404`.
 | LP2 | At the month's cap every hand-over is declined with the cap's text and `coordinator.capped` sent; the next month starts at 0. Negative: a cap below 1, above 10,000 or not an integer 400; a member 403 | `test/coordinator.test.ts`, `test/server/coordinator-api.test.ts` |
 | LP3 | The coordinator's model calls are charged to the space's credit, marked `coordinator` in usage | `test/credit.test.ts` |
 | ME1 | A session's end makes one proposal (add, change, drop, each with sources and origin); its owners apply it line by line. Negative: a non-owner 403; nothing is written before it is applied; a proposal older than 7 days is dropped and writes nothing; a change or drop of an entry changed since is skipped and named `stale`; an applied or dropped proposal keeps no lines. A host trigger contributes the sources it names (malformed ones 400), an empty list nothing (no binding), else it is bound to the agent; a delegated hand-over what its record's sessions read, an answer or decline in the coordinator's own words what its run drew on, known to hold no source nothing (no binding), a withheld one or the server's own text none; a person's message none, its entries every agent's of the space; the proposal reads the latest summaries within its budget, only those kept past the retention until it is made, an open session's too; an interrupted or failed call taken up again (a refused or cut-off answer included), 3 attempts, the last failure logged with the session's id only, an attempt that made no call (a refused credit, a hold, a summary that does not open now) not counted, a slow attempt whose claim was taken up again writing nothing, an answer with no valid line or a request the provider refused as such (a 4xx but 429) not; a paused agent's session and a personal agent's whose owner left wait until it may run, a removed agent's or one without a model is dropped at once; a team whose retention is 0 days gets none, no call made, and keeps no summary for one; the call's output limit its runs'; a summary that does not open is kept for the proposal; a proposal whose lines do not open is left out of the list; a change or drop of an entry the reader may not see is listed without it, and an edit of a drop is 400; a recall's sources not counted toward the cap; at most 2 calls in flight per team and 4 in all; `expiresAt` the earlier of 7 days and the retention, the purge stamped with the server's clock | `test/memory.test.ts`, `test/server/memory-api.test.ts` |
-| ME2 | Negative: no tool writes memory, the coordinator's included | `test/memory.test.ts` |
+| ME2 | Negative: no tool writes the server's own memory, the coordinator's included; `remember` is offered only with a memory service, never to the coordinator, a personal agent or a space that keeps no transcripts, whose call of it is unknown, and a host tool of that name is then never offered | `test/memory.test.ts`, `test/server/memory-service.test.ts` |
 | ME3 | Recall at a run's start and by `recall` returns only entries whose every source the agent may still read, enveloped with their sources; a source without a check is readable only by the agent that read it. Negative: an entry whose source the agent lost is never returned, a team connection's entry not once its agent lost its credential there, nor at a connection deleted and made again under its name (bound by the connection's id), one named `host` or `trigger` too (the server's bindings are `@host` and `@trigger`); a connection's step bound whatever its answer; another space's entries never; the server's own words never match; texts and sources are cut inside the envelope; a failed source check asks nothing more in that recall, and a person's list checks its agents at once; an entry that does not open is left out; a failed recall at a run's start loses no trigger, a failed `recall` is a tool error, an empty query or one over 2,000 characters too, with no step; a resumed run and a summary number their steps after the highest stored, a step whose insert failed keeping its number (a gap); for work the coordinator passes on the query is its `need` alone | `test/memory.test.ts` |
 | ME4 | People list and delete entries as allowed; a deleted entry is never recalled again. Negative: a member never lists an entry they could not recall through an agent they may use | `test/server/memory-api.test.ts` |
-| ME5 | With a memory connection the applied changes go to it and `recall` is answered by it; the server's tables stay empty | `test/memory.test.ts` |
+| ME5 | With a memory service a run's start, `recall` and an agent of the host's recall are answered by it, asked as the agent with the connections it holds; facts and documents come enveloped within the budget, the step keeping every source; no proposal is made and the server's tables stay empty. Without one nothing changes. Negative: a service that fails, refuses, does not answer in time or answers something else costs a run's start its memory only, is a tool error in `recall` and 503 to the host, one line each without content | `test/server/memory-service.test.ts`, `test/server/startup-config.test.ts` |
+| ME6 | A statement carries everything its session read and recalled, an earlier run's too, and the session as its origin; what a person told a team's agent has no source; after a suspected injection it is saved as suspicious and the run goes on, while another write still asks; a call answered again after an interruption gives the same id. Negative: sources, an origin or a mark the model names count for nothing; no text, one too long, an unknown kind, names or a day that are none, and more than 100 sources are refused in plain words, with no step and nothing asked | `test/server/memory-service.test.ts` |
+| ME7 | The question whether a statement is known goes to the coordinator's model while it is on, else or when that gives no answer to the agent's own, without tools, billed to the run; after `stale` or an answer the service refuses, once more. Negative: nothing of the question reaches the agent, which hears the same `Noted.` for saved, known and held; no answer the second time is an error answer | `test/server/memory-service.test.ts` |
+| ME8 | People read the service's facts and documents, admins all, a member those an agent they may use could read; admins read the history, decide what is held on the statements they were shown, and delete facts, each named by their user id. Negative: a member's decision, deletion or read of the history 403, an outsider's 404, neither reaching the service; a fact a member may not see is never named; a malformed decision 400; a failing service 503, never a wrong list; without a service no such route | `test/server/memory-service.test.ts`, `test/server/memory-api.test.ts` |
+| ME9 | A team the directory no longer has loses its memory at the service. Negative: while that fails its rows here stay, so the next hourly pass tries again; another team's memory stays | `test/server/memory-service.test.ts` |

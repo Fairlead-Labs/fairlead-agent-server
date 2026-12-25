@@ -64,7 +64,7 @@ export function createScheduler({
   runner: Runner;
   /** The teams' credit for instance models; without it no run waits on credit. */
   credit?: CreditStore;
-  /** The spaces' memory; without it no proposal is made. */
+  /** The spaces' memory; without it (a memory service in its place too) no proposal is made. */
   memory?: Memory;
   /** The spaces' coordinators: each pass, what was parked with an agent of the host is withdrawn or given back as due. */
   coordination?: Pick<Coordination, "returnUntaken">;
