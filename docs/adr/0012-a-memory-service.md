@@ -58,7 +58,9 @@ an agent that could never have read where it came from.
    saved, known or held may tell of facts it cannot read.
 7. **`remember` is not stopped by a suspected injection.** The mark goes
    with the statement, and a person decides there. Stopping the run as
-   well would ask a second person the same question.
+   well would ask a second person the same question. The mark also goes
+   with work handed on to another session, since what that session is told
+   was written after the suspected read.
 8. **People see the memory by the rule for recall**: a member the
    statements and documents an agent they may use could read, the space's
    admins all. Admins alone decide, delete and read what happened.
@@ -97,6 +99,8 @@ an agent that could never have read where it came from.
   long as it contradicts nothing and no injection was suspected. It is
   recalled in the untrusted envelope, by agents that may read its sources
   anyway, and admins can delete it.
+- An answer the coordinator words itself carries the sources of what it
+  read, not the mark: a statement saved from it is not suspicious by it.
 - A team's retention does not reach what the service keeps: facts stay
   until they are deleted, or the team is.
 - Entries of the server's own memory are not carried over when a service

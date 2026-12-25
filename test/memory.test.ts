@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { COORDINATOR_TOOLS, HAND_OVER, newRun } from "../src/index.js";
 import { inTeam } from "../src/db/sql-database.js";
 import { CONNECTION_NAME } from "../src/connections.js";
-import { CLAIM_RETRY_MS, createHostSourceCheck, HOST_BOUND, hostSourcesOf, parseProposal, RECALL, TRIGGER_BOUND, type HostSource, type Source } from "../src/memory.js";
+import { CLAIM_RETRY_MS, createHostSourceCheck, HOST_BOUND, hostSourcesOf, parseProposal, RECALL, REMEMBER, TRIGGER_BOUND, type HostSource, type Source } from "../src/memory.js";
 import { createScheduler, PROPOSALS_IN_ALL, PROPOSALS_PER_TEAM } from "../src/scheduler.js";
 import { createRunner, PROPOSAL_DEADLINE_MS } from "../src/runner.js";
 import { createModelClient } from "../src/model/index.js";
@@ -481,14 +481,17 @@ describe("sources from tool answers (requirement 0005, *The memory*)", () => {
     w.hostTools.push({ name: "read_task", readOnly: true, answer: () => ({ text: "Task", sources: [S("dGFzaw")] }) });
     w.hostTools.push({ name: "read_mail", readOnly: true, answer: () => ({ text: "Mail", sources: [{ feature: "Mail", kind: "message", id: "bWFpbA" }] }) });
     w.hostTools.push({ name: "list_mail", readOnly: true, answer: () => ({ text: "Mails" }) });
+    // The host's own tool of that name, offered without a memory service: an empty list, which must not pass for the server's step that read nothing.
+    w.hostTools.push({ name: REMEMBER, readOnly: true, answer: () => ({ text: "A note", sources: [] }) });
     const { sessionId } = await hostTrigger(teamId, agent.id);
-    plan("Clerk", call("read_task", {}), call("read_mail", {}), call("list_mail", {}), call("ledger__read_entry", {}), say("Done."), say("Summary."));
+    plan("Clerk", call("read_task", {}), call("read_mail", {}), call("list_mail", {}), call(REMEMBER, {}), call("ledger__read_entry", {}), say("Done."), say("Summary."));
     await w.tick();
     const steps = (await w.store.forTeam(teamId).listSessionSteps(sessionId)).filter((s) => s.kind === "tool");
     expect(steps.map((s) => [s.tool, s.sources])).toEqual([
       ["read_task", [S("dGFzaw")]],
       ["read_mail", null],
       ["list_mail", null],
+      [REMEMBER, null],
       ["ledger__read_entry", [{ connection: connection.id, agent: agent.id }]],
     ]);
   });
@@ -547,6 +550,7 @@ describe("in hand: the host's steps (requirement 0005, SQ2)", () => {
     ["a recall whose entry was bound to the receiving agent, who holds its connection", (c: string, _b: string, at: Ids) => ({ tool: RECALL, sources: [{ connection: at.crm, agent: c }], allow: [], holds: "crm" }), true],
     ["a recall whose entry was bound to the receiving agent, who no longer holds its connection", (c: string, _b: string, at: Ids) => ({ tool: RECALL, sources: [{ connection: at.crm, agent: c }], allow: [] }), false],
     ["a recall of entries without sources only (what people told the team)", () => ({ tool: RECALL, sources: [], allow: [] }), true],
+    ["a statement saved at a memory service", () => ({ tool: REMEMBER, sources: [], allow: [] }), true],
     ["a session from a person's message (no source), its step readable", (c: string) => ({ tool: "read_invoice", sources: [S9], allow: [c], trigger: "person" as const }), true],
     ["a session whose host trigger named a source the receiving agent may not read", (c: string) => ({ tool: "read_invoice", sources: [S9], allow: [c], trigger: "unreadable" as const }), false],
     ["a session whose host trigger named no source (bound to its agent)", (c: string) => ({ tool: "read_invoice", sources: [S9], allow: [c], trigger: "none" as const }), false],

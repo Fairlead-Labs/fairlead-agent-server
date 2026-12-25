@@ -33,13 +33,19 @@ function emptyTeam(db: TransactionalSqlDatabase, teamId: string): Promise<void> 
   });
 }
 
-/** The teams the server holds rows of that the directory no longer has (`gone_teams()`, across row-level security, ids only), each emptied (rule 9), its memory at the service first: a failure there leaves the rows, by which the next pass finds the team again. An organization's id may be among them (its key is kept like a team's): the service holds nothing under it. */
+/** The teams the server holds rows of that the directory no longer has (`gone_teams()`, across row-level security, ids only), each emptied (rule 9), its memory at the service first: a failure there leaves the rows, by which the next pass finds the team again, and the others are emptied before it is thrown. An organization's id may be among them (its key is kept like a team's): the service holds nothing under it. */
 export async function emptyGoneTeams(db: TransactionalSqlDatabase, memoryService?: Pick<MemoryService, "forgetTeam">): Promise<string[]> {
   const { rows } = await db.query<{ team_id: string }>("SELECT team_id FROM gone_teams() AS team_id");
+  const failed: unknown[] = [];
   for (const { team_id: teamId } of rows) {
-    await memoryService?.forgetTeam(teamId);
-    await emptyTeam(db, teamId);
+    try {
+      await memoryService?.forgetTeam(teamId);
+      await emptyTeam(db, teamId);
+    } catch (error) {
+      failed.push(error);
+    }
   }
+  if (failed.length > 0) throw failed[0];
   return rows.map((row) => row.team_id);
 }
 

@@ -1,5 +1,5 @@
 import type { ConnectionStore } from "./connections.js";
-import { createMcpClient, MCP_REVISION, McpAuthError, McpError, type CallOutcome } from "./mcp/client.js";
+import { createMcpClient, MCP_REVISION, McpAuthError, type CallOutcome } from "./mcp/client.js";
 import { ENTRY_TEXT_MAX, fitting, heldConnections, hostSourcesOf, RECALL_TOOL, REMEMBER, type HostSource, type Source } from "./memory.js";
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { envelope } from "./prompt.js";
@@ -188,7 +188,7 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     try {
       outcome = await client.callTool({ name: tool, inputSchema: {} }, args as JsonObject, { "Fairlead-Team": teamId, ...(agentId === undefined ? {} : { "Fairlead-Agent": agentId }) });
     } catch (error) {
-      throw new MemoryServiceError(error instanceof McpAuthError ? "Unauthorized" : error instanceof McpError ? "Refused" : "Unavailable");
+      throw new MemoryServiceError(error instanceof McpAuthError ? "Unauthorized" : "Unavailable");
     }
     if (outcome.kind === "result" && outcome.result.isError) throw new MemoryServiceError("Refused");
     const answer = outcome.kind === "result" ? outcome.result.structured : undefined;

@@ -122,7 +122,7 @@ export function createServer(options: ServerOptions): AgentServer {
     ...(options.coordinatorParkedHours !== undefined ? { parkedHours: options.coordinatorParkedHours } : {}),
   });
   const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, ...(memoryService ? { memoryService } : {}), now, ...(options.client ? { client: options.client } : {}) });
-  const scheduler = createScheduler({ store, agents, directory, runner, credit, ...(memoryService ? {} : { memory }), coordination, goneTeams: () => emptyGoneTeams(db, memoryService), now });
+  const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, proposes: !memoryService, coordination, goneTeams: () => emptyGoneTeams(db, memoryService), now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
   const app = new Hono();

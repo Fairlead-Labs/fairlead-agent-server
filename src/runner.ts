@@ -480,10 +480,19 @@ export function createRunner(deps: RunnerDependencies) {
 
     // ---- the steps
 
+    /** The 15-minute slice (RN7), but its margin, is used. */
+    private sliceUsed(): boolean {
+      return now().getTime() >= Date.parse(this.run.sliceStartedAt!) + RUN_SLICE_MS - SLICE_MARGIN_MS;
+    }
+
+    private limitReached() {
+      const { steps, inputTokens } = this.agent.effective.limits;
+      return steps !== null && this.run.steps >= steps ? ("steps-limit" as const) : inputTokens !== null && this.run.inputTokens >= inputTokens ? ("tokens-limit" as const) : undefined;
+    }
+
     private async loop(): Promise<WorkOutcome> {
       for (;;) {
-        const started = Date.parse(this.run.sliceStartedAt!);
-        if (now().getTime() >= started + RUN_SLICE_MS - SLICE_MARGIN_MS) {
+        if (this.sliceUsed()) {
           // The 15-minute slice (RN7): checkpointed, queued again, never ended.
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
@@ -494,8 +503,7 @@ export function createRunner(deps: RunnerDependencies) {
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
         }
-        const { steps, inputTokens } = this.agent.effective.limits;
-        const over = steps !== null && this.run.steps >= steps ? "steps-limit" : inputTokens !== null && this.run.inputTokens >= inputTokens ? "tokens-limit" : undefined;
+        const over = this.limitReached();
         if (over) return this.atLimit(over);
         if (this.run.steps > 0) {
           const fresh = await this.takeTriggers();
@@ -586,7 +594,12 @@ export function createRunner(deps: RunnerDependencies) {
       }
       // Not held after a suspected injection: the statement is saved as suspicious, and a person decides there.
       if (call.name === REMEMBER && this.savesAt) {
-        const refused = await this.remember(this.savesAt, call);
+        const refused =
+          this.priorCalls(call) >= 2
+            ? "you made exactly this call twice already; go on without it."
+            : this.sliceUsed() || this.limitReached()
+              ? "this step has used its time or tokens; go on without it."
+              : await this.remember(this.savesAt, call);
         return refused === undefined ? { result: { type: "tool_result", callId: call.id, content: "Noted." } } : fail(`Not noted: ${refused}`);
       }
       if (call.name === READ_PLAYBOOK) {
@@ -655,12 +668,12 @@ export function createRunner(deps: RunnerDependencies) {
 
     /**
      * What a host answer read (requirement 0005, *The memory*): its objects
-     * as it named them (unknown, null, when it named none or not as data),
+     * as it named them (unknown, null as stored, when it named none or not as data),
      * written onto every step of its call (a retry's, a task's polls).
      */
     private async noteSources(stepId: string, connection: string | null, result: ToolResult, callId: string | null) {
       const sources: Source[] | null = connection === null ? hostSourcesOf(result.sources) : null;
-      if (!sources) return;
+      if (!sources?.length) return;
       if (callId === null) await this.runs.setStepSources(stepId, sources);
       else await this.runs.setCallSources(this.run.id, callId, sources);
     }
@@ -694,7 +707,7 @@ export function createRunner(deps: RunnerDependencies) {
       const { read, recalled } = await sourcesOfSession(deps.store, this.teamId, this.session);
       const sources = uniqueSources([...read, ...recalled]);
       if (sources.length > STATEMENT_SOURCES_MAX) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
-      const suspicious = this.run.injectionSuspected || (await this.runs.listRuns({ sessionId: this.session.id })).some((run) => run.injectionSuspected);
+      const suspicious = this.run.injectionSuspected || (await this.runs.injectionSuspected(this.session.id));
       // The same id when a run cut off here answers the call again: the service then saves nothing twice.
       const hash = sha(`${this.run.id} ${call.id}`);
       const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
