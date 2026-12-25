@@ -130,9 +130,13 @@ export async function sourcesOfSession(runs: RunStore, teamId: string, session: 
 
 // ---- the host's source check
 
-/** May this agent read these objects? In order; any doubt is not true: false, or undefined when the check failed before answering it. */
+/**
+ * May this agent read these objects? In order; any doubt is not true: false,
+ * null where the host could not check that one now, undefined when the check
+ * itself failed before answering it, so that nothing more is worth asking.
+ */
 export interface SourceCheck {
-  readable(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<(boolean | undefined)[]>;
+  readable(teamId: string, agentId: string, sources: readonly HostSource[]): Promise<(boolean | null | undefined)[]>;
 }
 
 /** Without a check, no host source is readable: entries holding one are not recalled. */
@@ -142,8 +146,9 @@ export const SOURCE_CHECK_BATCH = 100;
 
 /**
  * The host's check (`HOST_SOURCE_CHECK_URL`): `POST { teamId, agentId,
- * sources }`, at most 100 sources a call, answered `{ readable: boolean[] }`
- * in order, the calls one after another under one deadline for the whole
+ * sources }`, at most 100 sources a call, answered `{ readable: (boolean |
+ * null)[] }` in order (null: could not be checked now, that source alone),
+ * the calls one after another under one deadline for the whole
  * check. A failure, the deadline or a malformed answer ends the check: that
  * call's sources and every later one's are undefined (not answered), so an
  * entry is then not recalled, never one recalled wrongly, and the caller
@@ -151,7 +156,7 @@ export const SOURCE_CHECK_BATCH = 100;
  */
 export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, timeoutMs = 10_000 }: { url: string; token: () => Promise<string>; fetch?: typeof fetch; timeoutMs?: number }): SourceCheck {
   /** One call's answers; undefined when it failed. */
-  async function batch(teamId: string, agentId: string, sources: readonly HostSource[], signal: AbortSignal): Promise<boolean[] | undefined> {
+  async function batch(teamId: string, agentId: string, sources: readonly HostSource[], signal: AbortSignal): Promise<(boolean | null)[] | undefined> {
     try {
       const response = await fetchImpl(url, {
         method: "POST",
@@ -166,14 +171,14 @@ export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, ti
       }
       const answer = (await response.json()) as { readable?: unknown };
       const readable = answer?.readable;
-      return Array.isArray(readable) && readable.length === sources.length && readable.every((r) => typeof r === "boolean") ? (readable as boolean[]) : undefined;
+      return Array.isArray(readable) && readable.length === sources.length && readable.every((r) => r === null || typeof r === "boolean") ? (readable as (boolean | null)[]) : undefined;
     } catch {
       return undefined;
     }
   }
   return {
     async readable(teamId, agentId, sources) {
-      const out: (boolean | undefined)[] = sources.map(() => undefined);
+      const out: (boolean | null | undefined)[] = sources.map(() => undefined);
       const signal = AbortSignal.timeout(timeoutMs);
       for (let i = 0; i < sources.length; i += SOURCE_CHECK_BATCH) {
         const answers = await batch(teamId, agentId, sources.slice(i, i + SOURCE_CHECK_BATCH), signal);
@@ -567,19 +572,21 @@ export function createMemory(deps: MemoryDependencies) {
    * credential there), judged first; the host's sources of the entries
    * still in question asked once for all of them, unless `noCheck` (an
    * earlier check failed: they are then unreadable). `failed`: the check
-   * failed now, so the caller asks it nothing more.
+   * failed now, so the caller asks it nothing more. `unsure`: an entry said
+   * to be unreadable may not be, no source of it refused but one not checked.
    */
-  async function readable(teamId: string, agentId: string, entries: readonly { sources: readonly Source[] }[], noCheck = false): Promise<{ readable: boolean[]; failed: boolean }> {
+  async function readable(teamId: string, agentId: string, entries: readonly { sources: readonly Source[] }[], noCheck = false): Promise<{ readable: boolean[]; failed: boolean; unsure: boolean }> {
     const atConnection = entries.some((e) => e.sources.some((s) => !isHostSource(s) && s.agent === agentId && !isAgentOnly(s)));
     const held = atConnection ? await heldConnections(deps.connections, teamId, agentId) : new Set<string>();
     const bound = entries.map((e) => e.sources.every((s) => isHostSource(s) || (s.agent === agentId && (isAgentOnly(s) || held.has(s.connection)))));
     const host = uniqueSources(entries.flatMap((e, i) => (bound[i] ? e.sources.filter(isHostSource) : []))) as HostSource[];
     const answers = host.length > 0 && !noCheck ? await check.readable(teamId, agentId, host) : [];
-    const ok = new Set(host.filter((_, i) => answers[i] === true).map(sourceKey));
-    return {
-      readable: entries.map((e, i) => bound[i]! && e.sources.every((s) => !isHostSource(s) || ok.has(sourceKey(s)))),
-      failed: answers.some((answer) => answer === undefined),
-    };
+    const answered = new Map(host.map((s, i) => [sourceKey(s), answers[i]]));
+    const said = entries.map((e, i) => {
+      const each = bound[i] ? e.sources.filter(isHostSource).map((s) => answered.get(sourceKey(s))) : [false];
+      return each.includes(false) ? false : each.every((one) => one === true) || undefined;
+    });
+    return { readable: said.map((one) => one === true), failed: answers.some((answer) => answer === undefined), unsure: said.includes(undefined) };
   }
 
   /**
@@ -608,7 +615,8 @@ export function createMemory(deps: MemoryDependencies) {
    * source of (ME3); never another space's. Entries bound to another agent
    * are left out before ranking; the ranking is checked 50 at a time until
    * `limit` are readable, 200 at most; after a failed check no host source
-   * is asked again, the rest of them unreadable.
+   * is asked again, the rest of them unreadable; one the host could not
+   * check is unreadable alone.
    */
   async function recall(teamId: string, agentId: string, query: string, limit = RECALL_LIMIT): Promise<Recalled[]> {
     const ranked = rank(query, await opened(teamId, agentId));

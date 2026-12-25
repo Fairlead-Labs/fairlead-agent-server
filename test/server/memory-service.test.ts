@@ -549,6 +549,10 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     expect((await read(t.other)).body).toMatchObject({ facts: [{ id: shown }], documents: [] });
     expect((await read(t.outsider)).status).toBe(404);
     expect(asked("list_facts").every((r) => r.team === t.teamId && r.agent === undefined)).toBe(true);
+    const rule = sourceCheck.readable;
+    sourceCheck.readable = (team, agentId, source) => (source.id === s.mine.id ? null : rule(team, agentId, source));
+    expect((await read(t.member)).body, "a source the host can't check now is left out, the rest shown, and it is said").toMatchObject({ facts: [{ id: shown }, { id: bound }], documents: [], complete: false });
+    sourceCheck.readable = rule;
     sourceCheck.mode = "fail";
     expect((await read(t.member)).body, "a failing check hides every host source, and says so").toMatchObject({ facts: [{ id: bound, replacedBy: null }], documents: [], complete: false });
     expect((await read(t.admin)).body.complete, "an admin's list asks no check").toBe(true);

@@ -1368,11 +1368,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   /** The agents a person may use in the space: its team agents and their own personal agents (never the coordinator). */
   const usableAgents = async (c: Context<Env>) =>
     (await agents.forTeam(teamOf(c)).listAgents()).filter((a) => a.kind === "agent" && a.removedAt === null && (a.ownerUserId === null || a.ownerUserId === me(c)));
-  /** Per entry, whether an agent the person may use may read its every source; `failed`: a check failed, so one said to be unreadable may not be. */
+  /** Per entry, whether an agent the person may use may read its every source; `unsure`: not every source could be checked, so one said to be unreadable may not be. */
   const readableFor = async (c: Context<Env>, entries: readonly { sources: readonly Source[] }[]) => {
     // The agents' checks at once, each under its own deadline: a failed one leaves that agent's host sources unreadable.
     const checked = await Promise.all((await usableAgents(c)).map((agent) => deps.memory!.readable(teamOf(c), agent.id, entries)));
-    return { seen: entries.map((_, i) => checked.some((agent) => agent.readable[i])), failed: checked.some((agent) => agent.failed) };
+    return { seen: entries.map((_, i) => checked.some((agent) => agent.readable[i])), unsure: checked.some((agent) => agent.unsure) };
   };
   /** The entries the reader may see: an admin every one; a member those an agent they may use would recall (every source readable). */
   const visibleEntries = async (c: Context<Env>, role: string) => {
@@ -1381,17 +1381,17 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const { seen } = await readableFor(c, entries);
     return entries.filter((_, i) => seen[i]);
   };
-  /** The service's memory by the same rule, per statement and document; a fact without a statement to show is left out, and no other fact names it. Not `complete`: what is left out may be readable, its check failed. */
+  /** The service's memory by the same rule, per statement and document; a fact without a statement to show is left out, and no other fact names it. Not `complete`: what is left out may be readable, it could not be checked. */
   const visibleMemory = async (c: Context<Env>, role: string, service: MemoryService) => {
     const all = await service.list(teamOf(c));
     if (role === "admin") return { ...all, complete: true };
     const statements = all.facts.flatMap((f) => f.statements);
-    const { seen, failed } = await readableFor(c, [...statements, ...all.documents.map((d) => ({ sources: [d.source] }))]);
+    const { seen, unsure } = await readableFor(c, [...statements, ...all.documents.map((d) => ({ sources: [d.source] }))]);
     const shown = new Set(statements.filter((_, i) => seen[i]));
     const facts = all.facts.map((f) => ({ ...f, statements: f.statements.filter((s) => shown.has(s)) })).filter((f) => f.statements.length > 0);
     const ids = new Set(facts.map((f) => f.id));
     const named = (id: string | null) => (id !== null && ids.has(id) ? id : null);
-    return { facts: facts.map((f) => ({ ...f, replaces: named(f.replaces), replacedBy: named(f.replacedBy) })), documents: all.documents.filter((_, i) => seen[statements.length + i]), complete: !failed || seen.every(Boolean) };
+    return { facts: facts.map((f) => ({ ...f, replaces: named(f.replaces), replacedBy: named(f.replacedBy) })), documents: all.documents.filter((_, i) => seen[statements.length + i]), complete: !unsure || seen.every(Boolean) };
   };
   const entryView = ({ id, text, sources, origin, entry }: Awaited<ReturnType<Memory["opened"]>>[number]) => ({ id, text, sources, origin, confirmedBy: entry.confirmedBy, createdAt: entry.createdAt, updatedAt: entry.updatedAt });
 
