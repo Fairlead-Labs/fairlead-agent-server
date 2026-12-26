@@ -850,7 +850,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     expect(asked("remember")).toHaveLength(1);
   });
 
-  it("negative (ME10): five shared notes that get no answer hold up no sixth, and one that never gets a usable one is asked about ever more rarely", async () => {
+  it("negative (ME10): five shared notes that get no answer hold up no sixth", async () => {
     const t = await team();
     whose({ [MAIL.id]: "person" });
     const refused = { status: 401, body: { type: "error", error: { type: "authentication_error", message: "no" } } };
@@ -862,21 +862,25 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     anthropic.script(refused, refused, refused, refused, say(NEW));
     await tick();
     expect(asked("remember").map((r) => r.args.text)).toEqual(["Note 6"]);
-
     await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
+  });
+
+  it("ME10: a shared note that gets no usable answer is asked about after 10 minutes, then after as long again as it has waited, 6 hours at most", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
     const never = await learns(t.teamId, t.mine, [MAIL], statement());
     await decide(t.member, t.teamId, never, [{ n: 1, action: "save" }]);
     answers["remember"] = () => "refused";
-    const before = asked("remember").length;
-    for (let i = 0; i < 24; i += 1) {
+    // Minutes since the last pass, and whether the note is due in this one; each try is paid for twice.
+    for (const [passed, due] of [[0, true], [9, false], [2, true], [10, false], [1, true], [21, false], [1, true], [24 * 60, true], [359, false], [1, true]] as const) {
+      minutes(passed);
+      const before = asked("remember").length;
       anthropic.reset();
       anthropic.script(say("?"), say("?"));
       await tick();
-      minutes(60);
+      expect(asked("remember").length - before, `${passed} minutes on`).toBe(due ? 2 : 0);
     }
-    const tries = (asked("remember").length - before) / 2;
-    expect(tries).toBeGreaterThan(4);
-    expect(tries, "a day's, each paid for twice").toBeLessThan(9);
+    anthropic.reset();
     await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
   });
 

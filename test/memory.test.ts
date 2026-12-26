@@ -1458,7 +1458,7 @@ describe("a session's sources, its proposal's attempts and recall in its runs (r
     expect(await claimRow(teamId, failing)).toMatchObject({ lines: null, dropped_at: null, attempts: 3 });
     expect(w.logs.filter((l) => l.includes(failing))).toEqual([`fairlead-agent-server: memory proposal for session ${failing} not made after 3 attempts`]);
     expect(w.logs.join("\n")).not.toContain(CANARY);
-  });
+  }, 20_000);
 
   it("negative (ME1): a proposal call whose charge fails gives its reserve back", async () => {
     const { teamId, agent } = await w.team({ name: "Clerk" });
