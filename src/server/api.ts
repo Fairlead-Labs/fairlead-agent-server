@@ -12,7 +12,7 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
-import { DECISIONS, MemoryServiceError, type MemoryDecision, type MemoryFact, type MemoryService } from "../memory-service.js";
+import { DECISIONS, isDay, MemoryServiceError, type MemoryDecision, type MemoryFact, type MemoryService } from "../memory-service.js";
 import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
@@ -1483,11 +1483,13 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (found && !found.owns) return forbidden(c, "Not an owner");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
-    // A note's answer names it by its own id: its number may be a later note's by now.
+    // A note's answer names it by its own id: its number may be a later note's by now. An edit may say its last day too.
     const answers = (given["lines"] as Json[]).map((line) => {
-      check(typeof line === "object" && line !== null && only(line, session ? ["id", "n", "action", "text"] : ["n", "action", "text"]) && (!session || (typeof line["id"] === "string" && UUID.test(line["id"]))) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
+      check(typeof line === "object" && line !== null && only(line, session ? ["id", "n", "action", "text", ...(line["action"] === "edit" ? ["until"] : [])] : ["n", "action", "text"]) && (!session || (typeof line["id"] === "string" && UUID.test(line["id"]))) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
       check(line["text"] === undefined || typeof line["text"] === "string");
-      return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}) };
+      const until = line["until"] as string | null | undefined;
+      check(until === undefined || until === null || isDay(until));
+      return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}), ...(until === undefined ? {} : { until }) };
     });
     const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
     const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!.id, me(c), answers, days));

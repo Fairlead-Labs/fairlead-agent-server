@@ -10,14 +10,17 @@ import type { RunStore, Session } from "./store.js";
  * team's alone saves as a team's agent does. Any other may hold what its
  * owner told the agent or what only they can read: its notes wait here,
  * sealed, for the owner alone, who shares, edits or discards each; not
- * answered in 7 days they are dropped. A shared note goes to the service as
+ * answered in 7 days they are dropped. A shared note, kept until then as
+ * long as the team keeps anything, goes to the service as
  * its owner's word (`person:<user>`), free of what was personal and of the
  * agent that read it, still under the team's own sources; then its row goes.
  */
 
 const DAY_MS = 86_400_000;
-/** A shared note the service did not take is handed over again this much later. */
-const RETRY_MS = 10 * 60_000;
+/** When a shared note the service did not take is due again: after 10 minutes, then as long again as it has waited, 6 hours at most. */
+const NEXT_TRY = "tried_at + greatest(interval '10 minutes', least(interval '6 hours', tried_at - approved_at))";
+/** The longest that work still going on hides a note from its owner. */
+const HIDDEN_MS = DAY_MS;
 /** Handed over per pass and team, one after another. */
 const PER_PASS = 5;
 
@@ -34,9 +37,10 @@ interface Waiting {
 }
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
-const wordsOf = (text: string) => ` ${(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ")} `;
-/** The note in its owner's words, with only the names they still hold: one edited out is not to be saved beside them. */
-const reworded = (note: Learned, text: string): Learned => ({ ...note, text, about: note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
+/** As written: "Will" is no name in "it will wait". */
+const wordsOf = (text: string) => ` ${(text.normalize("NFC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).join(" ")} `;
+/** The note in its owner's words, with only the names they still hold: one edited out is not to be saved beside them. Its last day as they say, else its own. */
+const reworded = (note: Learned, text: string, until = note.until): Learned => ({ ...note, text, until, about: note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
 
 export function createNotes({
   db, runs, sealer, service, check, now = () => new Date(), log = (line) => console.error(line),
@@ -83,7 +87,7 @@ export function createNotes({
       origin: `person:${approvedBy}`,
       suspicious: await runs.forTeam(teamId).injectionSuspected(sessionId!),
     };
-    // A call the model account refuses is no answer either: its key or its credit may be back within the note's 7 days.
+    // A call the model account refuses is no answer either: its key or its credit may be back while the note is kept.
     const why = await saveStatement(service, teamId, agentId!, statement, async ({ system, text }) => (await ask(teamId, sessionId!, system, text)) || undefined);
     if (why === undefined) await drop(teamId, id!);
     else log(`fairlead-agent-server: a shared note was not saved (${why}); tried again later`);
@@ -126,7 +130,8 @@ export function createNotes({
      * The person's own waiting notes, a list per piece of work, newest
      * first, in the shape of a proposal, all there is to a note with them.
      * Once the agent has stopped working on it, or cannot go on: paused, the
-     * team held, or out of credit, or its notes would lapse unseen.
+     * team held, or out of credit; and after a day whatever keeps it (a model
+     * account without quota, say), or its notes would lapse unseen.
      */
     async waiting(teamId: string, userId: string, retentionDays: number) {
       const { rows } = await tx(teamId, (t) =>
@@ -135,10 +140,10 @@ export function createNotes({
              FROM memory_notes n JOIN sessions s ON s.team_id = n.team_id AND s.id = n.session_id JOIN directory.agents d ON d.id = s.agent_id
              JOIN agents a ON a.team_id = n.team_id AND a.id = s.agent_id
             WHERE n.team_id = $1 AND d.owner_user_id::text = $2 AND d.removed_at IS NULL AND n.approved_at IS NULL AND n.created_at > $3
-              AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = n.team_id AND r.session_id = n.session_id
-                AND (r.state = 'working' OR r.state = 'queued' AND NOT a.paused AND r.waiting_on->>'kind' IS DISTINCT FROM 'credit' AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = n.team_id)))
+              AND (n.created_at <= $4 OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = n.team_id AND r.session_id = n.session_id
+                AND (r.state = 'working' OR r.state = 'queued' AND NOT a.paused AND r.waiting_on->>'kind' IS DISTINCT FROM 'credit' AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = n.team_id))))
             ORDER BY n.n`,
-          [teamId, userId, cutoff(retentionDays)],
+          [teamId, userId, cutoff(retentionDays), new Date(now().getTime() - HIDDEN_MS).toISOString()],
         ),
       );
       const lists = new Map<string, Waiting[]>();
@@ -167,7 +172,7 @@ export function createNotes({
     },
 
     /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. */
-    async decide(teamId: string, sessionId: string, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string }[], retentionDays: number): Promise<{ stale: number[] } | "closed" | "invalid"> {
+    async decide(teamId: string, sessionId: string, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string; until?: string | null }[], retentionDays: number): Promise<{ stale: number[] } | "closed" | "invalid"> {
       const text = (answer: (typeof answers)[number]) => answer.text?.trim() ?? "";
       if (answers.length === 0 || new Set(answers.map((a) => a.n)).size < answers.length || answers.some((a) => a.action === "edit" && (text(a).length < 1 || text(a).length > ENTRY_TEXT_MAX))) return "invalid";
       return tx(teamId, async (t) => {
@@ -178,7 +183,7 @@ export function createNotes({
           const { rows } = await t.query<{ note: SealedValue }>(answer.action === "discard" ? `DELETE FROM memory_notes WHERE ${open} RETURNING note` : `SELECT note FROM memory_notes WHERE ${open} FOR UPDATE`, key);
           if (!rows[0]) stale.push(answer.n);
           else if (answer.action !== "discard") {
-            const note = answer.action === "edit" ? await sealer.seal(teamId, "memory-proposal", JSON.stringify(reworded(JSON.parse(await sealer.open(teamId, "memory-proposal", rows[0].note)) as Learned, text(answer)))) : rows[0].note;
+            const note = answer.action === "edit" ? await sealer.seal(teamId, "memory-proposal", JSON.stringify(reworded(JSON.parse(await sealer.open(teamId, "memory-proposal", rows[0].note)) as Learned, text(answer), answer.until))) : rows[0].note;
             await t.query(`UPDATE memory_notes SET approved_by = $5, approved_at = $6, note = $7 WHERE ${open}`, [...key, userId, now().toISOString(), JSON.stringify(note)]);
           }
         }
@@ -187,8 +192,9 @@ export function createNotes({
     },
 
     /**
-     * The scheduler's part: the shared notes not handed over yet, each once
-     * in 10 minutes until the service took it. What is a person's is lifted,
+     * The scheduler's part: the shared notes not handed over yet, each
+     * until the service took it (`NEXT_TRY`), those not tried yet first, so
+     * that none that never get through hold up the others. What is a person's is lifted,
      * and so is every binding to the agent; whose the rest is must be known
      * first, so a host that does not answer holds the note back. The
      * question whether it is known goes to the agent's own model, charged as
@@ -200,9 +206,9 @@ export function createNotes({
         t.query<Row>(
           `UPDATE memory_notes n SET tried_at = $2 FROM sessions s JOIN directory.agents d ON d.id = s.agent_id
             WHERE s.team_id = n.team_id AND s.id = n.session_id
-              AND n.id IN (SELECT id FROM memory_notes WHERE team_id = $1 AND approved_at IS NOT NULL AND (tried_at IS NULL OR tried_at <= $3) ORDER BY approved_at, session_id, n LIMIT ${PER_PASS} FOR UPDATE SKIP LOCKED)
+              AND n.id IN (SELECT id FROM memory_notes WHERE team_id = $1 AND approved_at IS NOT NULL AND (tried_at IS NULL OR ${NEXT_TRY} <= $2) ORDER BY tried_at NULLS FIRST, approved_at, session_id, n LIMIT ${PER_PASS} FOR UPDATE SKIP LOCKED)
             RETURNING n.id, n.session_id, n.n, n.note, n.sources, n.approved_by, s.agent_id, d.removed_at IS NOT NULL AS agent_gone`,
-          [teamId, at.toISOString(), new Date(at.getTime() - RETRY_MS).toISOString()],
+          [teamId, at.toISOString()],
         ),
       );
       for (const row of rows.sort((a, b) => Number(a["n"]) - Number(b["n"]))) {
@@ -215,9 +221,9 @@ export function createNotes({
       }
     },
 
-    /** The hourly part: notes past their 7 days (or the team's retention) unanswered, and shared ones nobody took in as long, are gone. */
+    /** The hourly part: notes past their 7 days (or the team's retention) unanswered are gone, and shared ones nobody took past its retention: their owner was told they are saved. */
     async dropExpired(teamId: string, retentionDays: number): Promise<void> {
-      await tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND coalesce(approved_at, created_at) <= $2", [teamId, cutoff(retentionDays)]));
+      await tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND (approved_at IS NULL AND created_at <= $2 OR approved_at <= $3)", [teamId, cutoff(retentionDays), new Date(now().getTime() - retentionDays * DAY_MS).toISOString()]));
     },
   };
 }

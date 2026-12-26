@@ -301,7 +301,7 @@ export const REMEMBER_TOOL: FunctionTool = {
   },
 };
 
-const isDay = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
+export const isDay = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
 
 /** The model's input to `remember`, checked as data; any other field of it counts for nothing. A string says what is wrong. */
 export function learnedOf(input: JsonObject): Learned | string {

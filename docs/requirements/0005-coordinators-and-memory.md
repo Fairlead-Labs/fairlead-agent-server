@@ -343,7 +343,7 @@ that gives no answer to use `503 Memory unavailable`:
 | `POST /teams/{team}/memory/facts/{fact}/decision` | admins; a member 403 | `{ decision: "replace" \| "add" \| "reject", replaces, statements }`, all three given and nothing else: `replaces` the old fact the person was shown or null (never with `replace`), `statements` the ids of the held fact's statements they were shown, 1 to 1,000; else 400. `{ outcome: "done" \| "stale" }`, `stale` when the fact is not held any more as it was shown |
 | `DELETE /teams/{team}/memory/facts/{fact}` | admins, and the member whose own agents alone saved it; any other member 403 | 204, the fact gone with every statement; an unknown one 404. A member's holds for the statements it was checked on: 409 `Changed meanwhile` when another was added since |
 | `GET /teams/{team}/memory/proposals` | members | the notes of the reader's own personal agents that wait for them, a list per session in the shape above, newest first: `id` the session's id, each line an `add` with the note's `id`, `about`, `kind` and `until` besides, `mayApply` and `personal` true |
-| `POST /teams/{team}/memory/proposals/{session}/apply` | the agent's owner; anyone else 404 | as above, each line with the note's `id` too (else 400); `stale` the numbers whose note, by its `id`, no longer waits |
+| `POST /teams/{team}/memory/proposals/{session}/apply` | the agent's owner; anyone else 404 | as above, each line with the note's `id` too (else 400), an edit also with `until?`, the last day or `null` for none; absent, the note's own stays; `stale` the numbers whose note, by its `id`, no longer waits |
 
 Without a service the history and the facts are 404.
 
@@ -498,14 +498,16 @@ space reads its whole memory, so its owner says first what may go there.
   has stopped working on it: no run of the session is working, or queued
   and able to go on. One that cannot (the agent paused, the team held, its
   model credit used up) hides nothing, or the notes would lapse before
-  their owner saw them. No other member, the admins neither, sees that
-  there is a list. What is not answered in 7 days (or the retention, if
+  their owner saw them. No work hides a note for more than a day, whatever
+  keeps it: a model account without quota puts a run back in the queue
+  again and again. No other member, the admins neither, sees that there is
+  a list. What is not answered in 7 days (or the retention, if
   shorter) is dropped, unread and unsaved, and so are the notes of an agent
   that was removed.
 - **The owner sees all that would be saved:** the text, the names it is
-  about, its kind and its last day. They share each note, edit its text and share it,
-  or discard it. An edit keeps only the names the new text still holds, as
-  whole words. An answer names the note by its own id, not its number in
+  about, its kind and its last day. They share each note, edit its text and
+  its last day and share it, or discard it. An edit keeps only the names the
+  new text still holds, as whole words written the same way. An answer names the note by its own id, not its number in
   the list, so an old list never decides a note made since.
 - **A shared note is its owner's word.** Its origin is `person:<user>`, not
   what it was read in. What was personal no longer decides who recalls it,
@@ -516,9 +518,14 @@ space reads its whole memory, so its owner says first what may go there.
   known, through the agent's own model, charged as the session's work, and
   what contradicts a fact or comes from a suspected injection waits for the
   admins. While the service, the model or the host's source check gives no
-  answer, or the model's account refuses the call, it is tried again every
-  10 minutes, for 7 days; whose its sources are is never guessed. With its
-  agent removed there is no model to ask, and it is dropped.
+  answer, or the model's account refuses the call, it is tried again after
+  10 minutes, then after as long again as it has waited, 6 hours at most;
+  whose its sources are is never guessed. One not tried yet goes first, so
+  none that never gets through holds up the others. Its owner was told that
+  it is saved, so it is kept as long as the space's retention, not 7 days:
+  a pause, a hold or used-up credit may last longer. Known limit: past the
+  retention it is dropped, and its owner is not told. With its agent
+  removed there is no model to ask, and it is dropped.
 - **Table.** `memory_notes`, a row per note, its text sealed with the
   team's key, `team_id` and row-level security (migration
   `0025-memory-notes`); a row goes when it is discarded, dropped or handed
@@ -699,5 +706,5 @@ space reads its whole memory, so its owner says first what may go there.
 | ME7 | The question whether a statement is known, asked of the service for the space and not as the agent, goes to the coordinator's model while it is on, else or when that gives no answer to the agent's own, without tools, billed to the run; after `stale` or an answer the service refuses, once more. Negative: nothing of the question reaches the agent, which hears the same `Noted.` for saved, known and held; no answer the second time is an error answer, and so are the same call a third time and one after the run used its limits or its slice; the question is no message in the session's history | `test/server/memory-service.test.ts` |
 | ME8 | Everyone in the space reads every fact and document of the service, the host's check not asked; admins read the history, decide what is held on the statements they were shown, and delete facts, each named by their user id. Negative: a member's decision, deletion or read of the history 403, an outsider's 404, nothing changed at the service (a deletion as in ME11); a malformed decision 400; a failing service 503, never a wrong list; without a service no such route | `test/server/memory-service.test.ts`, `test/server/memory-api.test.ts` |
 | ME9 | A team the directory no longer has, and this server has rows of, loses its memory at the service. Negative: while that fails its rows here stay, so the next hourly pass tries again; the other gone teams are emptied all the same, and another team's memory stays | `test/server/memory-service.test.ts` |
-| ME10 | A personal agent's note from work on the space's own objects alone is saved at once, its origin the session's own. Any other waits for the agent's owner, who shares, edits or discards each, in one list per session once it stopped working or cannot go on, seeing its names and last day with it; a shared one is saved with `person:<user>` as its origin, free of what was a person's and of every binding, still under the space's own sources and those nobody can say, under the same id when it is tried again, the model account's refusal included. Negative: a name edited out of the text is not saved; an answer to an old list decides no note made since; after a person's message or answer, an object of a person's or of nobody known, a tool's answer or a trigger that named none, a team connection's answer or a failed check nothing reaches the service before the owner decides, and the agent hears the same `Noted.`; another member, an admin and another space see none of it and get 404; nothing listed or decided after 7 days; without the host's word on whose the sources are a shared note is not saved; one that does not open holds none behind it back; a removed agent's shared note goes with it, and an account's deletion takes its agents' notes | `test/server/memory-service.test.ts` |
+| ME10 | A personal agent's note from work on the space's own objects alone is saved at once, its origin the session's own. Any other waits for the agent's owner, who shares, edits or discards each, in one list per session once it stopped working or cannot go on, seeing its names and last day with it; a shared one is saved with `person:<user>` as its origin, free of what was a person's and of every binding, still under the space's own sources and those nobody can say, under the same id when it is tried again, the model account's refusal included, and after a hold of more than 7 days; an edit says the last day too. Negative: a name edited out of the text is not saved, nor kept for a word only spelled like it; no work hides a note for more than a day; five that get no answer hold up no sixth, and one that never gets a usable one is asked about ever more rarely; an answer to an old list decides no note made since; after a person's message or answer, an object of a person's or of nobody known, a tool's answer or a trigger that named none, a team connection's answer or a failed check nothing reaches the service before the owner decides, and the agent hears the same `Noted.`; another member, an admin and another space see none of it and get 404; nothing listed or decided after 7 days; without the host's word on whose the sources are a shared note is not saved; one that does not open holds none behind it back; a removed agent's shared note goes with it, and an account's deletion takes its agents' notes | `test/server/memory-service.test.ts` |
 | ME11 | A member deletes a fact that only their own personal agents saved, and reads which those are. Negative: one another agent added to, another member's and an unknown one are the admins' to delete (403), and one another agent added to while it was deleted stays (409) | `test/server/memory-service.test.ts` |

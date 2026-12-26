@@ -755,13 +755,14 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
   it("negative (ME10): the names of a note are its owner's to see, and one edited out of the text is not saved, nor kept for a part of another word", async () => {
     const t = await team();
     whose({ [MAIL.id]: "person" });
-    const about = ["Kim", "Dr. Weber", "oncology", "Mon"];
+    const about = ["Kim", "Dr. Weber", "oncology", "Mon", "Will", "रीमा"];
     const sessionId = await learns(t.teamId, t.mine, [MAIL], statement({ text: "Kim is at Dr. Weber's oncology practice on Monday", about }));
     expect((await waiting(t.member, t.teamId))[0].lines[0].about).toEqual(about);
-    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "edit", text: "KIM is away on Monday" }]);
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "edit", text: "Kim will be away on Monday, राम too" }]);
     anthropic.script(say(NEW));
     await tick();
-    expect(asked("remember").map((r) => ({ text: r.args.text, about: r.args.about }))).toEqual([{ text: "KIM is away on Monday", about: ["Kim"] }]);
+    // Nor for a word that is only spelled like it, or shares its consonants.
+    expect(asked("remember").map((r) => ({ text: r.args.text, about: r.args.about }))).toEqual([{ text: "Kim will be away on Monday, राम too", about: ["Kim"] }]);
   });
 
   it("negative (ME10): an answer to an old list never decides a note made since", async () => {
@@ -794,6 +795,89 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     await inTeam(db, t.teamId, (tx) => tx.query("UPDATE runs SET waiting_on = NULL WHERE team_id = $1 AND session_id = $2 AND state = 'queued'", [t.teamId, sessionId]));
     await store.forTeam(t.teamId).setHeld("host", true, at.toISOString());
     expect(await listed(), "held").toBe(1);
+  });
+
+  it("negative (ME10): no work hides a note for more than a day, a model account that answers nobody included", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+    await trigger(t.teamId, t.mine, { sessionId, sources: [MAIL] });
+    const noQuota = { status: 429, body: { type: "error", error: { type: "rate_limit_error", message: "no" } } };
+    anthropic.script(...Array.from({ length: 20 }, () => noQuota));
+    await tick();
+    expect(await waiting(t.member, t.teamId), "it may still get on").toEqual([]);
+    minutes(24 * 60 + 1);
+    await tick();
+    expect(await waiting(t.member, t.teamId)).toHaveLength(1);
+    // Done after all, so that no other test's pass takes it up.
+    minutes(24 * 60);
+    anthropic.reset();
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+  });
+
+  it("ME10: an edit says the last day too, or that there is none; negative: without a word of it the note's own stays, and only an edit of a real day may", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], ...["office", "shop", "store"].map((name) => statement({ text: `The ${name} is closed until 4 May`, until: "2027-05-04" })));
+    for (const line of [{ n: 1, action: "edit", text: "x", until: "4 May" }, { n: 1, action: "edit", text: "x", until: "2027-02-30" }, { n: 1, action: "edit", text: "x", until: 1 }, { n: 1, action: "save", until: "2027-05-11" }])
+      expect((await decide(t.member, t.teamId, sessionId, [line])).status, JSON.stringify(line)).toBe(400);
+    const edited = (n: number, more: object) => ({ n, action: "edit", text: `Closed, ${n}`, ...more });
+    expect((await decide(t.member, t.teamId, sessionId, [edited(1, { until: "2027-05-11" }), edited(2, { until: null }), edited(3, {})])).status).toBe(200);
+    anthropic.script(say(NEW), say(NEW), say(NEW));
+    await tick();
+    expect(asked("remember").map((r) => [r.args.text, r.args.until])).toEqual([["Closed, 1", "2027-05-11"], ["Closed, 2", null], ["Closed, 3", "2027-05-04"]]);
+  });
+
+  it("ME10: a shared note outlasts a hold of more than 7 days; negative: past the team's retention it is gone", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const share = async (days: number) => {
+      const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+      await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }]);
+      await store.forTeam(t.teamId).setHeld("host", true, at.toISOString());
+      minutes(days * 24 * 60);
+      await tick();
+      await store.forTeam(t.teamId).setHeld("host", false, at.toISOString());
+    };
+    await share(8);
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember")).toHaveLength(1);
+    await share(31);
+    expect(await held(t.teamId)).toBe(0);
+    await tick();
+    expect(asked("remember")).toHaveLength(1);
+  });
+
+  it("negative (ME10): five shared notes that get no answer hold up no sixth, and one that never gets a usable one is asked about ever more rarely", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const refused = { status: 401, body: { type: "error", error: { type: "authentication_error", message: "no" } } };
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], ...[1, 2, 3, 4, 5, 6].map((n) => statement({ text: `Note ${n}` })));
+    await decide(t.member, t.teamId, sessionId, [1, 2, 3, 4, 5, 6].map((n) => ({ n, action: "save" })));
+    anthropic.script(refused, refused, refused, refused, refused);
+    await tick();
+    minutes(11);
+    anthropic.script(refused, refused, refused, refused, say(NEW));
+    await tick();
+    expect(asked("remember").map((r) => r.args.text)).toEqual(["Note 6"]);
+
+    await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
+    const never = await learns(t.teamId, t.mine, [MAIL], statement());
+    await decide(t.member, t.teamId, never, [{ n: 1, action: "save" }]);
+    answers["remember"] = () => "refused";
+    const before = asked("remember").length;
+    for (let i = 0; i < 24; i += 1) {
+      anthropic.reset();
+      anthropic.script(say("?"), say("?"));
+      await tick();
+      minutes(60);
+    }
+    const tries = (asked("remember").length - before) / 2;
+    expect(tries).toBeGreaterThan(4);
+    expect(tries, "a day's, each paid for twice").toBeLessThan(9);
+    await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
   });
 
   it("ME10: a shared note whose question the model account refuses is kept and tried again. Negative: with its agent removed it is gone, nobody asked", async () => {
