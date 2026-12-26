@@ -80,10 +80,24 @@ an agent that could never have read where it came from.
 8. **People see the whole memory, agents what their sources allow.** The
    memory is the space's: every member reads every statement and document
    pointer, whatever an agent of theirs could recall. Admins alone decide
-   and read what happened, and delete; a member deletes what only their own
-   agents saved.
+   and read what happened. Every member says that a fact is wrong, and an
+   admin confirms it. A person deletes at once what only their own agents
+   saved: it may be private, and it is theirs alone. Once an admin marked it
+   as wrong a member no longer does: saved anew it would count again.
 9. **An outage costs a run its memory, never its work**: at a run's start
    it goes on without, and in a tool it is an error answer.
+
+10. **No admin alone takes the memory apart.** The service keeps the limits:
+    what one person marks as wrong, has replaced or deletes in 24 hours, and
+    that an older fact is deleted with a second admin's yes. The server says
+    who is an admin, whether there is another, and since when: an admin of
+    less than 7 days answers nobody's request, or an admin would appoint
+    their own approver. For the same reason a request of the only admin is
+    carried out only while they still are: the hourly pass says who it is.
+    The directory therefore dates the role, by a trigger, so that a product
+    that writes roles itself needs to know nothing of it. The host hears of
+    many facts taken out, and of a request, as ids and numbers, and tells
+    the people it concerns.
 
 ## Rejected
 

@@ -18,10 +18,13 @@ export const FACT_KINDS = ["practice", "decision", "fact", "lesson", "preference
 export type FactKind = (typeof FACT_KINDS)[number];
 export const DECISIONS = ["replace", "add", "reject"] as const;
 export type MemoryDecision = (typeof DECISIONS)[number];
-const STATES = ["current", "held", "replaced", "rejected"] as const;
+/** A person's word on a fact that counts, or on one marked as wrong: `report` is anyone's, the others an admin's. */
+export const VERDICTS = ["report", "wrong", "keep", "take_back"] as const;
+export type MemoryVerdict = (typeof VERDICTS)[number];
+const STATES = ["current", "held", "replaced", "rejected", "wrong"] as const;
 /** Why a fact waits for a person; `decided`: a person replaced or rejected it before. */
 const REASONS = ["replaces", "injection", "payment", "access", "deleted", "decided"] as const;
-const ACTIONS = ["saved", "source_added", "held", ...DECISIONS, "deleted"] as const;
+const ACTIONS = ["saved", "source_added", "held", ...DECISIONS, "reported", "kept", "wrong", "taken_back", "deletion_requested", "deletion_declined", "deleted"] as const;
 type HeldReason = (typeof REASONS)[number];
 
 /** Why something was found: shared words, meaning, or a link from another fact. */
@@ -74,6 +77,11 @@ export interface MemoryFact {
   replacedBy: string | null;
   decision: MemoryDecision | null;
   decidedBy: string | null;
+  wrongBy: string | null;
+  /** Who said that it is wrong, while no admin has decided. */
+  reported: { by: string; at: string } | null;
+  /** An admin's open request to delete it; `alone`: nobody else could approve it, so it is carried out at `until`. */
+  deletion: { by: string; at: string; until: string; alone: boolean } | null;
   createdAt: string;
   endedAt: string | null;
   statements: MemoryStatement[];
@@ -132,6 +140,8 @@ export interface StatementToSave extends Learned {
 type Check = (value: unknown) => boolean;
 const text: Check = (value) => typeof value === "string";
 const number: Check = (value) => Number.isInteger(value);
+const flag: Check = (value) => typeof value === "boolean";
+const absentOr = (check: Check): Check => (value) => value === undefined || check(value);
 const orNull = (check: Check): Check => (value) => value === null || check(value);
 const oneOf = (words: readonly string[]): Check => (value) => words.includes(value as string);
 const each = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
@@ -148,7 +158,8 @@ const FACTS = shape({
   facts: each(
     shape({
       id: text, kind: oneOf(FACT_KINDS), state: oneOf(STATES), until: orNull(text), reason: orNull(oneOf(REASONS)), replaces: orNull(text), replacedBy: orNull(text),
-      decision: orNull(oneOf(DECISIONS)), decidedBy: orNull(text), createdAt: text, endedAt: orNull(text), statements: each(shape({ ...statement, id: text, agent: text })),
+      decision: orNull(oneOf(DECISIONS)), decidedBy: orNull(text), wrongBy: orNull(text), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
+      createdAt: text, endedAt: orNull(text), statements: each(shape({ ...statement, id: text, agent: text })),
     }),
   ),
 });
@@ -215,11 +226,24 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     },
     /** What happened, newest first; `before` is the last one's `seq` of the page before. */
     history: async (teamId: string, before?: number) => (await call<{ events: MemoryEvent[] }>("history", before === undefined ? {} : { before }, EVENTS, teamId)).events,
-    /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. */
-    decide: async (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
-      (await call<{ outcome: "done" | "stale" }>("decide", decision, shape({ outcome: oneOf(["done", "stale"]) }), teamId)).outcome,
-    /** Whether there was such a fact to delete; with `statements`, one of exactly these. */
-    forget: async (teamId: string, what: { fact: string; by: string; statements?: string[] }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: (value) => typeof value === "boolean" }), teamId)).forgotten,
+    /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. A replaced fact counts as taken out, as in `judge`. */
+    decide: (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
+      call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("decide", decision, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
+    /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. */
+    judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string }) =>
+      call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
+    /** An admin deletes a fact: at once, or asked for until another admin approves, or, `alone`, until it is due; `repeated`: asked for before. */
+    remove: (teamId: string, what: { fact: string; statements: string[]; by: string; alone: boolean }) =>
+      call<{ outcome: "deleted" | "requested" | "waits" | "stale"; until?: string; waits?: boolean; repeated?: boolean; counted?: number }>(
+        "delete_fact", what, shape({ outcome: oneOf(["deleted", "requested", "waits", "stale"]), until: absentOr(text), waits: absentOr(flag), repeated: absentOr(flag), counted: absentOr(number) }), teamId,
+      ),
+    /** The answer to such a request; `own`: nobody approves what they asked for. */
+    settle: async (teamId: string, what: { fact: string; statements: string[]; by: string; approve: boolean }) =>
+      (await call<{ outcome: "done" | "own" | "stale" }>("settle_deletion", what, shape({ outcome: oneOf(["done", "own", "stale"]) }), teamId)).outcome,
+    /** `only`: the team's one admin, whose requests are carried out; null when it has several or none. */
+    forgetDue: async (teamId: string, only: string | null) => void (await call("forget_due", { only }, shape({ forgotten: number }), teamId)),
+    /** At once, for what is the person's own: whether it was still one of exactly these statements. */
+    forget: async (teamId: string, what: { fact: string; by: string; statements: string[] }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: flag }), teamId)).forgotten,
     forgetTeam: async (teamId: string) => void (await call("forget_team", {}, shape({ forgotten: number }), teamId)),
   };
 }

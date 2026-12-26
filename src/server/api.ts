@@ -4,7 +4,7 @@ import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_LIMITS, LIMIT_RANGES, MAX_ACTIVE_SESSIONS_RANGE, UnknownProfileError, type Agent, type AgentChanges, type AgentStore, type OrganizationProfileStore, type RunLimits } from "../agents.js";
 import { CONNECTION_NAME, type AgentCredential, type Connection, type ConnectionStore, type OAuthGrant } from "../connections.js";
-import { isAgentDescription, isAgentName, type Directory, type DirectoryUser } from "../directory/index.js";
+import { isAgentDescription, isAgentName, type Directory, type DirectoryUser, type TeamRole } from "../directory/index.js";
 import { isSecureUrl } from "../google.js";
 import type { SealedValue, TeamSealer } from "../keys.js";
 import { createMcpClient, McpAuthError } from "../mcp/client.js";
@@ -12,7 +12,7 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
-import { DECISIONS, isDay, MemoryServiceError, type MemoryDecision, type MemoryFact, type MemoryService } from "../memory-service.js";
+import { DECISIONS, isDay, MemoryServiceError, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict } from "../memory-service.js";
 import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
@@ -300,6 +300,11 @@ const runView = (r: Run) => ({
   queuedAt: r.queuedAt,
   endedAt: r.endedAt,
 });
+
+/** An admin answers another one's request to delete a fact only this long after becoming one (requirement 0005, ME14). */
+const NEW_ADMIN_MS = 7 * 86_400_000;
+/** From so many facts on that one person takes out of the memory within 24 hours, each is announced (ME13). */
+const MANY_REMOVED = 10;
 
 export function createApiApp(deps: ApiDependencies): Hono<Env> {
   const { directory, store, agents, connections, sealer, work } = deps;
@@ -1375,8 +1380,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
     if (deps.memoryService) {
-      const all = await deps.memoryService.list(teamOf(c));
-      return c.json({ service: true, ...all, mayDecide: role === "admin", ...(role === "admin" ? {} : { mayDelete: (await ownFacts(c, all.facts)).map((fact) => fact.id) }) });
+      const { facts, documents } = await deps.memoryService.list(teamOf(c));
+      const from = role === "admin" ? await approvesFrom(c) : undefined;
+      // What somebody asked to delete, a password say, is no other member's to read on (ME14).
+      const seen = role === "admin" ? facts : facts.filter((fact) => fact.deletion === null);
+      return c.json({ service: true, facts: seen, documents, mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
     }
     return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
   });
@@ -1385,6 +1393,25 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   const ownFacts = async (c: Context<Env>, facts: readonly MemoryFact[]) => {
     const own = new Set((await agents.forTeam(teamOf(c)).listAgents()).filter((agent) => agent.ownerUserId === me(c)).map((agent) => agent.id));
     return facts.filter((fact) => fact.statements.length > 0 && fact.statements.every((statement) => own.has(statement.agent)));
+  };
+
+  /** What an admin marked as wrong is no member's to delete, their own neither: saved anew it would count again (ME11). */
+  const mayForget = (role: TeamRole, fact: MemoryFact) => role === "admin" || fact.state !== "wrong";
+
+  /** The ids of the statements a person was shown, as a body names them. */
+  const shownOf = (value: unknown): string[] => {
+    check(Array.isArray(value) && value.length >= 1 && value.length <= 1_000 && value.every((id) => typeof id === "string" && UUID.test(id)));
+    return value as string[];
+  };
+  /** From when a new admin answers what another one asks (ME14), so that nobody makes their own approver; undefined once they do. Whoever is none by now counts as new. */
+  const approvesFrom = async (c: Context<Env>) => {
+    const since = (await directory.adminsOf(teamOf(c))).find((one) => one.userId === me(c))?.since;
+    const from = new Date((since === undefined ? now().getTime() : Date.parse(since)) + NEW_ADMIN_MS);
+    return from > now() ? from.toISOString() : undefined;
+  };
+  /** Announced as the number is reached and with each one after, so that one lost is followed by the next; how often it tells people is the host's matter. */
+  const tellOfMany = (c: Context<Env>, counted: number | undefined) => {
+    if (counted !== undefined && counted >= MANY_REMOVED) notifier.notify({ type: "memory.many_removed", teamId: teamOf(c), userId: me(c), count: counted, at: now().toISOString() });
   };
 
   /** The memory service for a call of the space's admins; else its refusal. */
@@ -1409,22 +1436,75 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const fact = c.req.param("factId");
     if (!UUID.test(fact)) return notFound(c, "Fact not found");
     const given = await body(c);
-    const { decision, replaces, statements } = given;
+    const { decision, replaces } = given;
     check(only(given, ["decision", "replaces", "statements"]) && DECISIONS.includes(decision as MemoryDecision));
     check(replaces === null ? decision !== "replace" : typeof replaces === "string" && UUID.test(replaces));
-    check(Array.isArray(statements) && statements.length >= 1 && statements.length <= 1_000 && statements.every((id) => typeof id === "string" && UUID.test(id)));
-    return c.json({ outcome: await admin.service.decide(teamOf(c), { fact, decision: decision as MemoryDecision, replaces: replaces as string | null, statements: statements as string[], by: me(c) }) });
+    const statements = shownOf(given["statements"]);
+    // Replacing takes the old fact out, so it counts like marking it (ME13).
+    const { counted, ...answer } = await admin.service.decide(teamOf(c), { fact, decision: decision as MemoryDecision, replaces: replaces as string | null, statements, by: me(c) });
+    tellOfMany(c, counted);
+    return c.json(answer);
   });
 
+  // ME12, ME13: a member's word only reports it, an admin's marks it, keeps it or takes it back.
+  app.post("/teams/:teamId/memory/facts/:factId/verdict", async (c) => {
+    const role = await roleIn(c);
+    if (!deps.memoryService || !role) return notFound(c, "Team not found");
+    const fact = c.req.param("factId");
+    if (!UUID.test(fact)) return notFound(c, "Fact not found");
+    const given = await body(c);
+    const { verdict } = given;
+    check(only(given, ["verdict", "statements"]) && VERDICTS.includes(verdict as MemoryVerdict));
+    const statements = shownOf(given["statements"]);
+    if (role !== "admin" && verdict !== "report") return forbidden(c, "Team admin required");
+    const { counted, ...answer } = await deps.memoryService.judge(teamOf(c), { fact, verdict: verdict as MemoryVerdict, statements, by: me(c) });
+    tellOfMany(c, counted);
+    return c.json(answer);
+  });
+
+  // ME14, ME15: gone at once while it is new, else with another admin's yes, or after some days when there is no other.
+  app.post("/teams/:teamId/memory/facts/:factId/deletion", async (c) => {
+    const admin = await adminService(c);
+    if ("response" in admin) return admin.response;
+    const fact = c.req.param("factId");
+    if (!UUID.test(fact)) return notFound(c, "Fact not found");
+    const given = await body(c);
+    check(only(given, ["statements"]));
+    const statements = shownOf(given["statements"]);
+    const alone = (await directory.adminsOf(teamOf(c))).every((one) => one.userId === me(c));
+    const { counted, repeated, ...answer } = await admin.service.remove(teamOf(c), { fact, statements, by: me(c), alone });
+    tellOfMany(c, counted);
+    if (answer.outcome === "requested" && answer.until && !repeated) notifier.notify({ type: "memory.deletion_requested", teamId: teamOf(c), userId: me(c), alone, until: answer.until });
+    return c.json(answer);
+  });
+
+  app.post("/teams/:teamId/memory/facts/:factId/deletion/decision", async (c) => {
+    const admin = await adminService(c);
+    if ("response" in admin) return admin.response;
+    const fact = c.req.param("factId");
+    if (!UUID.test(fact)) return notFound(c, "Fact not found");
+    const given = await body(c);
+    const { approve } = given;
+    check(only(given, ["approve", "statements"]) && typeof approve === "boolean");
+    const statements = shownOf(given["statements"]);
+    const from = await approvesFrom(c);
+    // Whoever asked takes it back, however new they are.
+    if (from && (approve || (await admin.service.list(teamOf(c))).facts.find((one) => one.id === fact)?.deletion?.by !== me(c))) return c.json({ error: "Team admin for less than 7 days", from }, 403);
+    const outcome = await admin.service.settle(teamOf(c), { fact, approve: approve === true, statements, by: me(c) });
+    return outcome === "own" ? forbidden(c, "Another admin approves it") : c.json({ outcome });
+  });
+
+  // ME11: what is the person's own goes at once, an admin's own too; everything else as above.
   app.delete("/teams/:teamId/memory/facts/:factId", async (c) => {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
-    const own = role === "admin" ? undefined : (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
-    if (role !== "admin" && !own) return forbidden(c, "Team admin required");
-    // A member's holds for the wordings just looked at: another's agent may add one meanwhile.
-    if (UUID.test(fact) && (await deps.memoryService.forget(teamOf(c), { fact, by: me(c), ...(own ? { statements: own.statements.map((one) => one.id) } : {}) }))) return c.body(null, 204);
-    return own ? c.json({ error: "Changed meanwhile" }, 409) : notFound(c, "Fact not found");
+    const own = (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
+    if (!own) return forbidden(c, "Not only your own agents saved it");
+    if (!mayForget(role, own)) return forbidden(c, "Marked as wrong by an admin");
+    // For the wordings just looked at: another's agent may add one meanwhile.
+    const gone = await deps.memoryService.forget(teamOf(c), { fact, by: me(c), statements: own.statements.map((one) => one.id) });
+    return gone ? c.body(null, 204) : c.json({ error: "Changed meanwhile" }, 409);
   });
 
   app.delete("/teams/:teamId/memory/:entryId", async (c) => {

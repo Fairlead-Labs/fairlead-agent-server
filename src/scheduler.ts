@@ -4,6 +4,7 @@ import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
 import type { Memory } from "./memory.js";
+import { MemoryServiceError } from "./memory-service.js";
 import type { Notes } from "./notes.js";
 import type { Coordination } from "./coordinator.js";
 
@@ -57,13 +58,14 @@ export function createScheduler({
   notes,
   coordination,
   goneTeams,
+  dueFacts,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
 }: {
   store: RunStore;
   agents: AgentStore;
-  directory: Pick<Directory, "allTeams" | "roleOf" | "retentionDays" | "purgeRemovedAgents">;
+  directory: Pick<Directory, "allTeams" | "roleOf" | "adminsOf" | "retentionDays" | "purgeRemovedAgents">;
   runner: Runner;
   /** The teams' credit for instance models; without it no run waits on credit. */
   credit?: CreditStore;
@@ -77,6 +79,8 @@ export function createScheduler({
   coordination?: Pick<Coordination, "returnUntaken">;
   /** Hourly, empties the teams the directory no longer has (`emptyGoneTeams`); none without it. */
   goneTeams?: () => Promise<unknown>;
+  /** Hourly, has the memory service delete what a team's only admin asked it to some days ago (ME15). */
+  dueFacts?: (teamId: string, only: string | null) => Promise<unknown>;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
@@ -175,8 +179,27 @@ export function createScheduler({
     const due = now().getTime() - lastHourly >= 3_600_000;
     if (due) lastHourly = now().getTime();
     if (due) await goneTeams?.().catch(onError);
+    const teams = await directory.allTeams();
+    // Beside the pass, one team after the other: a service that is down costs one wait and holds up no run, one that refuses a team none of the others. The rest goes with the next hour.
+    // ponytail: a call per team and hour, though few have anything due; the service would have to say which.
+    if (due && dueFacts)
+      started.push(
+        (async () => {
+          let failed: unknown;
+          for (const { id } of teams) {
+            try {
+              const admins = await directory.adminsOf(id);
+              await dueFacts(id, admins.length === 1 ? admins[0]!.userId : null);
+            } catch (error) {
+              failed = error;
+              if (error instanceof MemoryServiceError && error.reason === "Unavailable") break;
+            }
+          }
+          if (failed !== undefined) throw failed;
+        })().catch(onError),
+      );
     // ponytail: every team each tick; a queue of teams with work when there are many.
-    for (const { id } of await directory.allTeams()) {
+    for (const { id } of teams) {
       try {
         if (due) await hourly(id);
         await team(id, started);
