@@ -30,6 +30,11 @@ scheduler in the same process.
   ledger of its own ([requirement 0003](0003-directory.md)); nothing goes
   in `public`, so another product's tables there, of any name, are left
   alone. Every connection sets its search path to `agent_server`.
+- **A lost database connection.** When the database restarts or closes a
+  connection, the server stays up: the call or scheduler pass using it
+  fails, the next opens a new one. A lost idle connection is one line, with
+  the error's code and nothing else of it. A network that goes silent
+  without closing the connection is not detected.
 - **Browsers.** `CORS_ORIGINS` names the origins whose browsers may call
   the API (https, http only on loopback, no path). A preflight from one of
   them is answered before any sign-in, for the agents' API and the
@@ -162,6 +167,7 @@ do.
 | HK13 | `CORS_ORIGINS`' origins get their preflights answered and their calls' `Access-Control-Allow-Origin`, on the agents' API and the directory's. Negative: another origin, or any while none is configured, gets no CORS header; a value that is not https (http only on loopback), has a path, a query or an empty entry, or is not a URL stops the start, never echoed | `test/server/api.test.ts`, `test/server/startup-config.test.ts` |
 | HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; `host_credit` team, monthly budget, threshold, largest grant, prepaid balance and the two holds (its rows: requirement 0006, CR12); read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
+| HK16 | A lost database connection does not end the server. Negative: an idle one is one line naming at most the error's code, never its text; one lost inside a transaction fails that call alone; the next call gets a new connection | `test/server/startup-config.test.ts` |
 | HM1 | `HOST_MANAGES` lists the kinds the host manages, logged at the start; unset, the host manages nothing. Negative: an unknown kind or an empty entry, or a kind without the host's credential, stops the start, the value never echoed; the package export refuses kinds without `senders` | `test/server/startup-config.test.ts`, `test/server/host-manages.test.ts` |
 | HM2 | Every route that changes something has exactly one entry in the table of kinds, and every entry is a route: held to the router; every kind names routes | `test/server/host-manages.test.ts` |
 | HM3 | Negative: a person's call to every route of a managed kind is 403 `Managed by the host`, the team's admin and an installation admin alike, and changes nothing; a route of no kind is never refused so; with no kinds listed nothing is refused | `test/server/host-manages.test.ts` |
