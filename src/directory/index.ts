@@ -109,6 +109,8 @@ export interface Directory {
   roleOf(teamId: string, userId: string): Promise<TeamRole | undefined>;
   /** What the user may act as in the team: an admin as the admin of its organization or department, member or not, else their own role. */
   standingIn(teamId: string, userId: string): Promise<TeamRole | undefined>;
+  /** Everyone whose account is live and who stands as an admin in the team, and since when they last became one, longest first. */
+  adminsOf(teamId: string): Promise<{ userId: string; since: string }[]>;
   /** What the user is in the organization: its admin, an admin of one of its departments, or a member of one of its teams (the first that holds); none, unknown ids included: undefined. */
   organizationRoleOf(organizationId: string, userId: string): Promise<"admin" | "department-admin" | "member" | undefined>;
   /** Adds a known user; one who is a member already stays as they are. */
@@ -315,6 +317,18 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
       return rows[0]?.role;
     },
 
+    async adminsOf(teamId) {
+      if (!UUID.test(teamId)) return [];
+      const { rows } = await db.query<{ user_id: string; since: Date }>(
+        `SELECT a.user_id, min(a.since) AS since FROM (SELECT user_id, admin_since AS since FROM directory.members WHERE team_id = $1 AND role = 'admin'
+         UNION ALL SELECT a.user_id, a.granted_at FROM directory.teams t JOIN directory.department_admins a ON a.department_id = t.department_id WHERE t.id = $1
+         UNION ALL SELECT a.user_id, a.granted_at FROM directory.teams t JOIN directory.departments d ON d.id = t.department_id JOIN directory.organization_admins a ON a.organization_id = d.organization_id WHERE t.id = $1) a
+         JOIN directory.users u ON u.id = a.user_id AND u.deleted_at IS NULL GROUP BY a.user_id ORDER BY 2, 1`,
+        [teamId],
+      );
+      return rows.map((row) => ({ userId: row.user_id, since: iso(row.since) }));
+    },
+
     async organizationRoleOf(organizationId, userId) {
       if (!UUID.test(organizationId) || !UUID.test(userId)) return undefined;
       const { rows } = await db.query<{ role: "admin" | "department-admin" | "member" }>(
@@ -341,7 +355,7 @@ export function createDirectory(db: TransactionalSqlDatabase, { now = () => new 
       return db.transaction(async (tx) => {
         if (role === "admin") await lockTeam(tx, teamId);
         else await mayLoseAdmin(tx, teamId, userId);
-        found((await tx.query("UPDATE directory.members SET role = $3 WHERE team_id = $1 AND user_id = $2 RETURNING user_id", [teamId, userId, role])).rows);
+        found((await tx.query("UPDATE directory.members SET role = $3, admin_since = coalesce(admin_since, $4) WHERE team_id = $1 AND user_id = $2 RETURNING user_id", [teamId, userId, role, now()])).rows);
       });
     },
 

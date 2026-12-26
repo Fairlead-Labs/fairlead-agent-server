@@ -157,6 +157,25 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX teams_department ON directory.teams (department_id)`,
     ],
   },
+  {
+    // Since when a member is their team's admin (requirement 0003, OR7), as an organization's and a department's admins have it: a new
+    // admin confirms nothing that another one asked for. The trigger dates every writer's change of a role, one that knows of no date too.
+    name: "0006-admin-since",
+    statements: [
+      `ALTER TABLE directory.members ADD COLUMN admin_since timestamptz`,
+      `UPDATE directory.members SET admin_since = joined_at WHERE role = 'admin'`,
+      `CREATE FUNCTION directory.member_admin_since() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.role <> 'admin' THEN
+            NEW.admin_since := NULL;
+          ELSIF NEW.admin_since IS NULL THEN
+            NEW.admin_since := CASE WHEN TG_OP = 'INSERT' THEN NEW.joined_at ELSE now() END;
+          END IF;
+          RETURN NEW;
+        END $$`,
+      `CREATE TRIGGER members_admin_since BEFORE INSERT OR UPDATE ON directory.members FOR EACH ROW EXECUTE FUNCTION directory.member_admin_since()`,
+    ],
+  },
 ];
 
 /** Brings the `directory` schema to this version. */

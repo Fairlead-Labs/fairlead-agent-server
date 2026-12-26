@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { PostgresConnectionStore } from "../../src/connections.js";
 import { inTeam } from "../../src/db/sql-database.js";
 import { createAccountDeletion } from "../../src/deletion.js";
-import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresMemoryStore, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source } from "../../src/index.js";
+import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresMemoryStore, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source, type WorkEvent } from "../../src/index.js";
 import { PROPOSAL_DEADLINE_MS } from "../../src/runner.js";
 import { createServer, hostTokenSender, type AgentServer } from "../../src/server/server.js";
 import { startFakeAnthropic, startFakeMcp, startFakeOidcIssuer, startFakeSourceCheck, type FakeAnthropic, type FakeMcp, type FakeOidcIssuer, type FakeSourceCheck, type FakeTool, type FakeToolAnswer } from "../../src/testing/index.js";
@@ -37,6 +37,8 @@ let sourceCheck: FakeSourceCheck;
 let server: AgentServer;
 let store: PostgresRunStore;
 let logs: string[];
+/** What the server announced. */
+const events: WorkEvent[] = [];
 let at = new Date("2026-11-21T09:00:00.000Z");
 const hostTools: FakeTool[] = [];
 const allowed = new Set<string>();
@@ -51,6 +53,10 @@ const DEFAULTS: Answers = {
   list_facts: () => ({ facts: [] }),
   list_documents: () => ({ documents: [] }),
   history: () => ({ events: [] }),
+  judge_fact: () => ({ outcome: "done" }),
+  delete_fact: () => ({ outcome: "deleted" }),
+  settle_deletion: () => ({ outcome: "done" }),
+  forget_due: () => ({ forgotten: 0 }),
   forget_fact: () => ({ forgotten: true }),
   forget_team: () => ({ forgotten: 0 }),
 };
@@ -91,6 +97,7 @@ beforeAll(async () => {
     hostSourceCheck: { url: sourceCheck.url, token: async () => sourceCheck.token },
     memoryService: { url: service.url, token: async () => TOKEN },
     client: (choice, context) => createModelClient({ ...choice.target, baseUrl: anthropic.url } as typeof choice.target, context),
+    notifier: { notify: (event) => void events.push(event) },
     now: () => at,
   });
 });
@@ -100,6 +107,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   answers = { ...DEFAULTS };
+  events.splice(0);
   allowed.clear();
   hostTools.splice(0);
   sourceCheck.mode = "ok";
@@ -540,7 +548,7 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
 
 describe("people and a memory service (requirement 0005, ME8)", () => {
   const saved = (id: string, statements: { id: string; sources: Source[] }[], more: object = {}) => ({
-    id, kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+    id, kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, wrongBy: null, reported: null, deletion: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
     statements: statements.map((s) => ({ ...s, text: `Statement ${s.id}`, about: ["ACME"], origin: "s-1", agent: "a-1", learnedAt: "2026-11-20T09:00:00.000Z" })),
     ...more,
   });
@@ -559,7 +567,7 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     sourceCheck.mode = "fail";
     sourceCheck.calls.splice(0);
     const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory`);
-    expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: true } });
+    expect(await read(t.admin)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: true, mayDelete: [], approvesFrom: new Date(at.getTime() + 7 * 86_400_000).toISOString() } });
     for (const who of [t.member, t.other]) expect(await read(who)).toEqual({ status: 200, body: { service: true, facts, documents, mayDecide: false, mayDelete: [] } });
     expect(sourceCheck.calls).toEqual([]);
     expect((await read(t.outsider)).status).toBe(404);
@@ -567,38 +575,33 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     expect(await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).toEqual({ status: 200, body: { proposals: [] } });
   });
 
-  it("ME8: the team's admins read the history, decide what is held on the statements they were shown and delete facts, named by their id. Negative: a member 403, an outsider 404, nothing changed at the service; a malformed call 400, an unknown fact 404", async () => {
+  it("ME8: the team's admins read the history, and decide what is held on the statements they were shown, named by their id. Negative: a member 403, an outsider 404, nothing changed at the service; a malformed call 400, an unknown fact 404", async () => {
     const t = await team();
     const base = `/teams/${t.teamId}/memory`;
     const [id, old, seen] = [randomUUID(), randomUUID(), randomUUID()];
-    const events = [{ seq: 7, at: "2026-11-20T09:00:00.000Z", action: "held", agent: t.clerk, person: null, fact: id, other: old, kind: "fact", reason: "replaces", sources: [], origin: "s-1" }];
-    answers["history"] = () => ({ events });
-    answers["forget_fact"] = ({ fact: which }) => ({ forgotten: which === id });
+    const happened = [{ seq: 7, at: "2026-11-20T09:00:00.000Z", action: "held", agent: t.clerk, person: null, fact: id, other: old, kind: "fact", reason: "replaces", sources: [], origin: "s-1" }];
+    answers["history"] = () => ({ events: happened });
     const decision = { decision: "replace", replaces: old, statements: [seen] };
-    const calls: [string, string, unknown?][] = [["GET", "/history"], ["POST", `/facts/${id}/decision`, decision], ["DELETE", `/facts/${id}`]];
+    const calls: [string, string, unknown?][] = [["GET", "/history"], ["POST", `/facts/${id}/decision`, decision]];
     for (const [method, path, body] of calls) {
       expect(await request(t.member, method, base + path, body), path).toEqual({ status: 403, body: { error: "Team admin required" } });
       expect((await request(t.outsider, method, base + path, body)).status, path).toBe(404);
     }
-    expect(service.requests.map((r) => r.body?.params?.name).filter((name) => name && !["list_facts", "list_documents"].includes(name)), "only whose fact it is").toEqual([]);
+    expect(service.requests.map((r) => r.body?.params?.name).filter(Boolean)).toEqual([]);
 
-    expect(await request(t.admin, "GET", `${base}/history?before=9`)).toEqual({ status: 200, body: { events } });
+    expect(await request(t.admin, "GET", `${base}/history?before=9`)).toEqual({ status: 200, body: { events: happened } });
     await request(t.admin, "GET", `${base}/history`);
     expect(asked("history").map((r) => r.args)).toEqual([{ before: 9 }, {}]);
     expect(await request(t.admin, "POST", `${base}/facts/${id}/decision`, decision)).toEqual({ status: 200, body: { outcome: "done" } });
     answers["decide"] = () => ({ outcome: "stale" });
     expect((await request(t.admin, "POST", `${base}/facts/${id}/decision`, { decision: "add", replaces: null, statements: [seen] })).body).toEqual({ outcome: "stale" });
     expect(asked("decide").map((r) => r.args)).toEqual([{ fact: id, ...decision, by: t.admin.id }, { fact: id, decision: "add", replaces: null, statements: [seen], by: t.admin.id }]);
-    expect((await request(t.admin, "DELETE", `${base}/facts/${id}`)).status).toBe(204);
-    expect((await request(t.admin, "DELETE", `${base}/facts/${old}`)).status).toBe(404);
-    expect(asked("forget_fact").map((r) => r.args)).toEqual([{ fact: id, by: t.admin.id }, { fact: old, by: t.admin.id }]);
 
     service.requests.splice(0);
     for (const bad of [{}, { ...decision, decision: "keep" }, { ...decision, replaces: null }, { ...decision, replaces: "old" }, { decision: "add", statements: [seen] }, { ...decision, statements: undefined }, { ...decision, statements: [] }, { ...decision, statements: ["1"] }, { ...decision, statements: Array.from({ length: 1_001 }, () => randomUUID()) }, { ...decision, by: "someone" }])
       expect((await request(t.admin, "POST", `${base}/facts/${id}/decision`, bad)).status, JSON.stringify(bad)).toBe(400);
     for (const before of ["0", "x", "1.5"]) expect((await request(t.admin, "GET", `${base}/history?before=${before}`)).status).toBe(400);
     expect((await request(t.admin, "POST", `${base}/facts/none/decision`, decision)).status).toBe(404);
-    expect((await request(t.admin, "DELETE", `${base}/facts/none`)).status).toBe(404);
     expect(service.requests).toEqual([]);
   });
 
@@ -1032,17 +1035,17 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     expect(theirs).toBeDefined();
   });
 
-  it("ME11: a member deletes a fact only their own agents saved, and the list names those. Negative: one another's agent added to, or an unknown one, is an admin's to delete", async () => {
+  it("ME11: a member deletes a fact only their own agents saved, and the list names those. Negative: one another's agent added to, or an unknown one, is not theirs, nor an admin's to delete this way", async () => {
     const t = await team();
     const by = (...agents: string[]) => ({
-      id: randomUUID(), kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+      id: randomUUID(), kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, wrongBy: null, reported: null, deletion: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
       statements: agents.map((agent) => ({ id: randomUUID(), text: "ACME moves", about: [], sources: [], origin: "s-1", agent, learnedAt: "2026-11-20T09:00:00.000Z" })),
     });
     const [own, both, clerks] = [by(t.mine, t.mine), by(t.mine, t.clerk), by(t.clerk)];
     answers["list_facts"] = () => ({ facts: [own, both, clerks] });
     expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body).toMatchObject({ mayDecide: false, mayDelete: [own.id] });
     expect((await request(t.other, "GET", `/teams/${t.teamId}/memory`)).body.mayDelete).toEqual([]);
-    for (const id of [both.id, clerks.id, randomUUID()]) expect(await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${id}`)).toEqual({ status: 403, body: { error: "Team admin required" } });
+    for (const who of [t.member, t.admin]) for (const id of [both.id, clerks.id, randomUUID(), "none"]) expect(await request(who, "DELETE", `/teams/${t.teamId}/memory/facts/${id}`)).toEqual({ status: 403, body: { error: "Not only your own agents saved it" } });
     expect((await request(t.other, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(403);
     expect(asked("forget_fact")).toEqual([]);
     expect((await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status).toBe(204);
@@ -1050,8 +1053,178 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     // Another's agent added a wording since: the service deletes nothing.
     answers["forget_fact"] = () => ({ forgotten: false });
     expect(await request(t.member, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).toEqual({ status: 409, body: { error: "Changed meanwhile" } });
-    expect((await request(t.admin, "DELETE", `/teams/${t.teamId}/memory/facts/${own.id}`)).status, "an admin's names no wording: gone is gone").toBe(404);
-    expect(asked("forget_fact").at(-1)!.args).toEqual({ fact: own.id, by: t.admin.id });
+  });
+});
+
+describe("facts that are wrong (requirement 0005, ME12 to ME15)", () => {
+  const SEEN = randomUUID();
+  const days = (n: number) => new Date(at.getTime() + n * 86_400_000);
+  const one = (more: object = {}) => ({
+    id: randomUUID(), kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, wrongBy: null, reported: null, deletion: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+    statements: [{ id: SEEN, text: `ACME moves ${CANARY}`, about: [], sources: [], origin: "s-1", agent: "a-1", learnedAt: "2026-11-20T09:00:00.000Z" }],
+    ...more,
+  });
+  /** A team with a second admin, both for longer than 7 days. */
+  const settled = async () => {
+    const t = await team();
+    const second = await person();
+    await request(t.admin, "POST", `/teams/${t.teamId}/members`, { userId: second.id, role: "admin" });
+    at = days(8);
+    return { ...t, second, facts: `/teams/${t.teamId}/memory/facts` };
+  };
+
+  it("ME12: every member says that a fact is wrong, admins mark it, keep it or take it back, on the statements they were shown. Negative: a member's mark 403, an outsider 404, a malformed call 400, all without the service", async () => {
+    const t = await settled();
+    const id = randomUUID();
+    const path = `${t.facts}/${id}/verdict`;
+    const say = (who: Person, verdict: unknown, more: object = { statements: [SEEN] }) => request(who, "POST", path, { verdict, ...more });
+    for (const verdict of ["wrong", "keep", "take_back"]) expect(await say(t.member, verdict)).toEqual({ status: 403, body: { error: "Team admin required" } });
+    for (const verdict of ["report", "wrong"]) expect((await say(t.outsider, verdict)).status).toBe(404);
+    for (const bad of [{}, { statements: [] }, { statements: ["1"] }, { statements: [SEEN], by: "someone" }]) expect((await say(t.admin, "wrong", bad)).status, JSON.stringify(bad)).toBe(400);
+    for (const verdict of ["delete", undefined]) expect((await say(t.admin, verdict)).status).toBe(400);
+    expect((await request(t.admin, "POST", `${t.facts}/none/verdict`, { verdict: "wrong", statements: [SEEN] })).status).toBe(404);
+    expect(service.requests).toEqual([]);
+
+    expect(await say(t.member, "report")).toEqual({ status: 200, body: { outcome: "done" } });
+    for (const outcome of ["done", "waits", "stale"]) {
+      answers["judge_fact"] = () => ({ outcome });
+      expect(await say(t.admin, "wrong")).toEqual({ status: 200, body: { outcome } });
+    }
+    for (const verdict of ["keep", "take_back"]) await say(t.second, verdict);
+    expect(asked("judge_fact").map((r) => [r.args, r.team])).toEqual([["report", t.member], ["wrong", t.admin], ["wrong", t.admin], ["wrong", t.admin], ["keep", t.second], ["take_back", t.second]].map(([verdict, who]) => [{ fact: id, verdict, statements: [SEEN], by: (who as Person).id }, t.teamId]));
+  });
+
+  it("ME13: whoever takes out the tenth fact in 24 hours, marked, deleted or replaced, and any after it, is announced with ids and the number alone. Negative: not before, not for a report or what waits", async () => {
+    const t = await settled();
+    const id = randomUUID();
+    const mark = () => request(t.admin, "POST", `${t.facts}/${id}/verdict`, { verdict: "wrong", statements: [SEEN] });
+    for (const answer of [{ outcome: "done", counted: 9 }, { outcome: "done" }, { outcome: "waits" }]) {
+      answers["judge_fact"] = () => answer;
+      await mark();
+    }
+    expect(events).toEqual([]);
+    answers["judge_fact"] = () => ({ outcome: "done", counted: 10 });
+    expect((await mark()).body, "the number is no answer of the page's").toEqual({ outcome: "done" });
+    const warned = { type: "memory.many_removed", teamId: t.teamId, userId: t.admin.id, count: 10, at: at.toISOString() };
+    expect(events).toEqual([warned]);
+    answers["delete_fact"] = () => ({ outcome: "deleted", counted: 10 });
+    expect((await request(t.admin, "POST", `${t.facts}/${id}/deletion`, { statements: [SEEN] })).body).toEqual({ outcome: "deleted" });
+    expect(events).toEqual([warned, warned]);
+    const decide = () => request(t.admin, "POST", `${t.facts}/${id}/decision`, { decision: "replace", replaces: randomUUID(), statements: [SEEN] });
+    answers["decide"] = () => ({ outcome: "done", counted: 11 });
+    expect(await decide()).toEqual({ status: 200, body: { outcome: "done" } });
+    expect(events, "a lost announcement is followed by the next").toEqual([warned, warned, { ...warned, count: 11 }]);
+    answers["decide"] = () => ({ outcome: "waits" });
+    expect(await decide(), "beyond what one person takes out").toEqual({ status: 200, body: { outcome: "waits" } });
+    expect(events).toHaveLength(3);
+  });
+
+  it("negative (ME11, ME12): what an admin marked as wrong a member does not delete, their own agents' neither: it could be saved anew. An admin does", async () => {
+    const t = await settled();
+    const own = one({ state: "wrong", wrongBy: t.second.id, statements: [{ ...one().statements[0]!, agent: t.mine }] });
+    answers["list_facts"] = () => ({ facts: [own] });
+    const path = `${t.facts}/${own.id}`;
+    expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body.mayDelete).toEqual([]);
+    expect(await request(t.member, "DELETE", path)).toEqual({ status: 403, body: { error: "Marked as wrong by an admin" } });
+    expect(asked("forget_fact")).toEqual([]);
+    await request(t.admin, "PATCH", `/teams/${t.teamId}/members/${t.member.id}`, { role: "admin" });
+    expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body.mayDelete).toEqual([own.id]);
+    answers["forget_fact"] = () => ({ forgotten: true });
+    expect((await request(t.member, "DELETE", path)).status).toBe(204);
+  });
+
+  it("ME14: an admin asks to delete a fact and another one answers; the asking is announced. Negative: a member 403, an outsider 404, one's own request 403, a malformed call 400", async () => {
+    const t = await settled();
+    const until = days(14).toISOString();
+    const fact = one({ state: "wrong", wrongBy: t.admin.id, deletion: { by: t.admin.id, at: at.toISOString(), until, alone: false } });
+    const path = `${t.facts}/${fact.id}/deletion`;
+    const calls: [string, unknown][] = [[path, { statements: [SEEN] }], [`${path}/decision`, { approve: true, statements: [SEEN] }]];
+    for (const [where, body] of calls) {
+      expect(await request(t.member, "POST", where, body)).toEqual({ status: 403, body: { error: "Team admin required" } });
+      expect((await request(t.outsider, "POST", where, body)).status).toBe(404);
+      expect((await request(t.admin, "POST", where.replace(fact.id, "none"), body)).status).toBe(404);
+    }
+    for (const bad of [{}, { statements: [] }, { statements: [SEEN], alone: true }]) expect((await request(t.admin, "POST", path, bad)).status).toBe(400);
+    for (const bad of [{ statements: [SEEN] }, { approve: "yes", statements: [SEEN] }, { approve: true }]) expect((await request(t.second, "POST", `${path}/decision`, bad)).status).toBe(400);
+    expect(service.requests).toEqual([]);
+
+    answers["delete_fact"] = () => ({ outcome: "requested", until, waits: true });
+    expect(await request(t.admin, "POST", path, { statements: [SEEN] })).toEqual({ status: 200, body: { outcome: "requested", until, waits: true } });
+    expect(asked("delete_fact").map((r) => r.args)).toEqual([{ fact: fact.id, statements: [SEEN], by: t.admin.id, alone: false }]);
+    const announced = [{ type: "memory.deletion_requested", teamId: t.teamId, userId: t.admin.id, alone: false, until }];
+    expect(events).toEqual(announced);
+    answers["delete_fact"] = () => ({ outcome: "requested", until, repeated: true });
+    expect((await request(t.admin, "POST", path, { statements: [SEEN] })).body).toEqual({ outcome: "requested", until });
+    expect(events, "asked again it is nothing new").toEqual(announced);
+    answers["list_facts"] = () => ({ facts: [fact] });
+    answers["settle_deletion"] = () => ({ outcome: "own" });
+    expect(await request(t.admin, "POST", `${path}/decision`, { approve: true, statements: [SEEN] })).toEqual({ status: 403, body: { error: "Another admin approves it" } });
+    for (const outcome of ["done", "stale"]) {
+      answers["settle_deletion"] = () => ({ outcome });
+      expect(await request(t.second, "POST", `${path}/decision`, { approve: true, statements: [SEEN] })).toEqual({ status: 200, body: { outcome } });
+    }
+    expect(asked("settle_deletion").at(-1)!.args).toEqual({ fact: fact.id, approve: true, statements: [SEEN], by: t.second.id });
+  });
+
+  it("ME14: only admins see a fact somebody asked to delete, whole and with the request. Negative: a member's list leaves it out, one of their own agents' too", async () => {
+    const t = await settled();
+    const deletion = { by: t.admin.id, at: at.toISOString(), until: days(14).toISOString(), alone: false };
+    const [open, asking] = [one(), one({ state: "wrong", wrongBy: t.admin.id, deletion })];
+    const own = one({ deletion, statements: [{ ...open.statements[0]!, id: randomUUID(), agent: t.mine }] });
+    answers["list_facts"] = () => ({ facts: [open, asking, own] });
+    expect((await request(t.second, "GET", `/teams/${t.teamId}/memory`)).body).toEqual({ service: true, facts: [open, asking, own], documents: [], mayDecide: true, mayDelete: [] });
+    expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body).toEqual({ service: true, facts: [open], documents: [], mayDecide: false, mayDelete: [] });
+  });
+
+  it("negative (ME14): an admin of less than 7 days, promoted ones too, neither approves nor declines, and reads from when; their own request they take back", async () => {
+    const t = await settled();
+    const deletion = (by: string) => ({ by, at: at.toISOString(), until: days(14).toISOString(), alone: false });
+    await request(t.admin, "PATCH", `/teams/${t.teamId}/members/${t.other.id}`, { role: "admin" });
+    const [theirs, own] = [one({ deletion: deletion(t.admin.id) }), one({ deletion: deletion(t.other.id) })];
+    answers["list_facts"] = () => ({ facts: [theirs, own] });
+    const answer = (who: Person, fact: { id: string }, approve: boolean) => request(who, "POST", `${t.facts}/${fact.id}/deletion/decision`, { approve, statements: [SEEN] });
+    expect((await request(t.other, "GET", `/teams/${t.teamId}/memory`)).body.approvesFrom).toBe(days(7).toISOString());
+    for (const approve of [true, false]) expect(await answer(t.other, theirs, approve)).toEqual({ status: 403, body: { error: "Team admin for less than 7 days", from: days(7).toISOString() } });
+    expect((await answer(t.other, own, true)).status).toBe(403);
+    expect(asked("settle_deletion")).toEqual([]);
+    expect((await answer(t.other, own, false)).status).toBe(200);
+    at = days(7);
+    expect((await answer(t.other, theirs, true)).status).toBe(200);
+    expect((await request(t.other, "GET", `/teams/${t.teamId}/memory`)).body).not.toHaveProperty("approvesFrom");
+    // No longer among the admins between the two looks.
+    vi.spyOn(server.directory, "adminsOf").mockResolvedValueOnce([]);
+    expect((await answer(t.other, theirs, true)).status).toBe(403);
+  });
+
+  it("ME15: in a team whose only admin asks, the service hears so; the hourly pass has it carry out what is due, one that fails tried again with the next", async () => {
+    const t = await team();
+    const until = days(7).toISOString();
+    answers["delete_fact"] = () => ({ outcome: "requested", until });
+    await request(t.admin, "POST", `/teams/${t.teamId}/memory/facts/${randomUUID()}/deletion`, { statements: [SEEN] });
+    expect(asked("delete_fact")[0]!.args.alone).toBe(true);
+    expect(events).toEqual([{ type: "memory.deletion_requested", teamId: t.teamId, userId: t.admin.id, alone: true, until }]);
+    answers["forget_due"] = () => `refused, naming ${CANARY}`;
+    at = new Date(at.getTime() + 2 * 3_600_000);
+    await tick();
+    expect(logs, "one line, however many teams").toEqual([expect.stringContaining("MemoryServiceRefused")]);
+    answers["forget_due"] = () => ({ forgotten: 1 });
+    await tick();
+    const calls = asked("forget_due").length;
+    at = new Date(at.getTime() + 2 * 3_600_000);
+    await tick();
+    expect(asked("forget_due").slice(calls)).toContainEqual({ args: { only: t.admin.id }, team: t.teamId, agent: undefined });
+  });
+
+  it("ME15: the hourly pass says who the only admin is, nobody once there are two; a team the service refuses holds up no other", async () => {
+    const [one, two] = [await team(), await settled()];
+    const calls = asked("forget_due").length;
+    answers["forget_due"] = () => `refused, naming ${CANARY}`;
+    at = new Date(at.getTime() + 2 * 3_600_000);
+    await tick();
+    const passed = asked("forget_due").slice(calls);
+    expect(passed).toContainEqual({ args: { only: one.admin.id }, team: one.teamId, agent: undefined });
+    expect(passed).toContainEqual({ args: { only: null }, team: two.teamId, agent: undefined });
+    expect(logs, "one line, however many teams").toEqual([expect.stringContaining("MemoryServiceRefused")]);
   });
 });
 

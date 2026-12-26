@@ -231,6 +231,36 @@ describe("the directory (requirement 0003)", () => {
     expect(await directory.standingIn(first.id, "nope")).toBeUndefined();
   });
 
+  it("OR7: a team's admins are its own, its department's and its organization's, each since they last became one. Negative: no member, no deleted account, nobody of another team", async () => {
+    const [ada, bob, cleo, dan] = [await user(), await user(), await user(), await user()];
+    const team = await directory.createTeam(ada.id, "Legal");
+    const other = await directory.createTeam(dan.id, "Sales");
+    const start = at.toISOString();
+    expect(await directory.adminsOf(team.id)).toEqual([{ userId: ada.id, since: start }]);
+    await directory.addMember(team.id, bob.id, "member");
+    at = later(24);
+    await directory.setRole(team.id, bob.id, "admin");
+    const promoted = at.toISOString();
+    expect(await directory.adminsOf(team.id)).toEqual([{ userId: ada.id, since: start }, { userId: bob.id, since: promoted }]);
+    at = later(24);
+    await directory.setRole(team.id, bob.id, "admin");
+    expect((await directory.adminsOf(team.id))[1], "one already stays one since then").toEqual({ userId: bob.id, since: promoted });
+    await directory.setRole(team.id, bob.id, "member");
+    expect((await directory.adminsOf(team.id)).map((admin) => admin.userId)).toEqual([ada.id]);
+    await directory.setRole(team.id, bob.id, "admin");
+    expect((await directory.adminsOf(team.id))[1], "and anew after a break").toEqual({ userId: bob.id, since: at.toISOString() });
+    // Another product's own statement, which knows nothing of the date.
+    await directory.setRole(team.id, bob.id, "member");
+    await db.query("UPDATE directory.members SET role = 'admin' WHERE team_id = $1 AND user_id = $2", [team.id, bob.id]);
+    expect(Math.abs(Date.parse((await directory.adminsOf(team.id)).find((admin) => admin.userId === bob.id)!.since) - Date.now())).toBeLessThan(60_000);
+    await db.query("INSERT INTO directory.department_admins (department_id, user_id, granted_at) VALUES ($1, $2, $3)", [team.departmentId, cleo.id, "2026-10-01T00:00:00.000Z"]);
+    expect((await directory.adminsOf(team.id))[0]).toEqual({ userId: cleo.id, since: "2026-10-01T00:00:00.000Z" });
+    await directory.markDeleted({ issuer: cleo.issuer, subject: cleo.subject });
+    expect((await directory.adminsOf(team.id)).map((admin) => admin.userId)).not.toContain(cleo.id);
+    expect((await directory.adminsOf(other.id)).map((admin) => admin.userId)).toEqual([dan.id]);
+    expect(await directory.adminsOf("none")).toEqual([]);
+  });
+
   it("OR3: removing a team removes its organization with its last team, and keeps one that holds another. Negative: a department with a team cannot be deleted", async () => {
     const ada = await user();
     const alone = await directory.createTeam(ada.id, "Alone");
