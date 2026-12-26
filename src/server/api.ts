@@ -11,7 +11,9 @@ import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
-import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal } from "../memory.js";
+import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
+import { DECISIONS, isDay, MemoryServiceError, type MemoryDecision, type MemoryFact, type MemoryService } from "../memory-service.js";
+import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
@@ -38,8 +40,9 @@ import { managedGuard, type ManagedKind } from "./managed.js";
  * alone. A space's admins switch its coordinator and every member reads
  * its setting; its records are read, never edited (requirement 0005). The
  * space's memory is read by what each person could recall and changed only
- * by applying a proposal (requirement 0005, ME1, ME4). A space the caller is not in
- * is 404. Secrets are write-only. The host's triggers come in by its own
+ * by applying a proposal (requirement 0005, ME1, ME4); with a memory service
+ * the space's admins decide what waits there and delete facts (ME8). A space
+ * the caller is not in is 404. Secrets are write-only. The host's triggers come in by its own
  * credential, and the OAuth callback by its state. A team has two holds,
  * the host's and an installation admin's manual one, each set and lifted
  * by its own side alone; a person's call to what the host
@@ -58,6 +61,10 @@ export interface ApiDependencies {
   coordination?: Coordination;
   /** The spaces' memory (requirement 0005, ME1, ME4); without it its routes are 404. */
   memory?: Memory;
+  /** A memory service in place of `memory`'s own entries (requirement 0005, ME5, ME8; ADR 0012); needs `memory` for who may read what. */
+  memoryService?: MemoryService;
+  /** The notes of personal agents waiting for their owners (ME10), with a memory service. */
+  notes?: Notes;
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
   sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
@@ -313,6 +320,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (error instanceof Invalid) return c.json({ error: "Invalid request" }, 400);
     if (error instanceof UnknownProfileError) return c.json({ error: "Unknown profile" }, 400);
     if (error instanceof CoordinationError) return c.json({ error: "Invalid request" }, 400);
+    if (error instanceof MemoryServiceError) {
+      deps.memory?.log(`fairlead-agent-server: the memory service gave no answer to use (${error.name})`);
+      return c.json({ error: "Memory unavailable" }, 503);
+    }
     if (error instanceof WorkError) {
       const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"], fixed: [409, "Owners fixed"] } as const)[error.code];
       return c.json({ error: text }, status);
@@ -583,6 +594,13 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
     const query = given["query"];
     if (!only(given, ["query"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
+    if (deps.memoryService) {
+      const { facts, documents } = await deps.memoryService.recall(host.teamId, host.agentId, query);
+      return c.json({
+        entries: facts.map(({ fact, text, sources, origin, underReview }) => ({ ...recalledEntry({ id: fact, text, sources, origin }), ...(underReview ? { underReview } : {}) })),
+        documents: documents.map(({ name, path, where, opening, source }) => ({ name, path, where, opening, source })),
+      });
+    }
     return c.json({ entries: (await deps.memory.recall(host.teamId, host.agentId, query)).map(recalledEntry) });
   });
 
@@ -1348,27 +1366,65 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(await deps.coordination.recordView(teamOf(c), record));
   });
 
-  // ---- the memory (requirement 0005, ME1, ME4): entries read and deleted, proposals applied by the session's owners
+  // ---- the memory (requirement 0005, ME1, ME4, ME8): entries read and deleted, proposals applied by the session's owners; with a memory service its facts, decided and deleted by admins
 
-  /** The agents a person may use in the space: its team agents and their own personal agents (never the coordinator). */
-  const usableAgents = async (c: Context<Env>) =>
-    (await agents.forTeam(teamOf(c)).listAgents()).filter((a) => a.kind === "agent" && a.removedAt === null && (a.ownerUserId === null || a.ownerUserId === me(c)));
-  /** The entries the reader may see: an admin every one; a member those an agent they may use would recall (every source readable). */
-  const visibleEntries = async (c: Context<Env>, role: string) => {
-    const entries = await deps.memory!.opened(teamOf(c));
-    if (role === "admin" || entries.length === 0) return entries;
-    const seen = new Set<string>();
-    // The agents' checks at once, each under its own deadline: a failed one leaves that agent's host sources unreadable.
-    for (const checked of await Promise.all((await usableAgents(c)).map((agent) => deps.memory!.readable(teamOf(c), agent.id, entries))))
-      entries.forEach((e, i) => checked.readable[i] && seen.add(e.id));
-    return entries.filter((e) => seen.has(e.id));
-  };
+  // Everyone in the space sees the whole memory; what an agent recalls is its sources' matter.
   const entryView = ({ id, text, sources, origin, entry }: Awaited<ReturnType<Memory["opened"]>>[number]) => ({ id, text, sources, origin, confirmedBy: entry.confirmedBy, createdAt: entry.createdAt, updatedAt: entry.updatedAt });
 
   app.get("/teams/:teamId/memory", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
-    return c.json({ entries: (await visibleEntries(c, role)).map(entryView) });
+    if (deps.memoryService) {
+      const all = await deps.memoryService.list(teamOf(c));
+      return c.json({ service: true, ...all, mayDecide: role === "admin", ...(role === "admin" ? {} : { mayDelete: (await ownFacts(c, all.facts)).map((fact) => fact.id) }) });
+    }
+    return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
+  });
+
+  /** Of these facts, those only the person's own agents saved (ME11): theirs to delete. */
+  const ownFacts = async (c: Context<Env>, facts: readonly MemoryFact[]) => {
+    const own = new Set((await agents.forTeam(teamOf(c)).listAgents()).filter((agent) => agent.ownerUserId === me(c)).map((agent) => agent.id));
+    return facts.filter((fact) => fact.statements.length > 0 && fact.statements.every((statement) => own.has(statement.agent)));
+  };
+
+  /** The memory service for a call of the space's admins; else its refusal. */
+  const adminService = async (c: Context<Env>) => {
+    const role = await roleIn(c);
+    if (!deps.memoryService || !role) return { response: notFound(c, "Team not found") };
+    return role === "admin" ? { service: deps.memoryService } : { response: forbidden(c, "Team admin required") };
+  };
+
+  app.get("/teams/:teamId/memory/history", async (c) => {
+    const admin = await adminService(c);
+    if ("response" in admin) return admin.response;
+    const before = c.req.query("before");
+    check(before === undefined || /^[1-9]\d{0,14}$/.test(before));
+    return c.json({ events: await admin.service.history(teamOf(c), before === undefined ? undefined : Number(before)) });
+  });
+
+  // ME8: decided on what the person was shown (the old fact, the statements): changed since, the service answers `stale`.
+  app.post("/teams/:teamId/memory/facts/:factId/decision", async (c) => {
+    const admin = await adminService(c);
+    if ("response" in admin) return admin.response;
+    const fact = c.req.param("factId");
+    if (!UUID.test(fact)) return notFound(c, "Fact not found");
+    const given = await body(c);
+    const { decision, replaces, statements } = given;
+    check(only(given, ["decision", "replaces", "statements"]) && DECISIONS.includes(decision as MemoryDecision));
+    check(replaces === null ? decision !== "replace" : typeof replaces === "string" && UUID.test(replaces));
+    check(Array.isArray(statements) && statements.length >= 1 && statements.length <= 1_000 && statements.every((id) => typeof id === "string" && UUID.test(id)));
+    return c.json({ outcome: await admin.service.decide(teamOf(c), { fact, decision: decision as MemoryDecision, replaces: replaces as string | null, statements: statements as string[], by: me(c) }) });
+  });
+
+  app.delete("/teams/:teamId/memory/facts/:factId", async (c) => {
+    const role = await roleIn(c);
+    if (!deps.memoryService || !role) return notFound(c, "Team not found");
+    const fact = c.req.param("factId");
+    const own = role === "admin" ? undefined : (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
+    if (role !== "admin" && !own) return forbidden(c, "Team admin required");
+    // A member's holds for the wordings just looked at: another's agent may add one meanwhile.
+    if (UUID.test(fact) && (await deps.memoryService.forget(teamOf(c), { fact, by: me(c), ...(own ? { statements: own.statements.map((one) => one.id) } : {}) }))) return c.body(null, 204);
+    return own ? c.json({ error: "Changed meanwhile" }, 409) : notFound(c, "Fact not found");
   });
 
   app.delete("/teams/:teamId/memory/:entryId", async (c) => {
@@ -1376,11 +1432,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.memory || !role) return notFound(c, "Team not found");
     const entry = await deps.memory.store.forTeam(teamOf(c)).findEntry(c.req.param("entryId"));
     if (!entry) return notFound(c, "Entry not found");
-    // The space's admins delete any entry, whoever confirmed it the ones they confirmed; a member sees no entry they could not recall.
-    if (role !== "admin" && entry.confirmedBy !== me(c)) {
-      const visible = (await visibleEntries(c, role)).some((e) => e.id === entry.id);
-      return visible ? forbidden(c, "Team admin required") : notFound(c, "Entry not found");
-    }
+    // The space's admins delete any entry, whoever confirmed one that one.
+    if (role !== "admin" && entry.confirmedBy !== me(c)) return forbidden(c, "Team admin required");
     await deps.memory.store.forTeam(teamOf(c)).deleteEntry(entry.id);
     return c.body(null, 204);
   });
@@ -1391,13 +1444,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!session || (await hidden(teamOf(c), session, me(c), settings, seen))) return undefined;
     return { session, owns: proposal.ownerUserIds.length === 0 || proposal.ownerUserIds.includes(me(c)) };
   };
-  /**
-   * A proposal as a reader sees it. A change or drop of an entry the reader
-   * may not see (`visibleEntries`) lists no `entryId` or `old`, nor the
-   * sources the entry gave the line (a change's, a drop's), nor a drop's
-   * origin (the entry's): only that it changes or drops an entry not shown.
-   */
-  const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number, visible: () => Promise<ReadonlySet<string>>) => {
+  const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number) => {
     let opened;
     try {
       opened = await deps.memory!.linesOf(teamOf(c), proposal);
@@ -1406,30 +1453,21 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       deps.memory!.log("fairlead-agent-server: a memory proposal's lines did not open; left out");
       return undefined;
     }
-    const lines = [];
-    for (const [i, line] of opened.entries()) {
-      if (line.op === "add" || (await visible()).has(line.entryId!)) lines.push({ n: i + 1, ...line });
-      else lines.push({ n: i + 1, op: line.op, ...(line.text !== undefined ? { text: line.text } : {}), ...(line.op === "change" ? { origin: line.origin } : {}), entryShown: false });
-    }
+    const lines = opened.map((line, i) => ({ n: i + 1, ...line }));
     return { id: proposal.id, sessionId: proposal.sessionId, agentId: session.agentId, origin: session.origin, ownerUserIds: proposal.ownerUserIds, lines, createdAt: proposal.createdAt, expiresAt: deps.memory!.expiresAt(proposal, retentionDays), mayApply: owns };
   };
-  /** The ids of the entries the reader may see, read once per request and only when a line needs them. */
-  const visibleIds = (c: Context<Env>, role: string) => {
-    let ids: Promise<ReadonlySet<string>> | undefined;
-    return () => (ids ??= visibleEntries(c, role).then((entries) => new Set(entries.map((e) => e.id))));
-  };
-
   app.get("/teams/:teamId/memory/proposals", async (c) => {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
+    const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
+    // With a memory service agents save themselves: nothing is proposed but what the person's own agents noted (ME10).
+    if (deps.memoryService) return c.json({ proposals: (await deps.notes?.waiting(teamOf(c), me(c), retentionDays)) ?? [] });
     const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
     const seen = new Map<string, Agent | undefined>();
-    const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    const visible = visibleIds(c, role);
     const proposals = [];
     for (const proposal of await deps.memory.store.forTeam(teamOf(c)).listOpenProposals()) {
       const found = deps.memory.isOpen(proposal, retentionDays) ? await proposalOf(c, proposal, settings, seen) : undefined;
-      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays, visible));
+      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays));
       if (view) proposals.push(view);
     }
     return c.json({ proposals });
@@ -1437,18 +1475,24 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
 
   app.post("/teams/:teamId/memory/proposals/:proposalId/apply", async (c) => {
     if (!deps.memory || !(await roleIn(c))) return notFound(c, "Team not found");
-    const proposal = await deps.memory.store.forTeam(teamOf(c)).findProposal(c.req.param("proposalId"));
+    // With a memory service a list is a session's notes, and its agent's owner alone decides on them (ME10).
+    const session = deps.notes ? await store.forTeam(teamOf(c)).findSession(c.req.param("proposalId")) : undefined;
+    const proposal = deps.memoryService ? undefined : await deps.memory.store.forTeam(teamOf(c)).findProposal(c.req.param("proposalId"));
     const found = proposal && (await proposalOf(c, proposal, await deps.sessionSettings.forTeam(teamOf(c)).effective()));
-    if (!proposal || !found) return notFound(c, "Proposal not found");
-    if (!found.owns) return forbidden(c, "Not an owner");
+    if (deps.memoryService ? !session || (await agents.forTeam(teamOf(c)).findAgent(session.agentId))?.ownerUserId !== me(c) : !found) return notFound(c, "Proposal not found");
+    if (found && !found.owns) return forbidden(c, "Not an owner");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
+    // A note's answer names it by its own id: its number may be a later note's by now. An edit may say its last day too.
     const answers = (given["lines"] as Json[]).map((line) => {
-      check(typeof line === "object" && line !== null && only(line, ["n", "action", "text"]) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
+      check(typeof line === "object" && line !== null && only(line, session ? ["id", "n", "action", "text", ...(line["action"] === "edit" ? ["until"] : [])] : ["n", "action", "text"]) && (!session || (typeof line["id"] === "string" && UUID.test(line["id"]))) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
       check(line["text"] === undefined || typeof line["text"] === "string");
-      return { n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}) };
+      const until = line["until"] as string | null | undefined;
+      check(until === undefined || until === null || isDay(until));
+      return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}), ...(until === undefined ? {} : { until }) };
     });
-    const outcome = await deps.memory.apply(teamOf(c), proposal, answers, me(c), (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS);
+    const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
+    const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!.id, me(c), answers, days));
     if (outcome === "invalid") return c.json({ error: "Invalid request" }, 400);
     if (outcome === "closed") return c.json({ error: "Closed" }, 409);
     return c.json({ applied: true, stale: outcome.stale });

@@ -43,7 +43,9 @@ import {
   type CreditScope,
 } from "./store.js";
 import { COORDINATOR_TOOL_NAMES, COORDINATOR_TOOLS, coordinatorPrompt, HAND_OVER, HAND_OVER_TOOL, type Coordination } from "./coordinator.js";
-import { hostSourcesOf, RECALL, RECALL_TOOL, recalledText, uniqueSources, type Memory, type Source } from "./memory.js";
+import { hostSourcesOf, RECALL, RECALL_TOOL, recalledText, REMEMBER, sourcesOfSession, uniqueSources, type Memory, type Source } from "./memory.js";
+import type { Notes } from "./notes.js";
+import { foundText, learnedOf, REMEMBER_TOOL, saveStatement, SERVICE_RECALL_TOOL, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
 /**
@@ -63,7 +65,7 @@ import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunC
 export interface RunnerDependencies {
   store: RunStore;
   agents: AgentStore;
-  directory: Pick<Directory, "roleOf" | "findTeam">;
+  directory: Pick<Directory, "roleOf" | "findTeam" | "retentionDays">;
   sealer: TeamSealer;
   tools: ToolHub;
   /** The host's record of calls; without one a cut-off write is an unknown outcome. */
@@ -76,6 +78,10 @@ export interface RunnerDependencies {
   coordination?: Coordination;
   /** The spaces' memory (requirement 0005, ME3); without it no run recalls. */
   memory?: Memory;
+  /** A memory service, asked instead of `memory`; only with it a team's agents have `remember` (ADR 0012). */
+  memoryService?: MemoryService;
+  /** A personal agent's notes, waiting for its owner; only with them it has `remember` (ME10). */
+  notes?: Notes;
   now?: () => Date;
   /** Characters of one tool answer the model sees (RN5). */
   answerBudget?: number;
@@ -117,6 +123,9 @@ export const SUMMARY_LEAD_MS = 90_000;
 export const SUMMARY_MIN_TOKENS = 30_000;
 /** A proposal's call is cut off after this long, well before its claim may be taken up again (`CLAIM_RETRY_MS`). */
 export const PROPOSAL_DEADLINE_MS = 5 * 60_000;
+/** The question whether a statement is known: its answer is a few words, a model that thinks first included, and the run waits for it. */
+const JUDGE_OUTPUT_TOKENS = 2_000;
+const JUDGE_DEADLINE_MS = 60_000;
 
 class RunStopped extends Error {}
 
@@ -316,6 +325,8 @@ export function createRunner(deps: RunnerDependencies) {
     private waitedOnCredit = false;
     /** A team agent's run while the space's coordinator is on: `hand_over` is offered (requirement 0005). */
     private handsOver = false;
+    /** The memory service this run's agent may save to. */
+    private savesAt?: MemoryService;
     /** The bodies of the triggers `takeTriggers` handed over last: the run-start recall's query, without the server's own words. */
     private triggerBodies: string[] = [];
     /** Triggers taken into the transcript and not yet saved: marked delivered with the next save, in its transaction, so a stop before it loses none. */
@@ -353,8 +364,10 @@ export function createRunner(deps: RunnerDependencies) {
         this.tools = { tools: [], unavailable: [], call: none, getTask: none };
       } else {
         this.handsOver = coordinatorOn !== undefined && this.agent.ownerUserId === null;
+        // A team that keeps no transcripts keeps nothing of them there either (ME2).
+        if (deps.memoryService && (this.agent.ownerUserId === null || deps.notes) && (await deps.directory.retentionDays(this.teamId)) !== 0) this.savesAt = deps.memoryService;
         try {
-          this.tools = await deps.tools.open(this.teamId, this.agent.id, this.run.id, [ASK_PERSON, READ_PLAYBOOK, HAND_OVER, RECALL, ...COORDINATOR_TOOL_NAMES]);
+          this.tools = await deps.tools.open(this.teamId, this.agent.id, this.run.id, [ASK_PERSON, READ_PLAYBOOK, HAND_OVER, RECALL, ...(deps.memoryService ? [REMEMBER] : []), ...COORDINATOR_TOOL_NAMES]);
         } catch (error) {
           if (error instanceof McpUnavailableError || error instanceof McpError || error instanceof McpAuthError) return this.later(UNAVAILABLE_RETRY_MS);
           throw error;
@@ -384,7 +397,7 @@ export function createRunner(deps: RunnerDependencies) {
 
     private get modelTools(): FunctionTool[] {
       if (this.coordinates) return [...COORDINATOR_TOOLS];
-      const own = [ASK_PERSON_TOOL, ...(this.handsOver ? [HAND_OVER_TOOL] : []), READ_PLAYBOOK_TOOL, ...(deps.memory ? [RECALL_TOOL] : [])];
+      const own = [ASK_PERSON_TOOL, ...(this.handsOver ? [HAND_OVER_TOOL] : []), READ_PLAYBOOK_TOOL, ...(deps.memoryService ? [SERVICE_RECALL_TOOL] : deps.memory ? [RECALL_TOOL] : []), ...(this.savesAt ? [REMEMBER_TOOL] : [])];
       return [...this.tools.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), ...own];
     }
 
@@ -470,10 +483,19 @@ export function createRunner(deps: RunnerDependencies) {
 
     // ---- the steps
 
+    /** The 15-minute slice (RN7), but its margin, is used. */
+    private sliceUsed(): boolean {
+      return now().getTime() >= Date.parse(this.run.sliceStartedAt!) + RUN_SLICE_MS - SLICE_MARGIN_MS;
+    }
+
+    private limitReached() {
+      const { steps, inputTokens } = this.agent.effective.limits;
+      return steps !== null && this.run.steps >= steps ? ("steps-limit" as const) : inputTokens !== null && this.run.inputTokens >= inputTokens ? ("tokens-limit" as const) : undefined;
+    }
+
     private async loop(): Promise<WorkOutcome> {
       for (;;) {
-        const started = Date.parse(this.run.sliceStartedAt!);
-        if (now().getTime() >= started + RUN_SLICE_MS - SLICE_MARGIN_MS) {
+        if (this.sliceUsed()) {
           // The 15-minute slice (RN7): checkpointed, queued again, never ended.
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
@@ -484,8 +506,7 @@ export function createRunner(deps: RunnerDependencies) {
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
         }
-        const { steps, inputTokens } = this.agent.effective.limits;
-        const over = steps !== null && this.run.steps >= steps ? "steps-limit" : inputTokens !== null && this.run.inputTokens >= inputTokens ? "tokens-limit" : undefined;
+        const over = this.limitReached();
         if (over) return this.atLimit(over);
         if (this.run.steps > 0) {
           const fresh = await this.takeTriggers();
@@ -562,7 +583,7 @@ export function createRunner(deps: RunnerDependencies) {
         if ("wait" in handed) return { wait: { handOver: { callId: call.id, handOverId: handed.wait } } };
         return { result: { type: "tool_result", callId: call.id, content: handed.text, ...(handed.isError ? { isError: true } : {}) } };
       }
-      if (call.name === RECALL && deps.memory) {
+      if (call.name === RECALL && (deps.memory || deps.memoryService)) {
         const query = typeof call.input["query"] === "string" ? call.input["query"].trim() : "";
         if (query.length < 1 || query.length > 2000) return fail("Not recalled: `query` is 1 to 2,000 characters.");
         let recalled: string | undefined;
@@ -573,6 +594,16 @@ export function createRunner(deps: RunnerDependencies) {
           return fail("Not recalled: the team's memory is not available now; go on without it.");
         }
         return { result: { type: "tool_result", callId: call.id, content: recalled ?? "Nothing in the team's memory that you may read matches." } };
+      }
+      // Not held after a suspected injection: the statement is saved as suspicious, and a person decides there.
+      if (call.name === REMEMBER && this.savesAt) {
+        const refused =
+          this.priorCalls(call) >= 2
+            ? "you made exactly this call twice already; go on without it."
+            : this.sliceUsed() || this.limitReached()
+              ? "this step has used its time or tokens; go on without it."
+              : await this.remember(this.savesAt, call);
+        return refused === undefined ? { result: { type: "tool_result", callId: call.id, content: "Noted." } } : fail(`Not noted: ${refused}`);
       }
       if (call.name === READ_PLAYBOOK) {
         const playbook = playbooks[this.transcript.language].find((p) => p.name === call.input["name"]);
@@ -640,23 +671,100 @@ export function createRunner(deps: RunnerDependencies) {
 
     /**
      * What a host answer read (requirement 0005, *The memory*): its objects
-     * as it named them (unknown, null, when it named none or not as data),
+     * as it named them (unknown, null as stored, when it named none or not as data),
      * written onto every step of its call (a retry's, a task's polls).
      */
     private async noteSources(stepId: string, connection: string | null, result: ToolResult, callId: string | null) {
       const sources: Source[] | null = connection === null ? hostSourcesOf(result.sources) : null;
-      if (!sources) return;
+      if (!sources?.length) return;
       if (callId === null) await this.runs.setStepSources(stepId, sources);
       else await this.runs.setCallSources(this.run.id, callId, sources);
     }
 
-    /** ME3: the entries the agent may read every source of, as their text, kept as a step with their sources; undefined when none. */
+    /** ME3, ME5: what the memory (the memory service where there is one) finds that the agent may read, as its text, kept as a step with every source; undefined when nothing. */
     private async recall(query: string, callId: string | null): Promise<string | undefined> {
-      if (!deps.memory || this.coordinates) return undefined;
+      if (this.coordinates) return undefined;
+      if (deps.memoryService) {
+        const found = await deps.memoryService.recall(this.teamId, this.agent.id, query);
+        const text = foundText(found, budget);
+        if (text !== undefined) await this.addStep("tool", RECALL, callId, { sources: uniqueSources([...found.facts.flatMap((f) => f.sources), ...found.documents.map((d) => d.source)]) });
+        return text;
+      }
+      if (!deps.memory) return undefined;
       const recalled = await deps.memory.recall(this.teamId, this.agent.id, query);
       if (recalled.length === 0) return undefined;
       await this.addStep("tool", RECALL, callId, { sources: uniqueSources(recalled.flatMap((r) => r.sources)) });
       return recalledText(recalled, budget);
+    }
+
+    /**
+     * ME6: what the agent learned, saved at the memory service with every
+     * source its session read or recalled, never the model's word for them.
+     * Undefined when the service took it: what became of it (known already,
+     * waiting for a person) may tell of facts the agent can't read, so it is
+     * never told. Else why it was not noted. A personal agent's note waits
+     * for its owner unless its work drew on what is the team's alone (ME10).
+     */
+    private async remember(service: MemoryService, call: ToolCallPart): Promise<string | undefined> {
+      const learned = learnedOf(call.input);
+      if (typeof learned === "string") return learned;
+      const personal = this.agent.ownerUserId !== null;
+      const drawn = personal ? await deps.notes!.drawnOn(this.teamId, this.session) : await this.drawnOn();
+      if (drawn.tooMany) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
+      // The same id when a run cut off here answers the call again: the service then saves nothing twice.
+      const hash = sha(`${this.run.id} ${call.id}`);
+      const statement = { ...learned, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
+      await this.addStep("tool", REMEMBER, call.id, { sources: [] });
+      if (!drawn.teams) {
+        await deps.notes!.keep(this.teamId, this.session.id, statement);
+        return undefined;
+      }
+      const suspicious = this.run.injectionSuspected || (await this.runs.injectionSuspected(this.session.id));
+      // A personal agent's session is its owner's to read: the team is told what the work was about instead.
+      const why = await saveStatement(service, this.teamId, this.agent.id, { ...statement, origin: personal ? this.session.origin : this.session.id, suspicious }, (question) => this.judge(question));
+      if (why === undefined) return undefined;
+      log(`fairlead-agent-server: a statement was not saved (${why}); answered as a tool error`);
+      return "the team's memory is not available now; go on without it.";
+    }
+
+    /** What a team's agent's session read and recalled: all of it the team's. */
+    private async drawnOn() {
+      const { read, recalled, opened } = await sourcesOfSession(deps.store, this.teamId, this.session);
+      const sources = uniqueSources([...read, ...recalled]);
+      return { sources, opened, teams: true, tooMany: sources.length > STATEMENT_SOURCES_MAX };
+    }
+
+    /**
+     * ME7: the question whether a statement is known, put to the
+     * coordinator's model while the space has one that is on, else, or when
+     * that gives no answer, to the agent's own: one call without tools,
+     * reserved, metered and billed to this run as its steps are. Its answer
+     * as the model gave it; undefined when neither did.
+     */
+    private async judge(question: StatementCheck["question"]): Promise<string | undefined> {
+      const settings = await deps.coordination?.on(this.teamId);
+      const coordinator = settings && (await deps.agents.forTeam(this.teamId).findAgent(settings.agentId));
+      for (const choice of [coordinator && (await modelOf(this.teamId, coordinator).catch(() => undefined)), this.choice]) {
+        if (typeof choice !== "object") continue;
+        const request: ModelRequest = { system: [question.system], messages: [{ role: "user", content: [{ type: "text", text: question.text }] }], tools: [], maxOutputTokens: JUDGE_OUTPUT_TOKENS, signal: AbortSignal.timeout(JUDGE_DEADLINE_MS) };
+        const calledAt = now();
+        const reserved = await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, choice, request, calledAt);
+        if (!("id" in reserved)) continue;
+        let turn: ModelTurn;
+        try {
+          turn = await clientOf(choice, { teamId: this.teamId, cacheKey: `memory-${this.teamId}` }).complete(request);
+        } catch {
+          await release(this.teamId, reserved);
+          continue;
+        }
+        const step = await metered(choice, turn.usage, calledAt);
+        await this.addStep("model", REMEMBER, null, step);
+        await bill(this.teamId, reserved.id, { agentId: this.agent.id, capUserId: this.capUser, calledAt }, this.session.startedByUserId, step);
+        await this.save({ inputTokens: this.run.inputTokens + turn.usage.input, outputTokens: this.run.outputTokens + turn.usage.output });
+        const said = textOf(turn.parts);
+        if (said) return said;
+      }
+      return undefined;
     }
 
     private recorded(tool: RunTool, stepId: string): Promise<RecordedOutcome> {
@@ -1174,7 +1282,8 @@ export function createRunner(deps: RunnerDependencies) {
     if (!run || (run.state !== "input_required" && run.state !== "auth_required") || run.summary || !run.transcript || !run.waitingOn?.callId || run.cacheUntil === null) return false;
     const left = Date.parse(run.cacheUntil) - now().getTime();
     if (left <= 0 || left > SUMMARY_LEAD_MS) return false;
-    const lastModel = (await runs.listSteps(run.id)).filter((step) => step.kind === "model").at(-1);
+    // The conversation's own last call, not one made beside it (`remember`'s question).
+    const lastModel = (await runs.listSteps(run.id)).filter((step) => step.kind === "model" && step.tool === null).at(-1);
     if (!lastModel || lastModel.inputTokens <= SUMMARY_MIN_TOKENS) return false;
     const agent = await deps.agents.forTeam(teamId).findAgent(run.agentId);
     const choice = agent ? await modelOf(teamId, agent) : undefined;
@@ -1264,7 +1373,7 @@ export function createRunner(deps: RunnerDependencies) {
     } catch (error) {
       await release(teamId, reserved);
       if (error instanceof ModelHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
-        log(`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (${error.status}); dropped`);
+        log(`fairlead-agent-server: memory proposal for session ${sessionId} refused by the model provider (${error.status})`);
         return null;
       }
       return undefined;
@@ -1278,7 +1387,7 @@ export function createRunner(deps: RunnerDependencies) {
       throw error;
     }
     // A refused or cut-off answer is no proposal: charged, and tried again.
-    if (turn.stop === "refusal" || turn.stop === "cut_off") return undefined;
+    if (turn.stop === "refusal" || turn.stop === "cut_off") return "";
     return textOf(turn.parts);
   }
 

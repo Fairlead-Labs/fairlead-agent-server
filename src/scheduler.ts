@@ -4,6 +4,7 @@ import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
 import type { Memory } from "./memory.js";
+import type { Notes } from "./notes.js";
 import type { Coordination } from "./coordinator.js";
 
 /**
@@ -52,6 +53,8 @@ export function createScheduler({
   runner,
   credit,
   memory,
+  proposes = true,
+  notes,
   coordination,
   goneTeams,
   now = () => new Date(),
@@ -66,6 +69,10 @@ export function createScheduler({
   credit?: CreditStore;
   /** The spaces' memory; without it no proposal is made. */
   memory?: Memory;
+  /** False with a memory service in its place: no new proposal, while the open ones still expire. */
+  proposes?: boolean;
+  /** The notes of personal agents (ME10): each pass, those their owners shared go to the memory service. */
+  notes?: Pick<Notes, "handOver" | "dropExpired">;
   /** The spaces' coordinators: each pass, what was parked with an agent of the host is withdrawn or given back as due. */
   coordination?: Pick<Coordination, "returnUntaken">;
   /** Hourly, empties the teams the directory no longer has (`emptyGoneTeams`); none without it. */
@@ -76,6 +83,7 @@ export function createScheduler({
 }) {
   const working = new Set<string>();
   const proposing = new Set<string>();
+  const handingOver = new Set<string>();
   const proposingIn = new Map<string, number>();
   let lastHourly = 0;
 
@@ -96,7 +104,7 @@ export function createScheduler({
     }
     await runs.closeFinishedSessions(at);
     // ME1: a session's end makes its one proposal (closed, idle or its agent removed: every way a session closes).
-    if (memory && !held) {
+    if (memory && proposes && !held) {
       let retention: Promise<number | undefined> | undefined;
       for (const sessionId of await memory.endedSessions(teamId)) {
         if (proposing.size >= PROPOSALS_IN_ALL || (proposingIn.get(teamId) ?? 0) >= PROPOSALS_PER_TEAM) break;
@@ -117,6 +125,15 @@ export function createScheduler({
             }),
         );
       }
+    }
+    if (notes && !held && !handingOver.has(teamId)) {
+      handingOver.add(teamId);
+      started.push(
+        notes
+          .handOver(teamId, runner.proposalCall)
+          .catch(onError)
+          .finally(() => handingOver.delete(teamId)),
+      );
     }
     // A held team's runs wait queued, taking no slot from another team's; the claim refuses them too.
     if (held) return;
@@ -145,9 +162,10 @@ export function createScheduler({
     const days = (await directory.retentionDays(teamId)) ?? TRANSCRIPT_DAYS;
     // With a memory, the summaries a session's proposal will read wait for it (made within 7 days of its close), whatever the retention.
     const before = new Date(at.getTime() - days * DAY_MS);
-    await runs.purgeTranscripts(before, { at, ...(memory && days > 0 ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
+    await runs.purgeTranscripts(before, { at, ...(memory && proposes && days > 0 ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
     await runs.closeIdleSessions(new Date(at.getTime() - IDLE_SESSION_DAYS * DAY_MS), at);
     await memory?.dropExpired(teamId);
+    await notes?.dropExpired(teamId, days);
     await directory.purgeRemovedAgents(teamId, before);
   }
 

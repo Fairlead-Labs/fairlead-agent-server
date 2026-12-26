@@ -63,8 +63,8 @@
 - **Others' work for a personal agent.** Another member may start work for
   someone's personal agent, as a request: the session's one owner is the
   agent's owner, so its questions go to the person who knows the agent.
-  Under the session setting `personalSessions: owner` the member who asked
-  then no longer reads that session.
+  Unless the session setting `personalSessions` is `team`, the member who
+  asked then does not read that session.
 - **Active sessions at most.** Each agent has a cap of sessions active
   at once, 1 to 100. It is the session setting `maxActiveSessions`
   (*Session settings*): the installation's number, 3 unless changed, or
@@ -179,10 +179,10 @@ host's agent caller may.
 
 ## Sessions
 
-- **A session lives in its agent's space.** A team session is readable by
-  everyone in the team.
-  Under the session setting `personalSessions: owner` a personal agent's
-  sessions in a team are its owner's alone: everyone else, the team's
+- **A session lives in its agent's space.** A team agent's session is
+  readable by everyone in the team. A personal agent's sessions are its
+  owner's alone (the session setting `personalSessions`, `owner` unless
+  changed to `team`): everyone else, the team's
   admins included, gets `404` for the session, its runs, history,
   questions and messages, and the list and its counts leave it out. The
   host's triggers are not affected.
@@ -238,7 +238,7 @@ host's agent caller may.
     agent's owner alone, the whole team for a team agent; never a
     session's named owners or the team's admins as such.
     Everyone else sees the tool's name only.
-  - `personalSessions` (`team` or `owner`; default `team`): who reads a
+  - `personalSessions` (`team` or `owner`; default `owner`): who reads a
     personal agent's sessions (see *Sessions*).
   - `maxActiveSessions` (a whole number, 1 to 100; default 3): the
     sessions an agent works on at once (see *Active sessions at most*).
@@ -552,8 +552,7 @@ review.
 
 - Private sources in team sessions (the service's mark and hiding a tool
   answer from all but the owners).
-- A team's task service and memory connection, and the coordinators'
-  side questions and waking ([requirement 0005](0005-coordinators-and-memory.md)).
+- A team's task service, and the coordinators' side questions and waking ([requirement 0005](0005-coordinators-and-memory.md)).
 - Usage limits per team, agent and user.
 - Owners correcting a session's summary (they read it today).
 - Trigger senders with a credential for one team, and a webhook per team.
@@ -602,7 +601,7 @@ the services with the fake MCP server over real HTTP.
 | AS16 | A trigger whose reference is the task the session's open run waits on makes that run due now, whether it waits `input_required` or sits `queued` for a later poll; the next scheduler pass polls the task; the trigger is stored and deduplicated, starts no run and never reaches the model. Negative: a trigger with another reference polls nothing early; a trigger naming another session's task touches neither run | `test/runner.test.ts` |
 | AS17 | The installation holds each session setting's default and whether teams may override it; a team's admins override it while allowed; a stored override is kept but not applied while not, except a number up to the installation's; a team reads the installation's default with its own; clearing is always allowed. Negative: only installation admins read and set the installation's (403); only a team's admins its overrides (403); a non-member 404; an unknown setting or value 400; a value while not overridable 409, nothing written; one team's override is not another's | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS18 | A personal agent's session has exactly its agent's owner as owner, whoever started it and whoever the trigger names; the migration gives existing ones that owner. Negative: its owners are not changed (409 `Owners fixed`), by its owner or a team admin | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
-| AS19 | Under `personalSessions: owner` a personal agent's sessions are its owner's alone. Negative: everyone else, team admins included, gets 404 for the session, its history, messages, owners, closing, its run's stop and its question; the list and its counts leave it out; host triggers are unaffected | `test/server/sessions-api.test.ts` |
+| AS19 | By default (`personalSessions: owner`) a personal agent's sessions are its owner's alone. Negative: everyone else, team admins included, gets 404 for the session, its history, messages, owners, closing, its run's stop and its question; the list and its counts leave it out; host triggers are unaffected | `test/server/sessions-api.test.ts` |
 | AS20 | A session's history: activity, messages, events, runs, text, tool calls, questions and results, newest page first and oldest first within a page; tool inputs and answers bounded, under `team` to every reader, under `owners` a team agent's to every reader and a personal agent's to its owner alone; a purged run's facts marked `purged`; runs made before keep their earliest time. Negative: under `names` no tool input or answer; under `owners` none of a personal agent's to anyone but its owner, the team's admins and the session's starter included; and never a host trigger's body or instruction; a malformed `limit` or `cursor` 400; a non-member, another team and an unknown session 404 | `test/server/sessions-api.test.ts`, `test/migrations.test.ts` |
 | AS21 | Starting, a message, an answer, owners changed, an approval and another action at the host, a stopped run and closing are recorded; a session shows the latest per person, newest first, at most 10, a list item at most 4 and `activeCount`. Negative: an `actorUserId` who is not a member, or not a string, is 400 and starts nothing; a reference sent again records nothing; another team's activity is never read | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |
 | AS22 | The list filters by state, agent, project, status, assignee, activity, `mine` and title, newest activity first, paged by cursor, with `total` and `counts`. Negative: a malformed parameter 400; a non-member 404; another team's sessions never listed or counted | `test/server/sessions-api.test.ts`, `test/stores.test.ts` |

@@ -156,7 +156,8 @@ export async function sessionHistory(
   async function transcriptItems(run: Run, index: number): Promise<Candidate[]> {
     const transcript = JSON.parse(await sealer.open(teamId, "transcript", run.transcript!)) as Transcript;
     const own = stepsOf.get(run.id) ?? [];
-    const models = own.filter((step) => step.kind === "model");
+    // Without the memory's questions (ME7), which are no message of the run.
+    const models = own.filter((step) => step.kind === "model" && step.tool === null);
     const firstStep = new Map<string, string>();
     for (const step of own) if (step.kind === "tool" && step.toolCallId !== null && step.tool !== "hand_over" && !firstStep.has(step.toolCallId)) firstStep.set(step.toolCallId, step.at);
     const answers = new Map<string, { content: string; isError: boolean }>();

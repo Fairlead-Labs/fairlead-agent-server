@@ -105,31 +105,31 @@ describe("session settings (requirement 0004)", () => {
   it("AS17: the installation holds a default and whether teams may override each setting; a team's admins override it while allowed; a stored override is kept but not applied while not", async () => {
     const { teamId, admin, member } = await team();
     const root = await person([ROOT_ROLE]);
-    expect(await request(root, "GET", "/session-settings")).toMatchObject({ status: 200, body: { toolDetails: { default: "names", teamOverride: true }, personalSessions: { default: "team", teamOverride: true } } });
+    expect(await request(root, "GET", "/session-settings")).toMatchObject({ status: 200, body: { toolDetails: { default: "names", teamOverride: true }, personalSessions: { default: "owner", teamOverride: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body).toEqual({
       toolDetails: { value: "names", default: "names", override: null, overridable: true },
-      personalSessions: { value: "team", default: "team", override: null, overridable: true },
+      personalSessions: { value: "owner", default: "owner", override: null, overridable: true },
       maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
     expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "owners" })).toMatchObject({ status: 200, body: { toolDetails: { value: "owners", override: "owners", overridable: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.toolDetails.value).toBe("owners");
 
-    const installation = { toolDetails: { default: "team", teamOverride: false }, personalSessions: { default: "owner", teamOverride: true } };
+    const installation = { toolDetails: { default: "team", teamOverride: false }, personalSessions: { default: "team", teamOverride: true } };
     // A setting left out keeps what is stored.
     expect(await request(root, "PUT", "/session-settings", installation)).toEqual({ status: 200, body: { ...installation, maxActiveSessions: { default: 3, teamOverride: true } } });
     expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body).toEqual({
       toolDetails: { value: "team", default: "team", override: "owners", overridable: false },
-      personalSessions: { value: "owner", default: "owner", override: null, overridable: true },
+      personalSessions: { value: "team", default: "team", override: null, overridable: true },
       maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
     expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "names" })).toEqual({ status: 409, body: { error: "Not overridable" } });
-    expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "names", personalSessions: "team" }), "nothing of a refused write is kept").toMatchObject({ status: 409 });
-    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.personalSessions.value).toBe("owner");
-    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "team" })).body.personalSessions).toEqual({ value: "team", default: "owner", override: "team", overridable: true });
+    expect(await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: "names", personalSessions: "owner" }), "nothing of a refused write is kept").toMatchObject({ status: 409 });
+    expect((await request(member, "GET", `/teams/${teamId}/session-settings`)).body.personalSessions.value).toBe("team");
+    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "owner" })).body.personalSessions).toEqual({ value: "owner", default: "team", override: "owner", overridable: true });
     // Clearing an override is always allowed, an ignored one included.
     expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { toolDetails: null, personalSessions: null })).body).toEqual({
       toolDetails: { value: "team", default: "team", override: null, overridable: false },
-      personalSessions: { value: "owner", default: "owner", override: null, overridable: true },
+      personalSessions: { value: "team", default: "team", override: null, overridable: true },
       maxActiveSessions: { value: 3, default: 3, override: null, overridable: true },
     });
 
@@ -220,6 +220,7 @@ describe("session settings (requirement 0004)", () => {
 describe("a personal agent's sessions (requirement 0004)", () => {
   it("AS18: a personal agent's session has exactly its agent's owner as owner, whoever started it; its owners are not changed (409)", async () => {
     const { teamId, admin, member, profileId } = await team();
+    await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "team" });
     const helper = (await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId })).body.id as string;
     const asked = (await request(admin, "POST", `/teams/${teamId}/agents/${helper}/sessions`, { message: "Find the minutes.", ownerUserIds: [admin.id] })).body.sessionId as string;
     const pushed = (await trigger(teamId, helper, { ownerUserIds: [admin.id] })).body.sessionId as string;
@@ -232,9 +233,8 @@ describe("a personal agent's sessions (requirement 0004)", () => {
     }
   });
 
-  it("AS19: with personalSessions `owner` a personal agent's sessions, runs, history, questions and messages are its owner's alone: everyone else, team admins too, gets 404 and the list leaves them out; host triggers are unaffected", async () => {
+  it("AS19: by default (personalSessions `owner`) a personal agent's sessions, runs, history, questions and messages are its owner's alone: everyone else, team admins too, gets 404 and the list leaves them out; host triggers are unaffected", async () => {
     const { teamId, admin, member, other, agentId, profileId } = await team();
-    expect((await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "owner" })).status).toBe(200);
     const helper = (await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId })).body.id as string;
     const mine = await start(member, teamId, helper, "Sort my notes.");
     const shared = await start(other, teamId, agentId);
@@ -347,7 +347,8 @@ describe("a session's history (requirement 0004)", () => {
     // A team agent's owner is the whole team, whoever the session's owners are.
     for (const who of [member, admin, other]) expect((await toolOf(who)).output, "every member").toContain(`OUT-${CANARY}`);
 
-    // A personal agent's owner is its owner alone: not the team's admins, not whoever started the session.
+    // A personal agent's owner is its owner alone: not the team's admins, not whoever started the session, where they may read it at all.
+    await request(admin, "PUT", `/teams/${teamId}/session-settings`, { personalSessions: "team" });
     const helper = (await request(member, "POST", `/teams/${teamId}/agents`, { name: "Helper", personal: true, profileId })).body.id as string;
     const personal = await start(admin, teamId, helper);
     w.anthropic.script(call("read_invoice", { id: `IN-${CANARY}` }), say("Booked."), say("Summary."));

@@ -179,6 +179,7 @@ describe("the coordinator's setting (requirement 0005)", () => {
 describe("records (requirement 0005)", () => {
   it("CO4: admins read every record, a member those whose sessions they may read (`personalSessions: owner` included); a session's read names its record; nobody edits one; another space's records 404", async () => {
     const { teamId, admin, member, profileId, agentId } = await team();
+    await w.sessionSettings.setInstallation({ personalSessions: { default: "team", teamOverride: true } });
     await request(admin, "PUT", `/teams/${teamId}/coordinator`, { enabled: true, profileId });
     const personalId = (await request(admin, "POST", `/teams/${teamId}/agents`, { name: "Mine", personal: true, profileId })).body.id as string;
     const shared = await w.work.receive({ teamId, agentId, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "{}", origin: "mail:shared" });

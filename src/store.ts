@@ -335,6 +335,8 @@ export interface TeamRunStore {
   findRun(id: string): Promise<Run | undefined>;
   /** In the order they were made. */
   listRuns(query?: { states?: readonly RunState[]; sessionId?: string; agentId?: string }): Promise<Run[]>;
+  /** Did a run of the session, or of one that handed its work on to it, read a suspected injection? */
+  injectionSuspected(sessionId: string): Promise<boolean>;
   /** Compare-and-set on `version`; undefined when it changed meanwhile, or would be a second open run of its session. */
   /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction. */
   updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[]): Promise<Run | undefined>;
@@ -983,6 +985,17 @@ class PostgresTeamRunStore implements TeamRunStore {
       ),
     );
     return rows.map(runOf);
+  }
+
+  async injectionSuspected(sessionId: string) {
+    const { rows } = await this.tx((tx) =>
+      tx.query<{ suspected: boolean }>(
+        `WITH RECURSIVE behind(id) AS (SELECT $2::uuid UNION SELECT h.session_id FROM hand_overs h JOIN behind b ON h.to_session_id = b.id WHERE h.team_id = $1)
+         SELECT EXISTS (SELECT 1 FROM runs WHERE team_id = $1 AND session_id IN (SELECT id FROM behind) AND injection_suspected) AS suspected`,
+        [this.teamId, sessionId],
+      ),
+    );
+    return rows[0]!.suspected;
   }
 
   updateRun(id: string, version: number, changes: RunChanges, deliver: readonly string[] = []) {

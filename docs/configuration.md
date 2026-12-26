@@ -68,7 +68,7 @@ the API and agents reach only their team's own connections.
 | Triggers at `POST /triggers`; with the same credential the agents of its teams at `PUT` / `DELETE /teams/{team}/agents/{agent}` ([requirement 0004](requirements/0004-agents-sessions-connections.md), *Agents a host names*), its own hold of a team at `PUT /teams/{team}/hold` (requirement 0004, *A team's hold*; an installation admin's manual hold is not its to lift), a team's credit ([requirement 0006](requirements/0006-instance-models-and-credit.md)), a space's coordinator at `PUT /teams/{team}/coordinator` while it manages it, and its agents' parked hand-overs and recall at `/teams/{team}/outside-agents/…` ([requirement 0005](requirements/0005-coordinators-and-memory.md), *The host's routes for its agents*) | `HOST_TOKEN`: the bearer token the host sends | `HOST_ISSUER`, `HOST_AUDIENCE`, `HOST_SUBJECT`: the host sends a token of that issuer for that audience, naming that subject (a Google identity token: `https://accounts.google.com`, this server's URL, the host's service account) |
 | The host's agent caller: the part of the host serving its agents' tool calls, admitted only to list, take and decline their parked hand-overs and to recall as them ([requirement 0005](requirements/0005-coordinators-and-memory.md), OA10); optional | `HOST_AGENT_CALLER_TOKEN` (with `HOST_TOKEN`): the bearer token it sends | `HOST_AGENT_CALLER_SUBJECT` (with `HOST_ISSUER`, the same `HOST_AUDIENCE`): the subject its tokens name (its service account) |
 | `HOST_WEBHOOK_URL`: told of each new question, each answer and each run that waits or ends (ids and kinds, never a question's text) | `HOST_WEBHOOK_SECRET`: a `whsec_` secret; each delivery is signed by Standard Webhooks | `HOST_WEBHOOK_AUDIENCE`: each delivery carries a Google identity token for that audience |
-| `HOST_SOURCE_CHECK_URL`: asked whether an agent may still read the host's objects a memory entry or a session drew on ([requirement 0005](requirements/0005-coordinators-and-memory.md), *How the memory is built*): `POST { teamId, agentId, sources }`, at most 100 per call, answered `{ readable: boolean[] }`; 10 seconds for the whole check, and any failure counts as no for that call and every later one, and nothing more is asked in that recall (a person's list checks its agents at once, each under its own 10 seconds). Unset, an entry holding the host's sources is never recalled, and the coordinator passes on no answer drawn from another agent's host tools | `HOST_SOURCE_CHECK_TOKEN`: a bearer token | `HOST_SOURCE_CHECK_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
+| `HOST_SOURCE_CHECK_URL`: asked whether an agent may still read the host's objects a memory entry or a session drew on ([requirement 0005](requirements/0005-coordinators-and-memory.md), *How the memory is built*): `POST { teamId, agentId, sources }`, at most 100 per call, answered `{ readable: boolean[] }`, and with `whose: true` beside them, whose they are, `{ owners: ("team" \| "person" \| null)[] }` (which notes of a personal agent its owner decides on, only with a memory service); 10 seconds for the whole check, and any failure counts as no for that call and every later one, and nothing more is asked in that recall (a person's list checks its agents at once, each under its own 10 seconds). Unset, an entry holding the host's sources is never recalled, and the coordinator passes on no answer drawn from another agent's host tools | `HOST_SOURCE_CHECK_TOKEN`: a bearer token | `HOST_SOURCE_CHECK_AUDIENCE`: the audience of a Google identity token, read from the metadata server |
 
 **What the host manages** (optional, [ADR 0010](adr/0010-what-a-host-manages.md)):
 `HOST_MANAGES`, a comma-separated list of kinds the host manages, which
@@ -90,6 +90,17 @@ unknown kind, an empty entry or a kind without that credential stops the
 start. Where the host manages `agents`, a leaked host credential makes
 and removes agents in every team: prefer a workload identity to a bearer
 token.
+
+**A memory service** (optional, [ADR 0012](adr/0012-a-memory-service.md)):
+`MEMORY_URL` is its MCP endpoint, asked and told in place of the server's
+own memory for every team ([requirement 0005](requirements/0005-coordinators-and-memory.md),
+*With a memory service*), each call 30 seconds at most (a service that was asleep first loads its model) and naming its team
+and agent (`Fairlead-Team`, `Fairlead-Agent`). The server signs in there
+with exactly one of `MEMORY_TOKEN`, a bearer token, and `MEMORY_AUDIENCE`,
+the audience of a Google identity token read from the metadata server.
+Keep `HOST_SOURCE_CHECK_URL` set beside it: it says whose the objects are
+that a personal agent read, and without it the agent's owner is asked
+about every note. Unset, the server keeps its own memory.
 
 **Deleted accounts** (optional, all three or none): the sign-in service
 asks which teams an account is the only admin of at

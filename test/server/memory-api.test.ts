@@ -13,9 +13,9 @@ import { HOST_TOKEN, startWorld, type World } from "../support/world.js";
 /**
  * The memory through the API (requirement 0005, ME1, ME4): a session's
  * owners read its proposal and apply it line by line, nobody else; the
- * space's admins list every entry, a member only what an agent they may use
- * would recall (the host's source check a fake over loopback HTTP); a
- * deleted entry is never recalled again. A real loopback OIDC issuer and
+ * space's people list every entry, whatever an agent may recall (the host's
+ * source check a fake over loopback HTTP); a deleted entry is never recalled
+ * again. A real loopback OIDC issuer and
  * PGlite.
  */
 
@@ -180,35 +180,29 @@ describe("proposals through the API (requirement 0005, ME1)", () => {
     expect(await texts(t.admin, t.teamId)).toEqual([]);
   });
 
-  it("negative (ME1, ME4): a change or drop of an entry the reader may not see lists no `entryId`, `old` or the entry's sources (nor a drop's origin, the entry's); an admin sees them; an `edit` of a drop line is 400", async () => {
+  it("ME1: a change or drop names the entry it is about to every reader, whatever an agent may recall. Negative: an `edit` of a drop line is 400", async () => {
     const t = await team();
-    const CANARY = `canary-${randomUUID()}`;
-    const hidden = S("aGlkZGVu");
-    const [changed, dropped] = [await remember(t.teamId, `ACME's ${CANARY} ledger`, [hidden]), await remember(t.teamId, `ACME's ${CANARY} cheque`, [hidden])];
-    const sources: Source[] = [S("dGFzaw")];
+    const nobody = S("bm9ib2R5");
+    const [changed, dropped] = [await remember(t.teamId, "ACME's ledger is 3", [nobody]), await remember(t.teamId, "ACME pays by cheque", [nobody])];
     const p = await proposal(t.teamId, t.clerk, [t.member.id], [
-      { op: "change", entryId: changed, old: `ACME's ${CANARY} ledger`, text: "ACME invoices go to ledger 4", sources: [hidden, ...sources], origin: "task:p1:t9" },
-      { op: "drop", entryId: dropped, old: `ACME's ${CANARY} cheque`, sources: [hidden], origin: `origin-${CANARY}` },
+      { op: "change", entryId: changed, old: "ACME's ledger is 3", text: "ACME's ledger is 4", sources: [nobody], origin: "task:p1:t9" },
+      { op: "drop", entryId: dropped, old: "ACME pays by cheque", sources: [nobody], origin: "task:p1:t1" },
     ]);
-    expect(await texts(t.member, t.teamId), "the member lists neither entry").toEqual([]);
-    const seen = (await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals;
-    expect(seen).toEqual([expect.objectContaining({ id: p.id, mayApply: true })]);
-    expect(seen[0].lines).toEqual([
-      { n: 1, op: "change", text: "ACME invoices go to ledger 4", origin: "task:p1:t9", entryShown: false },
-      { n: 2, op: "drop", entryShown: false },
-    ]);
-    expect(JSON.stringify(seen)).not.toMatch(new RegExp(`${CANARY}|${changed}|${dropped}|${hidden.id}`));
-    const admin = (await request(t.admin, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals[0];
-    expect(admin.lines).toEqual([expect.objectContaining({ n: 1, entryId: changed, old: `ACME's ${CANARY} ledger` }), expect.objectContaining({ n: 2, entryId: dropped, sources: [hidden], origin: `origin-${CANARY}` })]);
-
+    for (const [who, mayApply] of [[t.member, true], [t.other, false], [t.admin, false]] as const) {
+      const [seen] = (await request(who, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals;
+      expect(seen).toMatchObject({ id: p.id, mayApply });
+      expect(seen.lines).toEqual([
+        { n: 1, op: "change", entryId: changed, old: "ACME's ledger is 3", text: "ACME's ledger is 4", sources: [nobody], origin: "task:p1:t9" },
+        { n: 2, op: "drop", entryId: dropped, old: "ACME pays by cheque", sources: [nobody], origin: "task:p1:t1" },
+      ]);
+    }
     const path = `/teams/${t.teamId}/memory/proposals/${p.id}/apply`;
     expect((await request(t.member, "POST", path, { lines: [{ n: 1, action: "discard" }, { n: 2, action: "edit", text: "ACME pays by transfer" }] })).status, "a drop has no text to edit").toBe(400);
     expect((await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals, "nothing applied").toHaveLength(1);
   });
 
-  it("negative (ME1): under `personalSessions: owner` a proposal of another's personal agent's session is hidden from a member", async () => {
+  it("negative (ME1): by default (`personalSessions: owner`) a proposal of another's personal agent's session is hidden from a member", async () => {
     const t = await team();
-    expect((await request(t.admin, "PUT", `/teams/${t.teamId}/session-settings`, { personalSessions: "owner" })).status).toBe(200);
     const p = await proposal(t.teamId, t.theirs, [], [{ op: "add", text: "Theirs alone", sources: [], origin: "o" }]);
     expect((await request(t.member, "GET", `/teams/${t.teamId}/memory/proposals`)).body.proposals).toEqual([]);
     expect((await request(t.member, "POST", `/teams/${t.teamId}/memory/proposals/${p.id}/apply`, { lines: [{ n: 1, action: "save" }] })).status).toBe(404);
@@ -271,36 +265,25 @@ describe("a host trigger's sources (requirement 0005, *Sources per trigger*)", (
 });
 
 describe("entries through the API (requirement 0005, ME4)", () => {
-  it("ME4: the space's admins list every entry; a member those an agent they may use would recall (a team agent's, their own personal agent's), never another's personal agent's or one no agent may read; the agents' checks run at once, each under its deadline", async () => {
+  it("ME4: everyone in the space lists every entry, whatever their agents may recall, and the host's check is not asked. Negative: an outsider 404, another space's entries never, and an agent still recalls only what it may read", async () => {
     const t = await team();
-    const s = { clerk: S("Y2xlcms"), nobody: S("bm9ib2R5"), mine: S("bWluZQ") };
+    const s = { clerk: S("Y2xlcms"), nobody: S("bm9ib2R5") };
     allowed.add(`${t.clerk}:${s.clerk.id}`);
-    allowed.add(`${t.mine}:${s.mine.id}`);
-    await remember(t.teamId, "Clerk reads it", [s.clerk]);
-    await remember(t.teamId, "Nobody reads it", [s.nobody]);
-    await remember(t.teamId, "Bound to another's agent", [{ connection: "@host", agent: t.theirs }]);
-    await remember(t.teamId, "Bound to my agent", [{ connection: "@host", agent: t.mine }]);
-    await remember(t.teamId, "My agent reads it", [s.mine]);
-    await remember(t.teamId, "Half readable", [s.clerk, s.nobody]);
-    const all = ["Bound to another's agent", "Bound to my agent", "Clerk reads it", "Half readable", "My agent reads it", "Nobody reads it"];
-    expect(await texts(t.admin, t.teamId)).toEqual(all);
-    expect(await texts(t.member, t.teamId)).toEqual(["Bound to my agent", "Clerk reads it", "My agent reads it"]);
-    expect(await texts(t.other, t.teamId)).toEqual(["Bound to another's agent", "Clerk reads it"]);
+    await remember(t.teamId, "ACME: Clerk reads it", [s.clerk]);
+    await remember(t.teamId, "ACME: nobody reads it", [s.nobody]);
+    await remember(t.teamId, "ACME: bound to another's agent", [{ connection: "@host", agent: t.theirs }]);
+    w.sourceCheck.mode = "fail";
+    w.sourceCheck.calls.splice(0);
+    for (const who of [t.admin, t.member, t.other]) expect(await texts(who, t.teamId)).toEqual(["ACME: Clerk reads it", "ACME: bound to another's agent", "ACME: nobody reads it"]);
+    expect(w.sourceCheck.calls).toEqual([]);
     expect((await request(t.outsider, "GET", `/teams/${t.teamId}/memory`)).status).toBe(404);
     const b = await team();
     expect(await texts(b.admin, b.teamId), "another space's entries never").toEqual([]);
-
-    w.sourceCheck.mode = "fail";
-    expect(await texts(t.member, t.teamId), "a failing check hides every host source").toEqual(["Bound to my agent"]);
-    w.sourceCheck.mode = "hang";
-    w.sourceCheck.calls.splice(0);
-    const started = Date.now();
-    expect(await texts(t.member, t.teamId), "a check that does not answer is waited on once").toEqual(["Bound to my agent"]);
-    expect(w.sourceCheck.calls, "the agents' checks at once, one each").toHaveLength(2);
-    expect(Date.now() - started, "under one deadline (500 ms here), not one after another").toBeLessThan(950);
+    w.sourceCheck.mode = "ok";
+    expect((await w.memory.recall(t.teamId, t.clerk, "ACME")).map((e) => e.text)).toEqual(["ACME: Clerk reads it"]);
   });
 
-  it("ME4: an admin deletes any entry and its confirmer theirs; a deleted entry is never recalled again. Negative: a member 403 on another's entry they see, 404 on one they cannot see; another space's 404", async () => {
+  it("ME4: an admin deletes any entry and its confirmer theirs; a deleted entry is never recalled again. Negative: a member 403 on another's entry; another space's 404", async () => {
     const t = await team();
     const s = S("bGVkZ2Vy");
     allowed.add(`${t.clerk}:${s.id}`);
@@ -310,7 +293,7 @@ describe("entries through the API (requirement 0005, ME4)", () => {
     expect((await w.memory.recall(t.teamId, t.clerk, "ACME invoices")).map((e) => e.id).sort()).toEqual([seen, own].sort());
 
     expect(await request(t.member, "DELETE", `/teams/${t.teamId}/memory/${seen}`)).toMatchObject({ status: 403, body: { error: "Team admin required" } });
-    expect((await request(t.member, "DELETE", `/teams/${t.teamId}/memory/${hidden}`)).status).toBe(404);
+    expect((await request(t.member, "DELETE", `/teams/${t.teamId}/memory/${hidden}`)).status, "one no agent may recall, too").toBe(403);
     expect((await request(t.outsider, "DELETE", `/teams/${t.teamId}/memory/${seen}`)).status).toBe(404);
     const b = await team();
     expect((await request(b.admin, "DELETE", `/teams/${b.teamId}/memory/${seen}`)).status).toBe(404);
@@ -321,5 +304,13 @@ describe("entries through the API (requirement 0005, ME4)", () => {
     expect((await request(t.admin, "DELETE", `/teams/${t.teamId}/memory/${seen}`)).status).toBe(404);
     expect(await w.memory.recall(t.teamId, t.clerk, "ACME invoices"), "gone from recall at once").toEqual([]);
     expect(await texts(t.admin, t.teamId)).toEqual(["ACME invoices are secret"]);
+  });
+
+  it("negative (ME8): without a memory service there is no history and no fact to decide or delete, an admin's call included", async () => {
+    const t = await team();
+    const id = randomUUID();
+    expect((await request(t.admin, "GET", `/teams/${t.teamId}/memory/history`)).status).toBe(404);
+    expect((await request(t.admin, "POST", `/teams/${t.teamId}/memory/facts/${id}/decision`, { decision: "add", replaces: null, statements: [id] })).status).toBe(404);
+    expect((await request(t.admin, "DELETE", `/teams/${t.teamId}/memory/facts/${id}`)).status).toBe(404);
   });
 });
