@@ -866,10 +866,12 @@ const NOTES = [
         n           integer NOT NULL,
         note        jsonb NOT NULL,
         sources     jsonb NOT NULL,
+        opened      jsonb NOT NULL,
         created_at  timestamptz NOT NULL,
         approved_by text,
         approved_at timestamptz,
         tried_at    timestamptz,
+        paid_tries  integer NOT NULL DEFAULT 0,
         UNIQUE (team_id, session_id, n),
         FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id) ON DELETE CASCADE,
         CHECK ((approved_by IS NULL) = (approved_at IS NULL))

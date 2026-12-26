@@ -113,19 +113,21 @@ export const readsNothing = (step: Pick<Step, "tool" | "sources">) => step.sourc
  * unknown or an empty list bound to the agent as `@host`, but one that
  * read nothing (`readsNothing`). `recalled`: the
  * sources of its recall steps (entries already confirmed), apart.
+ * `opened`: of what it read, the host's objects a trigger or an answer
+ * named alone; one that names several listed them.
  */
-export async function sourcesOfSession(runs: RunStore, teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ read: Source[]; recalled: Source[] }> {
+export async function sourcesOfSession(runs: RunStore, teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ read: Source[]; recalled: Source[]; opened: HostSource[] }> {
   const team = runs.forTeam(teamId);
-  const read: Source[] = (await team.listTriggers(session.id)).flatMap((trigger) => triggerSources(trigger, session.agentId));
+  const lists: Source[][] = (await team.listTriggers(session.id)).map((trigger) => triggerSources(trigger, session.agentId));
   const recalled: Source[] = [];
   for (const step of await team.listSessionSteps(session.id)) {
     if (step.kind !== "tool" || !step.tool) continue;
     if (step.tool === RECALL) recalled.push(...(step.sources ?? []));
     else if (readsNothing(step)) continue;
-    else if (step.sources && step.sources.length > 0) read.push(...step.sources);
-    else read.push({ connection: HOST_BOUND, agent: session.agentId });
+    else lists.push(step.sources && step.sources.length > 0 ? step.sources : [{ connection: HOST_BOUND, agent: session.agentId }]);
   }
-  return { read: uniqueSources(read), recalled: uniqueSources(recalled) };
+  const alone = lists.flatMap((list) => (list.length === 1 ? list : []));
+  return { read: uniqueSources(lists.flat()), recalled: uniqueSources(recalled), opened: uniqueSources(alone).filter(isHostSource) };
 }
 
 // ---- the host's source check
@@ -550,8 +552,8 @@ export function parseProposal(answer: string, shown: ReadonlySet<string>): { op:
  * One model call for a proposal, charged as the session's agent's: the
  * answer's text; `false` when no call was made now (the agent may not run,
  * its model or credit is not available): tried again, the attempt not
- * counted; undefined when the call failed (an outage, a refused or cut-off
- * answer): tried again, counted; null when it never can be made (the agent
+ * counted; undefined when the call failed (an outage), "" when its answer
+ * was refused or cut off, and charged: tried again, counted; null when it never can be made (the agent
  * gone or without a model, a request the provider refused as such).
  */
 export type ProposalCall = (teamId: string, sessionId: string, system: string, text: string) => Promise<string | false | undefined | null>;
@@ -731,7 +733,7 @@ export function createMemory(deps: MemoryDependencies) {
       return undefined;
     }
     // A failed call (an outage, a refused or cut-off answer): the claim stays open for the retry.
-    if (answer === undefined) return failed();
+    if (answer === undefined || answer === "") return failed();
     if (answer === null) return drop();
     const parsed = parseProposal(answer, new Set(shown.map((e) => e.id)));
     if (!parsed || parsed.length === 0) return drop();

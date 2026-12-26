@@ -47,7 +47,12 @@ an agent that could never have read where it came from.
    and only an agent that may read all of it recalls the statement. The
    model may be wrong about where it learned something, or be told by what
    it read to leave a source out; either would show the statement to
-   agents that may not read its source.
+   agents that may not read its source. It also names those of them the
+   work opened itself, told from its steps: an answer that names one
+   object opened it, one that names several listed them. That decides
+   nobody's access. The service needs it to hold back what comes back from
+   the source of a deleted fact, without holding whatever was in the same
+   list.
 4. **What replaces a fact waits for the space's admins**, and so does a
    statement saved in a session with a suspected injection. Whatever else
    the service holds back waits for them too. They decide on what they

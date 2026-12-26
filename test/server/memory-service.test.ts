@@ -273,7 +273,7 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
     expect(first).toMatchObject({ team: t.teamId, agent: t.clerk });
     expect(first!.args).toEqual({
       ...statement(), until: "2027-01-31", id: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
-      sources: expect.any(Array), origin: sessionId, suspicious: false, candidates: [], answer: NEW,
+      sources: expect.any(Array), opened: [task, later, mail], origin: sessionId, suspicious: false, candidates: [], answer: NEW,
     });
     expect(first!.args.sources).toHaveLength(all.length);
     expect(first!.args.sources).toEqual(expect.arrayContaining(all));
@@ -281,6 +281,23 @@ describe("`remember` (requirement 0005, ME2, ME6, ME7)", () => {
     expect(second!.args.id).not.toBe(first!.args.id);
     expect(second!.args.sources, "a host answer that named none binds it to the agent").toEqual(expect.arrayContaining([...all, { connection: "@host", agent: t.clerk }]));
     expect(asked("check_statement")[0]).toEqual({ args: { text: statement().text, about: ["ACME"] }, team: t.teamId, agent: undefined });
+  });
+
+  it("ME6: a statement says which of its sources the work opened itself: what a trigger or an answer names alone. Negative: not what was only listed or recalled, nor what is bound to an agent", async () => {
+    const t = await team();
+    const [task, mail, known, ...listed] = [S("dGFzaw"), S("bWFpbA", "message", "mail"), S("a25vd24"), S("bDE"), S("bDI")];
+    hostTools.push(
+      { name: "read_mail", readOnly: true, answer: () => ({ text: "By transfer", sources: [mail] }) },
+      { name: "list_tasks", readOnly: true, answer: () => ({ text: "Two tasks", sources: [listed[0]!, listed[1]!] }) },
+      { name: "list_mail", readOnly: true, answer: () => ({ text: "Three mails" }) },
+    );
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME is a customer", [known])], documents: [] });
+    await trigger(t.teamId, t.clerk, { sources: [task] });
+    anthropic.script(call("list_tasks"), call("read_mail"), call("read_mail"), call("list_mail"), call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
+    await tick();
+    const { args } = asked("remember")[0]!;
+    expect(args.sources).toEqual(expect.arrayContaining([task, mail, known, ...listed]));
+    expect(args.opened).toEqual([task, mail]);
   });
 
   it("ME6: what a person tells a team's agent has no source, a statement saved before it none either", async () => {
@@ -627,7 +644,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     const { sessionId } = await server.work.receive({ teamId: t.teamId, agentId: t.mine, sender: "host", userId: null, event: "task.assigned", reference: randomUUID(), body: "Book them", sources: [TASK], origin: "task:p1:t1" });
     anthropic.script(call(REMEMBER, statement()), say(NEW), say("Done."), say("Summary."));
     await tick();
-    expect(asked("remember")).toEqual([{ args: expect.objectContaining({ ...statement(), sources: [TASK], origin: "task:p1:t1" }), team: t.teamId, agent: t.mine }]);
+    expect(asked("remember")).toEqual([{ args: expect.objectContaining({ ...statement(), sources: [TASK], opened: [TASK], origin: "task:p1:t1" }), team: t.teamId, agent: t.mine }]);
     expect(sourceCheck.calls.map((c) => c.body), "whose they are, not whether it may read them").toEqual([{ teamId: t.teamId, agentId: t.mine, sources: [TASK], whose: true }]);
     expect(await waiting(t.member, t.teamId)).toEqual([]);
     expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === REMEMBER)[0]).toEqual({ kind: "tool", tool: REMEMBER, sources: [] });
@@ -699,7 +716,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     anthropic.script(say(NEW), say(NEW));
     await tick();
     expect(sent(from), "the service's question, put to the agent's model").toContain("of another agent");
-    const shared = { sources: [TASK, issue], origin: `person:${t.member.id}`, suspicious: false, about: ["ACME"], answer: NEW };
+    const shared = { sources: [TASK, issue], opened: [], origin: `person:${t.member.id}`, suspicious: false, about: ["ACME"], answer: NEW };
     expect(asked("remember").map((r) => ({ ...r, args: { ...r.args, id: undefined } }))).toEqual([
       { args: { ...shared, id: undefined, kind: "fact", text: "ACME pays by transfer", until: "2027-01-31", candidates: [] }, team: t.teamId, agent: t.mine },
       { args: { ...shared, id: undefined, kind: "fact", text: "ACME moves to Bremen in May", until: null, candidates: [] }, team: t.teamId, agent: t.mine },
@@ -724,7 +741,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     answers["remember"] = () => `refused, naming ${CANARY}`;
     anthropic.script(say(NEW), say(NEW));
     await tick();
-    minutes(11);
+    minutes(21);
     answers["remember"] = DEFAULTS["remember"]!;
     anthropic.script(say(NEW));
     await tick();
@@ -763,6 +780,19 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     await tick();
     // Nor for a word that is only spelled like it, or shares its consonants.
     expect(asked("remember").map((r) => ({ text: r.args.text, about: r.args.about }))).toEqual([{ text: "Kim will be away on Monday, राम too", about: ["Kim"] }]);
+  });
+
+  it("ME10: a new last day alone changes no name; what the work opened itself is said without what was personal", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person", [TASK.id]: "team" });
+    hostTools.push({ name: "read_mail", readOnly: true, answer: () => ({ text: "Closed", sources: [MAIL] }) }, { name: "list_tasks", readOnly: true, answer: () => ({ text: "Two", sources: [S("bDE"), S("bDI")] }) });
+    const { sessionId } = await trigger(t.teamId, t.mine, { sources: [TASK] });
+    anthropic.script(call("read_mail"), call("list_tasks"), call(REMEMBER, statement({ text: "The office is closed until 4 May", about: ["ACME"], until: "2027-05-04" })), say("Done."), say("Summary."));
+    await tick();
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "edit", text: " The office is closed until 4 May ", until: "2027-05-11" }]);
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember").map((r) => r.args)).toEqual([expect.objectContaining({ about: ["ACME"], until: "2027-05-11", sources: [TASK, S("bDE"), S("bDI")], opened: [TASK] })]);
   });
 
   it("negative (ME10): an answer to an old list never decides a note made since", async () => {
@@ -816,6 +846,20 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     await tick();
   });
 
+  it("negative (ME10): in a team that keeps things for a day, work hides a note for half of it, or it would be gone unseen", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    await db.query("UPDATE directory.teams SET retention_days = 1 WHERE id = $1", [t.teamId]);
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+    await trigger(t.teamId, t.mine, { sessionId, sources: [MAIL] });
+    minutes(12 * 60 - 1);
+    expect(await waiting(t.member, t.teamId)).toEqual([]);
+    minutes(2);
+    expect(await waiting(t.member, t.teamId)).toHaveLength(1);
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+  });
+
   it("ME10: an edit says the last day too, or that there is none; negative: without a word of it the note's own stays, and only an edit of a real day may", async () => {
     const t = await team();
     whose({ [MAIL.id]: "person" });
@@ -865,14 +909,14 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
   });
 
-  it("ME10: a shared note that gets no usable answer is asked about after 10 minutes, then after as long again as it has waited, 6 hours at most", async () => {
+  it("ME10: a shared note that gets no usable answer is asked about after 20 minutes, then after twice as long each time, 5 hours 20 minutes at most", async () => {
     const t = await team();
     whose({ [MAIL.id]: "person" });
     const never = await learns(t.teamId, t.mine, [MAIL], statement());
     await decide(t.member, t.teamId, never, [{ n: 1, action: "save" }]);
     answers["remember"] = () => "refused";
     // Minutes since the last pass, and whether the note is due in this one; each try is paid for twice.
-    for (const [passed, due] of [[0, true], [9, false], [2, true], [10, false], [1, true], [21, false], [1, true], [24 * 60, true], [359, false], [1, true]] as const) {
+    for (const [passed, due] of [[0, true], [19, false], [1, true], [39, false], [1, true], [24 * 60, true], [24 * 60, true], [24 * 60, true], [319, false], [1, true]] as const) {
       minutes(passed);
       const before = asked("remember").length;
       anthropic.reset();
@@ -882,6 +926,33 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
     }
     anthropic.reset();
     await inTeam(db, t.teamId, (tx) => tx.query("DELETE FROM memory_notes WHERE team_id = $1", [t.teamId]));
+  });
+
+  it("ME10: a short failure after a long hold costs a shared note 10 minutes; negative: an answer cut off is paid for like one nobody can use", async () => {
+    const t = await team();
+    whose({ [MAIL.id]: "person" });
+    const sessionId = await learns(t.teamId, t.mine, [MAIL], statement());
+    await decide(t.member, t.teamId, sessionId, [{ n: 1, action: "save" }]);
+    await store.forTeam(t.teamId).setHeld("host", true, at.toISOString());
+    minutes(3 * 24 * 60);
+    await tick();
+    await store.forTeam(t.teamId).setHeld("host", false, at.toISOString());
+    minutes(11);
+    answers["check_statement"] = () => "refused";
+    await tick();
+    minutes(11);
+    answers["check_statement"] = DEFAULTS["check_statement"]!;
+    anthropic.script({ ...say("{"), stop_reason: "max_tokens" });
+    await tick();
+    expect(anthropic.requests.at(-1)!.body.messages.at(-1).content.at(-1).text, "due after the failure").toContain("of another agent");
+    const from = anthropic.requests.length;
+    minutes(11);
+    await tick();
+    expect(anthropic.requests.length, "not after a paid one").toBe(from);
+    minutes(9);
+    anthropic.script(say(NEW));
+    await tick();
+    expect(asked("remember")).toHaveLength(1);
   });
 
   it("ME10: a shared note whose question the model account refuses is kept and tried again. Negative: with its agent removed it is gone, nobody asked", async () => {
@@ -1039,6 +1110,6 @@ describe("a deleted team and the client (requirement 0005, ME5, ME9)", () => {
       expect(String((failed as Error).message)).not.toContain(CANARY);
     }
     answers["remember"] = () => ({ outcome: "lost" });
-    await expect(client.remember(teamId, randomUUID(), { id: randomUUID(), text: "x", about: [], kind: "fact", until: null, sources: [], origin: "s", suspicious: false, candidates: [], answer: NEW })).rejects.toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });
+    await expect(client.remember(teamId, randomUUID(), { id: randomUUID(), text: "x", about: [], kind: "fact", until: null, sources: [], opened: [], origin: "s", suspicious: false, candidates: [], answer: NEW })).rejects.toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });
   });
 });

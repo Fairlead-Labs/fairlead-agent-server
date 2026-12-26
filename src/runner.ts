@@ -713,7 +713,7 @@ export function createRunner(deps: RunnerDependencies) {
       if (drawn.tooMany) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
       // The same id when a run cut off here answers the call again: the service then saves nothing twice.
       const hash = sha(`${this.run.id} ${call.id}`);
-      const statement = { ...learned, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources };
+      const statement = { ...learned, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
       await this.addStep("tool", REMEMBER, call.id, { sources: [] });
       if (!drawn.teams) {
         await deps.notes!.keep(this.teamId, this.session.id, statement);
@@ -729,9 +729,9 @@ export function createRunner(deps: RunnerDependencies) {
 
     /** What a team's agent's session read and recalled: all of it the team's. */
     private async drawnOn() {
-      const { read, recalled } = await sourcesOfSession(deps.store, this.teamId, this.session);
+      const { read, recalled, opened } = await sourcesOfSession(deps.store, this.teamId, this.session);
       const sources = uniqueSources([...read, ...recalled]);
-      return { sources, teams: true, tooMany: sources.length > STATEMENT_SOURCES_MAX };
+      return { sources, opened, teams: true, tooMany: sources.length > STATEMENT_SOURCES_MAX };
     }
 
     /**
@@ -1387,7 +1387,7 @@ export function createRunner(deps: RunnerDependencies) {
       throw error;
     }
     // A refused or cut-off answer is no proposal: charged, and tried again.
-    if (turn.stop === "refusal" || turn.stop === "cut_off") return undefined;
+    if (turn.stop === "refusal" || turn.stop === "cut_off") return "";
     return textOf(turn.parts);
   }
 

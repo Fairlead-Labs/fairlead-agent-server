@@ -119,6 +119,8 @@ export interface StatementToSave extends Learned {
   /** The same when the call is made again. */
   id: string;
   sources: Source[];
+  /** Those of them the work opened itself, not only listed or recalled. */
+  opened: HostSource[];
   origin: string;
   suspicious: boolean;
   candidates: string[];

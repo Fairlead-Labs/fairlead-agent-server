@@ -435,7 +435,15 @@ another team's) is `404`.
   `decision`, `fact`, `lesson`, `preference`, `until` a day. Anything else
   in the call counts for nothing.
 - **Sources** are everything the session has read and recalled so far, by
-  the rules below, whatever the model says. More than 100 and it is refused in plain words. The origin
+  the rules below, whatever the model says. More than 100 and it is refused in plain words. The
+  statement also says which of them the work **opened itself** (`opened`):
+  the host's objects that a trigger or a host's answer named alone. An
+  answer that names several listed them, and what was recalled was opened
+  by other work. The service keeps what a deleted fact came from by them,
+  while who may read the statement is decided by all its sources. Known
+  limit: an answer that opens one object and names others with it (an
+  issue and those it links to) counts as a list, and a list of one as
+  opened. The origin
   is the session's id. A statement is `suspicious` when any run of the
   session was marked for suspected injection, or any run of a session
   whose work was handed on to it, however many hand-overs back;
@@ -498,8 +506,8 @@ space reads its whole memory, so its owner says first what may go there.
   has stopped working on it: no run of the session is working, or queued
   and able to go on. One that cannot (the agent paused, the team held, its
   model credit used up) hides nothing, or the notes would lapse before
-  their owner saw them. No work hides a note for more than a day, whatever
-  keeps it: a model account without quota puts a run back in the queue
+  their owner saw them. No work hides a note for more than a day, or half
+  of the retention if that is shorter, whatever keeps it: a model account without quota puts a run back in the queue
   again and again. No other member, the admins neither, sees that there is
   a list. What is not answered in 7 days (or the retention, if
   shorter) is dropped, unread and unsaved, and so are the notes of an agent
@@ -507,7 +515,8 @@ space reads its whole memory, so its owner says first what may go there.
 - **The owner sees all that would be saved:** the text, the names it is
   about, its kind and its last day. They share each note, edit its text and
   its last day and share it, or discard it. An edit keeps only the names the
-  new text still holds, as whole words written the same way. An answer names the note by its own id, not its number in
+  new text still holds, as whole words written the same way; one that
+  leaves the text as it was, a new last day say, keeps them all. An answer names the note by its own id, not its number in
   the list, so an old list never decides a note made since.
 - **A shared note is its owner's word.** Its origin is `person:<user>`, not
   what it was read in. What was personal no longer decides who recalls it,
@@ -519,8 +528,10 @@ space reads its whole memory, so its owner says first what may go there.
   what contradicts a fact or comes from a suspected injection waits for the
   admins. While the service, the model or the host's source check gives no
   answer, or the model's account refuses the call, it is tried again after
-  10 minutes, then after as long again as it has waited, 6 hours at most;
-  whose its sources are is never guessed. One not tried yet goes first, so
+  10 minutes; only a try that paid a model for no usable answer (the
+  service could not read it, or it was refused, cut off or empty) doubles
+  the wait before the next, to 5 hours 20 minutes at most. Whose its
+  sources are is never guessed. One not tried yet goes first, so
   none that never gets through holds up the others. Its owner was told that
   it is saved, so it is kept as long as the space's retention, not 7 days:
   a pause, a hold or used-up credit may last longer. Known limit: past the
@@ -702,9 +713,9 @@ space reads its whole memory, so its owner says first what may go there.
 | ME3 | Recall at a run's start and by `recall` returns only entries whose every source the agent may still read, enveloped with their sources; a source without a check is readable only by the agent that read it. Negative: an entry whose source the agent lost is never returned, a team connection's entry not once its agent lost its credential there, nor at a connection deleted and made again under its name (bound by the connection's id), one named `host` or `trigger` too (the server's bindings are `@host` and `@trigger`); a connection's step bound whatever its answer; another space's entries never; the server's own words never match; texts and sources are cut inside the envelope; a failed source check asks nothing more in that recall, an entry that does not open is left out; a failed recall at a run's start loses no trigger, a failed `recall` is a tool error, an empty query or one over 2,000 characters too, with no step; a resumed run and a summary number their steps after the highest stored, a step whose insert failed keeping its number (a gap); for work the coordinator passes on the query is its `need` alone | `test/memory.test.ts` |
 | ME4 | Everyone in the space lists every entry, the host's check not asked; admins delete any, whoever confirmed one that one; a deleted entry is never recalled again. Negative: another member's deletion 403, an outsider 404, another space's entries never | `test/server/memory-api.test.ts` |
 | ME5 | With a memory service a run's start, `recall` and an agent of the host's recall are answered by it, asked as the agent with the connections it holds; facts and documents come enveloped within the budget, the step keeping every source; no proposal is made and the server's tables stay empty. Without one nothing changes. Negative: a service that fails, refuses, does not answer in time or answers something else costs a run's start its memory only, is a tool error in `recall` and 503 to the host, one line each without content | `test/server/memory-service.test.ts`, `test/server/startup-config.test.ts` |
-| ME6 | A statement carries everything its session read and recalled, an earlier run's too, and the session as its origin; what a person told a team's agent has no source; after a suspected injection, in a session that handed its work on to this one too, it is saved as suspicious and the run goes on, while another write still asks; a call answered again after an interruption gives the same id. Negative: sources, an origin or a mark the model names count for nothing; no text, one too long, an unknown kind, names or a day that are none, and more than 100 sources are refused in plain words, with no step and nothing asked | `test/server/memory-service.test.ts` |
+| ME6 | A statement carries everything its session read and recalled, an earlier run's too, and the session as its origin, and says which of its sources the work opened itself; what a person told a team's agent has no source; after a suspected injection, in a session that handed its work on to this one too, it is saved as suspicious and the run goes on, while another write still asks; a call answered again after an interruption gives the same id. Negative: what was only listed or recalled was not opened; sources, an origin or a mark the model names count for nothing; no text, one too long, an unknown kind, names or a day that are none, and more than 100 sources are refused in plain words, with no step and nothing asked | `test/server/memory-service.test.ts` |
 | ME7 | The question whether a statement is known, asked of the service for the space and not as the agent, goes to the coordinator's model while it is on, else or when that gives no answer to the agent's own, without tools, billed to the run; after `stale` or an answer the service refuses, once more. Negative: nothing of the question reaches the agent, which hears the same `Noted.` for saved, known and held; no answer the second time is an error answer, and so are the same call a third time and one after the run used its limits or its slice; the question is no message in the session's history | `test/server/memory-service.test.ts` |
 | ME8 | Everyone in the space reads every fact and document of the service, the host's check not asked; admins read the history, decide what is held on the statements they were shown, and delete facts, each named by their user id. Negative: a member's decision, deletion or read of the history 403, an outsider's 404, nothing changed at the service (a deletion as in ME11); a malformed decision 400; a failing service 503, never a wrong list; without a service no such route | `test/server/memory-service.test.ts`, `test/server/memory-api.test.ts` |
 | ME9 | A team the directory no longer has, and this server has rows of, loses its memory at the service. Negative: while that fails its rows here stay, so the next hourly pass tries again; the other gone teams are emptied all the same, and another team's memory stays | `test/server/memory-service.test.ts` |
-| ME10 | A personal agent's note from work on the space's own objects alone is saved at once, its origin the session's own. Any other waits for the agent's owner, who shares, edits or discards each, in one list per session once it stopped working or cannot go on, seeing its names and last day with it; a shared one is saved with `person:<user>` as its origin, free of what was a person's and of every binding, still under the space's own sources and those nobody can say, under the same id when it is tried again, the model account's refusal included, and after a hold of more than 7 days; an edit says the last day too. Negative: a name edited out of the text is not saved, nor kept for a word only spelled like it; no work hides a note for more than a day; five that get no answer hold up no sixth, and one that never gets a usable one is asked about ever more rarely; an answer to an old list decides no note made since; after a person's message or answer, an object of a person's or of nobody known, a tool's answer or a trigger that named none, a team connection's answer or a failed check nothing reaches the service before the owner decides, and the agent hears the same `Noted.`; another member, an admin and another space see none of it and get 404; nothing listed or decided after 7 days; without the host's word on whose the sources are a shared note is not saved; one that does not open holds none behind it back; a removed agent's shared note goes with it, and an account's deletion takes its agents' notes | `test/server/memory-service.test.ts` |
+| ME10 | A personal agent's note from work on the space's own objects alone is saved at once, its origin the session's own. Any other waits for the agent's owner, who shares, edits or discards each, in one list per session once it stopped working or cannot go on, seeing its names and last day with it; a shared one is saved with `person:<user>` as its origin, free of what was a person's and of every binding, still under the space's own sources and those nobody can say, under the same id when it is tried again, the model account's refusal included, and after a hold of more than 7 days; an edit says the last day too, and a new day alone changes no name. Negative: a name edited out of the text is not saved, nor kept for a word only spelled like it; no work hides a note for more than a day, or half of a shorter retention; five that get no answer hold up no sixth, and one that never gets a usable one is asked about ever more rarely, while a failure nobody paid for costs 10 minutes however long the note has waited; an answer to an old list decides no note made since; after a person's message or answer, an object of a person's or of nobody known, a tool's answer or a trigger that named none, a team connection's answer or a failed check nothing reaches the service before the owner decides, and the agent hears the same `Noted.`; another member, an admin and another space see none of it and get 404; nothing listed or decided after 7 days; without the host's word on whose the sources are a shared note is not saved; one that does not open holds none behind it back; a removed agent's shared note goes with it, and an account's deletion takes its agents' notes | `test/server/memory-service.test.ts` |
 | ME11 | A member deletes a fact that only their own personal agents saved, and reads which those are. Negative: one another agent added to, another member's and an unknown one are the admins' to delete (403), and one another agent added to while it was deleted stays (409) | `test/server/memory-service.test.ts` |

@@ -17,10 +17,8 @@ import type { RunStore, Session } from "./store.js";
  */
 
 const DAY_MS = 86_400_000;
-/** When a shared note the service did not take is due again: after 10 minutes, then as long again as it has waited, 6 hours at most. */
-const NEXT_TRY = "tried_at + greatest(interval '10 minutes', least(interval '6 hours', tried_at - approved_at))";
-/** The longest that work still going on hides a note from its owner. */
-const HIDDEN_MS = DAY_MS;
+/** When a shared note the service did not take is due again: after 10 minutes, twice as long for each try before that paid a model for nothing, 5 hours 20 minutes at most. */
+const NEXT_TRY = "tried_at + interval '10 minutes' * power(2, least(paid_tries, 5))";
 /** Handed over per pass and team, one after another. */
 const PER_PASS = 5;
 
@@ -39,8 +37,8 @@ type Row = Record<string, unknown>;
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
 /** As written: "Will" is no name in "it will wait". */
 const wordsOf = (text: string) => ` ${(text.normalize("NFC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).join(" ")} `;
-/** The note in its owner's words, with only the names they still hold: one edited out is not to be saved beside them. Its last day as they say, else its own. */
-const reworded = (note: Learned, text: string, until = note.until): Learned => ({ ...note, text, until, about: note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
+/** The note in its owner's words, with only the names those still hold, all of them if the words are the same: one edited out is not to be saved beside them. Its last day as they say, else its own. */
+const reworded = (note: Learned, text: string, until = note.until): Learned => ({ ...note, text, until, about: text === note.text ? note.about : note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
 
 export function createNotes({
   db, runs, sealer, service, check, now = () => new Date(), log = (line) => console.error(line),
@@ -80,48 +78,56 @@ export function createNotes({
     const sources = row["sources"] as Source[];
     const owners = await ownersOf(teamId, agentId!, sources);
     if (!owners) return;
+    const stays = (source: HostSource) => owners(source) !== "person";
     const statement = {
       ...(JSON.parse(await sealer.open(teamId, "memory-proposal", row["note"] as SealedValue)) as Learned),
       id: id!,
-      sources: sources.filter((source) => isHostSource(source) && owners(source) !== "person"),
+      sources: sources.filter((source) => isHostSource(source) && stays(source)),
+      opened: (row["opened"] as HostSource[]).filter(stays),
       origin: `person:${approvedBy}`,
       suspicious: await runs.forTeam(teamId).injectionSuspected(sessionId!),
     };
     // A call the model account refuses is no answer either: its key or its credit may be back while the note is kept.
-    const why = await saveStatement(service, teamId, agentId!, statement, async ({ system, text }) => (await ask(teamId, sessionId!, system, text)) || undefined);
-    if (why === undefined) await drop(teamId, id!);
-    else log(`fairlead-agent-server: a shared note was not saved (${why}); tried again later`);
+    let paid = false;
+    const why = await saveStatement(service, teamId, agentId!, statement, async ({ system, text }) => {
+      const answer = await ask(teamId, sessionId!, system, text);
+      paid ||= typeof answer === "string";
+      return answer || undefined;
+    });
+    if (why === undefined) return void (await drop(teamId, id!));
+    if (paid) await tx(teamId, (t) => t.query("UPDATE memory_notes SET paid_tries = paid_tries + 1 WHERE team_id = $1 AND id = $2", [teamId, id]));
+    log(`fairlead-agent-server: a shared note was not saved (${why}); tried again later`);
   }
 
   return {
     /**
      * What the session drew on: `sources`, for a note its owner decides on,
-     * and `teams` when it was the team's alone, so that it needs nobody's
+     * those it `opened` itself, and `teams` when it was the team's alone, so that it needs nobody's
      * word: no message or answer of a person, and every object read one the
      * host says is the team's (what it recalled is in the memory already).
      * `tooMany`: more would stay in force than a statement may carry.
      */
-    async drawnOn(teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ sources: Source[]; teams: boolean; tooMany: boolean }> {
+    async drawnOn(teamId: string, session: Pick<Session, "id" | "agentId">): Promise<{ sources: Source[]; opened: HostSource[]; teams: boolean; tooMany: boolean }> {
       const team = runs.forTeam(teamId);
-      const { read, recalled } = await sourcesOfSession(runs, teamId, session);
+      const { read, recalled, opened } = await sourcesOfSession(runs, teamId, session);
       const sources = uniqueSources([...read, ...recalled]);
       const owners = await ownersOf(teamId, session.agentId, sources);
       const told =
         (await team.listTriggers(session.id)).some((trigger) => trigger.sender === "user") || (await team.listQuestions({ state: "answered", sessionId: session.id })).some((question) => question.kind === "agent");
       const teams = !told && read.every((source) => isHostSource(source) && owners?.(source) === "team");
       const stays = teams ? sources : sources.filter((source) => isHostSource(source) && owners?.(source) !== "person");
-      return { sources, teams, tooMany: stays.length > STATEMENT_SOURCES_MAX };
+      return { sources, opened, teams, tooMany: stays.length > STATEMENT_SOURCES_MAX };
     },
 
     /** Kept for the owner; the same `id` again changes nothing. */
-    async keep(teamId: string, sessionId: string, { id, sources, ...learned }: Learned & { id: string; sources: Source[] }): Promise<void> {
+    async keep(teamId: string, sessionId: string, { id, sources, opened, ...learned }: Learned & { id: string; sources: Source[]; opened: HostSource[] }): Promise<void> {
       const note = await sealer.seal(teamId, "memory-proposal", JSON.stringify(learned));
       await tx(teamId, (t) =>
         t.query(
-          `INSERT INTO memory_notes (id, team_id, session_id, n, note, sources, created_at)
-           SELECT $1, $2, $3, coalesce(max(n), 0) + 1, $4, $5, $6 FROM memory_notes WHERE team_id = $2 AND session_id = $3
+          `INSERT INTO memory_notes (id, team_id, session_id, n, note, sources, opened, created_at)
+           SELECT $1, $2, $3, coalesce(max(n), 0) + 1, $4, $5, $6, $7 FROM memory_notes WHERE team_id = $2 AND session_id = $3
            ON CONFLICT (id) DO NOTHING`,
-          [id, teamId, sessionId, JSON.stringify(note), JSON.stringify(sources), now().toISOString()],
+          [id, teamId, sessionId, JSON.stringify(note), JSON.stringify(sources), JSON.stringify(opened), now().toISOString()],
         ),
       );
     },
@@ -130,8 +136,9 @@ export function createNotes({
      * The person's own waiting notes, a list per piece of work, newest
      * first, in the shape of a proposal, all there is to a note with them.
      * Once the agent has stopped working on it, or cannot go on: paused, the
-     * team held, or out of credit; and after a day whatever keeps it (a model
-     * account without quota, say), or its notes would lapse unseen.
+     * team held, or out of credit; and after a day, or half of the time it
+     * is kept, whatever keeps it (a model account without quota, say), or
+     * its notes would lapse unseen.
      */
     async waiting(teamId: string, userId: string, retentionDays: number) {
       const { rows } = await tx(teamId, (t) =>
@@ -143,7 +150,7 @@ export function createNotes({
               AND (n.created_at <= $4 OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = n.team_id AND r.session_id = n.session_id
                 AND (r.state = 'working' OR r.state = 'queued' AND NOT a.paused AND r.waiting_on->>'kind' IS DISTINCT FROM 'credit' AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = n.team_id))))
             ORDER BY n.n`,
-          [teamId, userId, cutoff(retentionDays), new Date(now().getTime() - HIDDEN_MS).toISOString()],
+          [teamId, userId, cutoff(retentionDays), new Date(now().getTime() - Math.min(1, retentionDays / 2) * DAY_MS).toISOString()],
         ),
       );
       const lists = new Map<string, Waiting[]>();
@@ -207,7 +214,7 @@ export function createNotes({
           `UPDATE memory_notes n SET tried_at = $2 FROM sessions s JOIN directory.agents d ON d.id = s.agent_id
             WHERE s.team_id = n.team_id AND s.id = n.session_id
               AND n.id IN (SELECT id FROM memory_notes WHERE team_id = $1 AND approved_at IS NOT NULL AND (tried_at IS NULL OR ${NEXT_TRY} <= $2) ORDER BY tried_at NULLS FIRST, approved_at, session_id, n LIMIT ${PER_PASS} FOR UPDATE SKIP LOCKED)
-            RETURNING n.id, n.session_id, n.n, n.note, n.sources, n.approved_by, s.agent_id, d.removed_at IS NOT NULL AS agent_gone`,
+            RETURNING n.id, n.session_id, n.n, n.note, n.sources, n.opened, n.approved_by, s.agent_id, d.removed_at IS NOT NULL AS agent_gone`,
           [teamId, at.toISOString()],
         ),
       );
