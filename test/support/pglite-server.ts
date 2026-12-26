@@ -16,6 +16,8 @@ export interface PgliteServer {
   port: number;
   /** A connection URL for this server; the password is not checked. */
   url(credentials?: { user?: string; password?: string }): string;
+  /** Drops the open connection, as a restart of the database does, after sending `last`; the next one is accepted. */
+  dropConnections(last?: Uint8Array): void;
   close(): Promise<void>;
 }
 
@@ -84,13 +86,20 @@ export async function startPgliteServer(db: PGliteInterface): Promise<PgliteServ
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("PGlite server: no TCP port");
   const port = address.port;
+  const dropConnections = (last?: Uint8Array) => {
+    for (const socket of sockets) {
+      if (last) socket.end(last);
+      else socket.destroy();
+    }
+  };
   return {
     port,
     url: ({ user = "postgres", password = "postgres" } = {}) =>
       `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@127.0.0.1:${port}/postgres`,
+    dropConnections,
     close: () =>
       new Promise<void>((resolve) => {
-        for (const socket of sockets) socket.destroy();
+        dropConnections();
         server.close(() => resolve());
       }),
   };

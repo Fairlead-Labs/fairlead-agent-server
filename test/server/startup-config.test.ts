@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { PGlite } from "@electric-sql/pglite";
-import { describe, expect, it } from "vitest";
-import { startPgliteServer } from "../support/pglite-server.js";
+import { PGlite, protocol } from "@electric-sql/pglite";
+import { describe, expect, it, vi } from "vitest";
+import { startPgliteServer, type PgliteServer } from "../support/pglite-server.js";
 
 /**
  * The entry point (requirement 0002, HK2, HK3, HK6): its environment is
@@ -37,14 +37,14 @@ const VALID: Record<string, string> = {
   PORT: "0",
 };
 
-type Probe = (baseUrl: string, db: PGlite) => Promise<void>;
+type Probe = (baseUrl: string, db: PGlite, server: PgliteServer, output: () => string) => Promise<void>;
 
 async function start(env: Record<string, string | undefined>, probe?: Probe): Promise<{ code: number | null; output: string; tables: string[] }> {
   const db = new PGlite();
   await db.waitReady;
   const server = await startPgliteServer(db);
   try {
-    const result = await run({ DATABASE_URL: server.url({ user: "agents", password: `pw-${CANARY}` }), ...env }, probe && ((url) => probe(url, db)));
+    const result = await run({ DATABASE_URL: server.url({ user: "agents", password: `pw-${CANARY}` }), ...env }, probe && ((url, output) => probe(url, db, server, output)));
     const { rows } = await db.query<{ name: string }>("SELECT table_schema || '.' || table_name AS name FROM information_schema.tables WHERE table_schema IN ('public', 'directory', 'agent_server') ORDER BY 1");
     return { ...result, tables: rows.map((row) => row.name) };
   } finally {
@@ -53,7 +53,7 @@ async function start(env: Record<string, string | undefined>, probe?: Probe): Pr
   }
 }
 
-function run(env: Record<string, string | undefined>, probe?: (baseUrl: string) => Promise<void>): Promise<{ code: number | null; output: string }> {
+function run(env: Record<string, string | undefined>, probe?: (baseUrl: string, output: () => string) => Promise<void>): Promise<{ code: number | null; output: string }> {
   return new Promise((resolve, reject) => {
     const merged = Object.fromEntries(Object.entries({ ...VALID, ...env }).filter((entry): entry is [string, string] => entry[1] !== undefined));
     const child = spawn(process.execPath, ["--import", "tsx", "src/server/index.ts"], {
@@ -68,7 +68,7 @@ function run(env: Record<string, string | undefined>, probe?: (baseUrl: string) 
       const port = /listening on port (\d+)/.exec(output)?.[1];
       if (port && !probing) {
         probing = true;
-        void (probe ? probe(`http://127.0.0.1:${port}`) : Promise.resolve()).then(
+        void (probe ? probe(`http://127.0.0.1:${port}`, () => output) : Promise.resolve()).then(
           () => child.kill("SIGKILL"),
           (error: unknown) => { child.kill("SIGKILL"); reject(error); },
         );
@@ -345,5 +345,65 @@ describe("the entry point", () => {
     expect(code).toBe(1);
     expect(output).toContain("could not be migrated");
     expect(output).not.toContain(CANARY);
+  });
+
+  describe("a lost database connection (HK16)", () => {
+    /** A trigger for an agent nobody knows: 404, once the database was asked in a transaction. */
+    const trigger = async (baseUrl: string, teamId: string, agentId: string = randomUUID()) =>
+      (await fetch(`${baseUrl}/triggers`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PORTABLE["HOST_TOKEN"]}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ teamId, agentId, event: "task.assigned", reference: "t-1" }),
+      })).status;
+    const team = async (db: PGlite) => {
+      const teamId = randomUUID();
+      await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Ops', now())", [teamId]);
+      return teamId;
+    };
+    /** Waits until nothing was asked for a moment: the scheduler uses the connection, too. */
+    const idle = async (db: PGlite) => {
+      const asked = vi.spyOn(db, "execProtocolRaw");
+      for (let before = -1; before !== asked.mock.calls.length; ) {
+        before = asked.mock.calls.length;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      asked.mockRestore();
+    };
+
+    it.each([
+      ["closed without a word", undefined, "fairlead-agent-server: idle database connection lost"],
+      ["ended with an error, as at a shutdown", "57P01", "fairlead-agent-server: idle database connection lost (57P01)"],
+    ])("negative: an idle connection %s → one line, of the error its code alone; the server stays up and the next call gets a new connection", { timeout: 20_000 }, async (_how, code, line) => {
+      const { output } = await start(PORTABLE, async (baseUrl, db, server, output) => {
+        const teamId = await team(db);
+        expect(await trigger(baseUrl, teamId)).toBe(404);
+        await idle(db);
+        // The database's own error message, as PostgreSQL ends a connection.
+        server.dropConnections(code === undefined ? undefined : (await db.execProtocolRaw(protocol.serialize.query(`DO $$ BEGIN RAISE EXCEPTION 'terminating ${CANARY}' USING ERRCODE = '${code}', DETAIL = '${CANARY}'; END $$`))));
+        await vi.waitFor(() => expect(output()).toContain("database connection lost"), 5_000);
+        expect(await trigger(baseUrl, teamId)).toBe(404);
+      });
+      expect(output.split("\n").filter((one) => /connection lost|error/i.test(one))).toEqual([line]);
+      expect(output).not.toContain(CANARY);
+    });
+
+    it("negative: a connection lost inside a transaction → that call alone fails, the next one gets a new connection", { timeout: 20_000 }, async () => {
+      const { output } = await start(PORTABLE, async (baseUrl, db, server) => {
+        const [teamId, agentId] = [await team(db), randomUUID()];
+        const ask = db.execProtocolRaw.bind(db);
+        let lost = false;
+        vi.spyOn(db, "execProtocolRaw").mockImplementation(async (message, options) => {
+          if (lost || !Buffer.from(message).includes(agentId)) return ask(message, options);
+          // The call's statement on the agent, inside its transaction, which ends with its session.
+          lost = true;
+          server.dropConnections();
+          return ask(protocol.serialize.query("ROLLBACK"));
+        });
+        expect(await trigger(baseUrl, teamId, agentId)).toBe(500);
+        expect(await trigger(baseUrl, teamId, agentId)).toBe(404);
+        expect(lost).toBe(true);
+      });
+      expect(output).not.toContain(CANARY);
+    });
   });
 });

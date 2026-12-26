@@ -191,8 +191,15 @@ const metadataHost = env["GCE_METADATA_HOST"];
 const metadata = metadataHost ? { baseUrl: `http://${metadataHost}` } : {};
 // Connections open at the first query, the server's own schema first in their search path.
 const pool = new pg.Pool({ connectionString: databaseUrl, max: Number(env["DATABASE_POOL_SIZE"] ?? 5), ...(env["DATABASE_SSL"] === "true" ? { ssl: { rejectUnauthorized: true } } : {}) });
-// Queued before the connection's first query; a failure fails that query.
-pool.on("connect", (client) => void client.query(`SET search_path TO ${SERVER_SCHEMA}`).catch(() => undefined));
+// A lost connection must not end the process, as an 'error' event nobody hears does. The pool drops the connection and
+// opens another; of the error only the code is logged, it carries the client.
+pool.on("error", ({ code }: NodeJS.ErrnoException) => console.error(`fairlead-agent-server: idle database connection lost${code ? ` (${code})` : ""}`));
+pool.on("connect", (client) => {
+  // In a transaction the pool does not listen; the pending or next query fails and reports it.
+  client.on("error", () => undefined);
+  // Queued before the connection's first query; a failure fails that query.
+  void client.query(`SET search_path TO ${SERVER_SCHEMA}`).catch(() => undefined);
+});
 const db = poolDatabase(pool);
 const tokenFor = (way: { google: string } | { portable: string }) => ("portable" in way ? async () => way.portable : metadataIdentityToken(way.google, metadata));
 const { app, scheduler } = createServer({
