@@ -434,8 +434,8 @@ another team's) is `404`.
   credential at. The agent reads facts (id, text, a note on one that
   something newer contradicts) and documents (name, path, `where`,
   `opening`), enveloped and within the answer's budget, and is told that
-  an opening is only a pointer and the original is read with its own file
-  tools. The step keeps the sources of everything that came back.
+  an opening is only a pointer and the original is read with its own
+  tool for it. The step keeps the sources of everything that came back.
 - **`remember { text, about, kind, until? }`** is offered to a space's
   agents, a personal one's notes under the rules below (*A personal agent's
   notes*): not to the coordinator, and to none in a space whose retention
