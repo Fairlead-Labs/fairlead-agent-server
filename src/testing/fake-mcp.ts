@@ -17,6 +17,8 @@ export interface FakeToolAnswer {
   text: string;
   isError?: boolean;
   structured?: unknown;
+  /** A fault of the server's own: answered as the protocol error -32603, `text` its message. */
+  fault?: boolean;
   /** Sent as `_meta["fairlead/sources"]`, as the host names the objects an answer read. */
   sources?: unknown;
 }
@@ -236,7 +238,7 @@ export async function startFakeMcp(options: FakeMcpOptions): Promise<FakeMcp> {
           tasks.set(taskId, { status: "working", tool: tool.name, args, ...(answer.task.pollIntervalMs !== undefined ? { pollIntervalMs: answer.task.pollIntervalMs } : {}) });
           return reply({ resultType: "task", taskId, status: "working", ...(answer.task.pollIntervalMs !== undefined ? { pollIntervalMs: answer.task.pollIntervalMs } : {}) });
         }
-        return reply(resultOf(answer));
+        return answer.fault ? failure(-32603, answer.text) : reply(resultOf(answer));
       }
       if (message.method === "tasks/get" || message.method === "tasks/cancel") {
         const task = tasks.get(message.params?.["taskId"]);

@@ -301,7 +301,7 @@ const runView = (r: Run) => ({
   endedAt: r.endedAt,
 });
 
-/** An admin answers another one's request to delete a fact only this long after becoming one (requirement 0005, ME14). */
+/** An admin answers another one's request to delete a fact, and has their own approved, only this long after becoming one (requirement 0005, ME14). */
 const NEW_ADMIN_MS = 7 * 86_400_000;
 /** From so many facts on that one person takes out of the memory within 24 hours, each is announced (ME13). */
 const MANY_REMOVED = 10;
@@ -1381,9 +1381,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.memory || !role) return notFound(c, "Team not found");
     if (deps.memoryService) {
       const { facts, documents } = await deps.memoryService.list(teamOf(c));
-      const from = role === "admin" ? await approvesFrom(c) : undefined;
-      // What somebody asked to delete, a password say, is no other member's to read on (ME14).
-      const seen = role === "admin" ? facts : facts.filter((fact) => fact.deletion === null);
+      const settled = role === "admin" ? await settledFrom(c) : undefined;
+      const from = settled && later(settled.get(me(c)));
+      // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
+      const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
       return c.json({ service: true, facts: seen, documents, mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
     }
     return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
@@ -1403,11 +1404,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     check(Array.isArray(value) && value.length >= 1 && value.length <= 1_000 && value.every((id) => typeof id === "string" && UUID.test(id)));
     return value as string[];
   };
-  /** From when a new admin answers what another one asks (ME14), so that nobody makes their own approver; undefined once they do. Whoever is none by now counts as new. */
-  const approvesFrom = async (c: Context<Env>) => {
-    const since = (await directory.adminsOf(teamOf(c))).find((one) => one.userId === me(c))?.since;
-    const from = new Date((since === undefined ? now().getTime() : Date.parse(since)) + NEW_ADMIN_MS);
-    return from > now() ? from.toISOString() : undefined;
+  /** The space's admins, and when the first days of each are over (ME14). */
+  const settledFrom = async (c: Context<Env>): Promise<ReadonlyMap<string, string>> => new Map((await directory.adminsOf(teamOf(c))).map(({ userId, since }) => [userId, new Date(Date.parse(since) + NEW_ADMIN_MS).toISOString()]));
+  /** The day while it is still to come. */
+  const later = (from: string | undefined) => (from !== undefined && from > now().toISOString() ? from : undefined);
+  /** From when `approver` approves what `asker` asks (ME14): once the first days of both are over, so that nobody makes their own approver, or their own asker. Undefined: now; null: never, one of them is no admin any more. */
+  const approvableFrom = (settled: ReadonlyMap<string, string>, asker: string, approver: string) => {
+    const [asked, approves] = [settled.get(asker), settled.get(approver)];
+    return asked === undefined || approves === undefined ? null : later(asked > approves ? asked : approves);
   };
   /** Announced as the number is reached and with each one after, so that one lost is followed by the next; how often it tells people is the host's matter. */
   const tellOfMany = (c: Context<Env>, counted: number | undefined) => {
@@ -1471,10 +1475,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const given = await body(c);
     check(only(given, ["statements"]));
     const statements = shownOf(given["statements"]);
-    const alone = (await directory.adminsOf(teamOf(c))).every((one) => one.userId === me(c));
+    const settled = await settledFrom(c);
+    const others = [...settled].filter(([userId]) => userId !== me(c));
+    const alone = others.length === 0;
     const { counted, repeated, ...answer } = await admin.service.remove(teamOf(c), { fact, statements, by: me(c), alone });
     tellOfMany(c, counted);
-    if (answer.outcome === "requested" && answer.until && !repeated) notifier.notify({ type: "memory.deletion_requested", teamId: teamOf(c), userId: me(c), alone, until: answer.until });
+    if (answer.outcome === "requested" && answer.until && !repeated) {
+      const approvers = others.map(([userId, own]) => ({ userId, from: approvableFrom(settled, me(c), userId) ?? null, declines: later(own) === undefined }));
+      notifier.notify({ type: "memory.deletion_requested", teamId: teamOf(c), userId: me(c), alone, until: answer.until, approvers });
+    }
     return c.json(answer);
   });
 
@@ -1487,10 +1496,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const { approve } = given;
     check(only(given, ["approve", "statements"]) && typeof approve === "boolean");
     const statements = shownOf(given["statements"]);
-    const from = await approvesFrom(c);
-    // Whoever asked takes it back, however new they are.
-    if (from && (approve || (await admin.service.list(teamOf(c))).facts.find((one) => one.id === fact)?.deletion?.by !== me(c))) return c.json({ error: "Team admin for less than 7 days", from }, 403);
-    const outcome = await admin.service.settle(teamOf(c), { fact, approve: approve === true, statements, by: me(c) });
+    const asker = (await admin.service.list(teamOf(c))).facts.find((one) => one.id === fact)?.deletion?.by;
+    if (asker === undefined) return c.json({ outcome: "stale" });
+    const settled = await settledFrom(c);
+    const own = settled.get(me(c));
+    // Whoever asked takes it back, however new they are; anybody else answers only after their own first days.
+    const from = approve ? approvableFrom(settled, asker, me(c)) : asker === me(c) ? undefined : own === undefined ? null : later(own);
+    if (from === null) return forbidden(c, own === undefined ? "Team admin required" : "Whoever asked is no team admin any more");
+    if (from) return c.json({ error: later(own) ? "Team admin for less than 7 days" : "Asked by a team admin of less than 7 days", from }, 403);
+    // For the request just looked at: another's by then is not answered.
+    const outcome = await admin.service.settle(teamOf(c), { fact, approve: approve === true, statements, by: me(c), askedBy: asker });
     return outcome === "own" ? forbidden(c, "Another admin approves it") : c.json({ outcome });
   });
 
@@ -1502,8 +1517,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const own = (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
     if (!own) return forbidden(c, "Not only your own agents saved it");
     if (!mayForget(role, own)) return forbidden(c, "Marked as wrong by an admin");
-    // For the wordings just looked at: another's agent may add one meanwhile.
-    const gone = await deps.memoryService.forget(teamOf(c), { fact, by: me(c), statements: own.statements.map((one) => one.id) });
+    // For the wordings just looked at: another's agent may add one meanwhile, or an admin mark it as wrong.
+    const gone = await deps.memoryService.forget(teamOf(c), { fact, by: me(c), statements: own.statements.map((one) => one.id), wrongToo: role === "admin" });
     return gone ? c.body(null, 204) : c.json({ error: "Changed meanwhile" }, 409);
   });
 
