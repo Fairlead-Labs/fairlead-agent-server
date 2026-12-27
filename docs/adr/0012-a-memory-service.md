@@ -92,10 +92,14 @@ an agent that could never have read where it came from.
     that an older fact is deleted with a second admin's yes. The server says
     who is an admin, whether there is another, and since when: an admin of
     less than 7 days answers nobody's request, or an admin would appoint
-    their own approver. For the same reason a request of the only admin is
-    carried out only while they still are: the hourly pass says who it is.
-    The directory therefore dates the role, by a trigger, so that a product
-    that writes roles itself needs to know nothing of it. The host hears of
+    their own approver; and nobody approves what such an admin asked for,
+    or somebody who is none any more, or an admin would appoint their own
+    asker. Declining takes nothing away and waits for neither. The answer
+    names whose request was checked, and the service answers no other. For
+    the same reason a request of the only admin is carried out only while
+    they still are: the hourly pass says who it is. The directory therefore
+    dates the role, by a trigger, so that a product that writes roles itself
+    needs to know nothing of it. The host hears of
     many facts taken out, and of a request, as ids and numbers, and tells
     the people it concerns.
 

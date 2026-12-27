@@ -1,5 +1,5 @@
 import type { ConnectionStore } from "./connections.js";
-import { createMcpClient, MCP_REVISION, McpAuthError, type CallOutcome } from "./mcp/client.js";
+import { createMcpClient, MCP_REVISION, McpAuthError, McpError, type CallOutcome } from "./mcp/client.js";
 import { ENTRY_TEXT_MAX, fitting, heldConnections, hostSourcesOf, RECALL_TOOL, REMEMBER, type HostSource, type Source } from "./memory.js";
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { envelope } from "./prompt.js";
@@ -172,7 +172,8 @@ const EVENTS = shape({
 
 /** A call of the service that gave no answer to use; its name says why, nothing says what the service said. */
 export class MemoryServiceError extends Error {
-  constructor(readonly reason: "Unavailable" | "Unauthorized" | "Refused" | "UnexpectedAnswer") {
+  /** `Unavailable`: not reached, so no call would do better now; `Failed`: it answered that this one failed. */
+  constructor(readonly reason: "Unavailable" | "Failed" | "Unauthorized" | "Refused" | "UnexpectedAnswer") {
     super("The memory service gave no answer to use");
     this.name = `MemoryService${reason}`;
   }
@@ -201,7 +202,7 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     try {
       outcome = await client.callTool({ name: tool, inputSchema: {} }, args as JsonObject, { "Fairlead-Team": teamId, ...(agentId === undefined ? {} : { "Fairlead-Agent": agentId }) });
     } catch (error) {
-      throw new MemoryServiceError(error instanceof McpAuthError ? "Unauthorized" : "Unavailable");
+      throw new MemoryServiceError(error instanceof McpAuthError ? "Unauthorized" : error instanceof McpError ? "Failed" : "Unavailable");
     }
     if (outcome.kind === "result" && outcome.result.isError) throw new MemoryServiceError("Refused");
     const answer = outcome.kind === "result" ? outcome.result.structured : undefined;
@@ -237,13 +238,13 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
       call<{ outcome: "deleted" | "requested" | "waits" | "stale"; until?: string; waits?: boolean; repeated?: boolean; counted?: number }>(
         "delete_fact", what, shape({ outcome: oneOf(["deleted", "requested", "waits", "stale"]), until: absentOr(text), waits: absentOr(flag), repeated: absentOr(flag), counted: absentOr(number) }), teamId,
       ),
-    /** The answer to such a request; `own`: nobody approves what they asked for. */
-    settle: async (teamId: string, what: { fact: string; statements: string[]; by: string; approve: boolean }) =>
+    /** The answer to `askedBy`'s request, `stale` when it is somebody else's by now; `own`: nobody approves what they asked for. */
+    settle: async (teamId: string, what: { fact: string; statements: string[]; by: string; askedBy: string; approve: boolean }) =>
       (await call<{ outcome: "done" | "own" | "stale" }>("settle_deletion", what, shape({ outcome: oneOf(["done", "own", "stale"]) }), teamId)).outcome,
     /** `only`: the team's one admin, whose requests are carried out; null when it has several or none. */
     forgetDue: async (teamId: string, only: string | null) => void (await call("forget_due", { only }, shape({ forgotten: number }), teamId)),
-    /** At once, for what is the person's own: whether it was still one of exactly these statements. */
-    forget: async (teamId: string, what: { fact: string; by: string; statements: string[] }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: flag }), teamId)).forgotten,
+    /** At once, for what is the person's own: whether it was still one of exactly these statements, and, without `wrongToo`, not marked as wrong. */
+    forget: async (teamId: string, what: { fact: string; by: string; statements: string[]; wrongToo: boolean }) => (await call<{ forgotten: boolean }>("forget_fact", what, shape({ forgotten: flag }), teamId)).forgotten,
     forgetTeam: async (teamId: string) => void (await call("forget_team", {}, shape({ forgotten: number }), teamId)),
   };
 }
