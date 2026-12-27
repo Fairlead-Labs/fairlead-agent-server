@@ -6,7 +6,7 @@
   questions and summaries read (SQ1–SQ2), agents of the host (OA1–OA10),
   summaries and progress
   ([requirement 0001](0001-runs.md)), the server's own memory
-  (ME1–ME4) and a memory service in its place (ME5–ME9). Not built: waking
+  (ME1–ME4) and a memory service in its place (ME5–ME16). Not built: waking
   the coordinator at a session's end and for a daily review, closing and
   purging records, and hand-overs from and to personal agents.
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md);
@@ -340,6 +340,8 @@ that gives no answer to use `503 Memory unavailable`:
 |----|----|----|
 | `GET /teams/{team}/memory` | members | `{ service: true, facts, documents, mayDecide, mayDelete, approvesFrom? }`, all the space has, for a member without the facts an admin asked to delete. A fact is `{ id, kind, state: "current" \| "held" \| "replaced" \| "rejected" \| "wrong", until, reason: "replaces" \| "injection" \| "payment" \| "access" \| "deleted" \| "decided" \| null, replaces, replacedBy, decision, decidedBy, wrongBy, reported: { by, at } \| null, deletion: { by, at, until, alone, from? } \| null, createdAt, endedAt, statements: [{ id, text, about, sources, origin, agent, learnedAt }] }`, a document `{ collection, source, name, path, where, version, passages, indexedAt }`. A held fact with the reason `replaces` and `replaces` null contradicts something no longer current: it can be added or rejected only. `reported`: a person said that it is wrong and no admin has decided. `deletion`: an admin asked to delete it; its `from`, for the reader: the day they can approve it from, once both they and whoever asked have been an admin for 7 days, null when whoever asked is none any more, absent when they can now. `mayDecide` is true for admins; `mayDelete` names the facts only the reader's own agents saved, theirs to delete at once; `approvesFrom` is there for an admin of less than 7 days: when they may first answer another one's request to delete |
 | `GET /teams/{team}/memory/history?before={seq}` | admins; a member 403 `Team admin required` | `{ events: [{ seq, at, action: "saved" \| "source_added" \| "held" \| "replace" \| "add" \| "reject" \| "reported" \| "kept" \| "wrong" \| "taken_back" \| "deletion_requested" \| "deletion_declined" \| "deleted", agent, person, fact, other, kind, reason, sources, origin }] }`, newest first and without any text; `before` the last `seq` of the page before, not a positive whole number 400 |
+| `GET /teams/{team}/memory/names` | members | `{ same: [{ names: [{ name, by, at }] }], apart: [{ names: [a, b], by, at }], suggested: [{ names: [a, b], why }], mayDecide }`: the names an admin joined, those kept apart, and at most 100 more that may mean the same, the surest first, a full name before its short form, `why` the service's word for the likeness. A member reads only which names are joined, and of them those that a fact they may read is about or, an address, says; `apart` and `suggested` are empty for them |
+| `POST /teams/{team}/memory/names/decision` | admins; a member 403 | `{ names: [a, b], verdict: "same" \| "different" \| "take_back" }`, two different names of 1 to 2,000 characters, suggested or not, and nothing else, else 400. `take_back` ends what was said of the two, or takes the second of two joined names out again. `{ outcome: "done" \| "stale" }`, `stale` when no fact has one of the names any more or there is nothing to take back, or `{ outcome: "apart", names: [a, b] }`: joining would also join these two, which an admin kept apart |
 | `POST /teams/{team}/memory/facts/{fact}/decision` | admins; a member 403 | `{ decision: "replace" \| "add" \| "reject", replaces, statements }`, all three given and nothing else: `replaces` the old fact the person was shown or null (never with `replace`), `statements` the ids of the held fact's statements they were shown, 1 to 1,000; else 400. `{ outcome: "done" \| "waits" \| "stale" }`, `stale` when the fact is not held any more as it was shown, `waits` when replacing would take out more than 20 facts in 24 hours: it stays held, for another admin |
 | `POST /teams/{team}/memory/facts/{fact}/verdict` | members `report`; admins the others too, a member 403 | `{ verdict: "report" \| "wrong" \| "keep" \| "take_back", statements }`, `statements` as above. `{ outcome: "done" \| "waits" \| "stale" }`: `waits` when the admin took out 20 facts in 24 hours, so that this one stays in use, reported, until another admin marks it |
 | `POST /teams/{team}/memory/facts/{fact}/deletion` | admins; a member 403 | `{ statements }`. `{ outcome: "deleted" \| "requested" \| "waits" \| "stale", until?, waits? }`: `deleted` at once when the fact was learned in the last 7 days or waits for a decision, within the 20; else `requested`, the fact out of use (with `waits: true` still in use, being beyond the 20) and answered by another admin before `until`, or, where there is no other admin, carried out then; `waits` alone: there is none and it is beyond the 20, so it is only reported |
@@ -372,7 +374,8 @@ Usage rows carry `coordinator: true` for its calls. The webhook's events:
 teamId, month }` (`YYYY-MM`), `memory.many_removed { teamId, userId, count,
 at }` when an admin takes the tenth fact out within 24 hours, and with each
 one after it, for a host that missed one (how often it tells people is its
-own matter), and
+own matter), `memory.names_judged { teamId, userId, verdict, at }` when an
+admin decided on two names, never which ones, and
 `memory.deletion_requested { teamId, userId, alone, until, approvers: [{
 userId, from, declines }] }`, `approvers` the other admins, from when each can
 approve it (null: at once) and whether they can decline it already; a `loop` question is
@@ -477,6 +480,11 @@ another team's) is `404`.
 - **People** read every fact and document. What replaces a fact, comes from a session with a suspected
   injection or is held by the service for another reason waits for the
   space's admins.
+- **Names.** The service joins two names only once an admin says that they
+  mean the same person, company or project; until then it suggests, to the
+  admins alone. Joined, a recall as an agent finds what hangs on either
+  name, of what that agent may read anyway. No fact changes, so any admin
+  joins, keeps apart and takes back at any time, without a second one.
 - **Deleting.** Admins delete any fact; a member one that only their own
   agents saved.
 - **No proposal is made** and the server's own tables stay empty; a
@@ -733,3 +741,4 @@ space reads its whole memory, so its owner says first what may go there.
 | ME13 | The admin who takes the tenth fact out within 24 hours, marked, deleted or replaced, is announced (`memory.many_removed`) with ids and the number alone, and again with each one after. Negative: not before, not for a report or what waits for another admin | `test/server/memory-service.test.ts` |
 | ME14 | An admin's request to delete a fact is announced (`memory.deletion_requested`), once however often it is sent, and another admin answers it; until then only admins read the fact. Negative: a member's request or answer 403; nobody approves their own; an admin of less than 7 days, a promoted member too, neither approves nor declines but takes their own request back; what such an admin asks for, or somebody who is none any more, nobody approves, whether there was one admin before or several and within the 20 or beyond, but it is declined at once; an answer counts only for the request it was checked for; a member's list leaves the fact out, one of their own agents' too | `test/server/memory-service.test.ts` |
 | ME15 | Where nobody else stands as an admin in the space the service is told so, and the hourly pass has it delete what is due, saying who the only admin is by then. Negative: once there is another, or somebody else is the only one, nothing is carried out without a yes; a service that cannot be reached is asked once, costs one line and holds up no run; a team it refuses, or fails for, holds up no other team; it is asked again with the next pass | `test/server/memory-service.test.ts` |
+| ME16 | Admins read which names were joined or kept apart and which may mean the same, and decide on two of them, named by their user id; members read which are joined; what was decided is announced (`memory.names_judged`) with the person's id and the word alone. Negative: a member's decision 403, an outsider 404, a malformed one 400, nothing asked of the service; a member reads neither what is suggested or kept apart nor a name that only a fact somebody asked to delete has; nothing is announced when nothing was decided; a service that knows no names is 503 here alone, the memory read as before; without a service no such route | `test/server/memory-service.test.ts`, `test/server/memory-api.test.ts` |

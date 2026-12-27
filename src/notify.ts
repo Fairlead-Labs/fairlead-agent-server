@@ -6,7 +6,8 @@ import type { CreditEvent } from "./credit.js";
  * a new question for a session's owners, an answered one, a run that
  * waits, a run that ended, a coordinator's loop declined or its run cap
  * reached (requirement 0005), a person who takes many facts out of the
- * memory and one who asks to delete one (requirement 0005, ME13, ME14), a team's manual hold set or lifted by an
+ * memory, one who asks to delete one and one who decides on two names
+ * (requirement 0005, ME13, ME14, ME16), a team's manual hold set or lifted by an
  * installation admin (ADR 0010, rule 6), and a team's credit at 80 % and 100 % of a pool
  * or its prepaid balance low or empty (requirement 0006). Ids and kinds only, never content: a question's
  * text and its answer are read through the API by the people who may. The
@@ -42,6 +43,8 @@ export type WorkEvent =
   | { type: "memory.many_removed"; teamId: string; userId: string; count: number; at: string }
   /** An admin asks to delete a fact (requirement 0005, ME14): another one answers by `until`, or, `alone`, it is carried out then. `approvers`: the other admins, from when each can approve it (null: at once), and whether they can decline it already. */
   | { type: "memory.deletion_requested"; teamId: string; userId: string; alone: boolean; until: string; approvers: { userId: string; from: string | null; declines: boolean }[] }
+  /** An admin said that two names of the memory mean the same or do not, or took that back (requirement 0005, ME16): never which names. */
+  | { type: "memory.names_judged"; teamId: string; userId: string; verdict: "same" | "different" | "take_back"; at: string }
   /** An installation admin set or lifted a team's manual hold (ADR 0010, rule 6): the team and that admin's directory user; a repeat is not announced, nor the host's own hold. */
   | { type: "hold.set" | "hold.lifted"; teamId: string; hold: "manual"; userId: string }
   | CreditEvent;

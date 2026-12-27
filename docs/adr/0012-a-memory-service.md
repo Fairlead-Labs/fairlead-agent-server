@@ -83,7 +83,10 @@ an agent that could never have read where it came from.
    and read what happened. Every member says that a fact is wrong, and an
    admin confirms it. A person deletes at once what only their own agents
    saved: it may be private, and it is theirs alone. Once an admin marked it
-   as wrong a member no longer does: saved anew it would count again.
+   as wrong a member no longer does: saved anew it would count again. Admins
+   also say which names mean the same: the service only suggests, since two
+   people taken for one is the mistake that nobody notices. What is
+   suggested is theirs alone to read, being a guess about people.
 9. **An outage costs a run its memory, never its work**: at a run's start
    it goes on without, and in a tool it is an error answer.
 
@@ -101,7 +104,8 @@ an agent that could never have read where it came from.
     dates the role, by a trigger, so that a product that writes roles itself
     needs to know nothing of it. The host hears of
     many facts taken out, and of a request, as ids and numbers, and tells
-    the people it concerns.
+    the people it concerns. Joining two names has no such limit: it takes
+    nothing out, changes no fact and is taken back at any time.
 
 ## Rejected
 

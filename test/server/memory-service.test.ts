@@ -15,7 +15,7 @@ import { call, HOST_TOKEN, MODEL, say } from "../support/world.js";
 
 /**
  * A memory service in place of the server's own memory (requirement 0005,
- * ME2, ME5–ME11; ADR 0012): the server wired as its entry point wires it, the
+ * ME2, ME5–ME16; ADR 0012): the server wired as its entry point wires it, the
  * service a real MCP endpoint over loopback HTTP whose answers a test sets.
  */
 
@@ -55,6 +55,8 @@ const DEFAULTS: Answers = {
   list_facts: () => ({ facts: [] }),
   list_documents: () => ({ documents: [] }),
   history: () => ({ events: [] }),
+  list_names: () => ({ same: [], apart: [], suggested: [] }),
+  judge_names: () => ({ outcome: "done" }),
   judge_fact: () => ({ outcome: "done" }),
   delete_fact: () => ({ outcome: "deleted" }),
   settle_deletion: () => ({ outcome: "done" }),
@@ -1309,6 +1311,86 @@ describe("facts that are wrong (requirement 0005, ME12 to ME15)", () => {
     expect(passed).toContainEqual({ args: { only: one.admin.id }, team: one.teamId, agent: undefined });
     expect(passed).toContainEqual({ args: { only: null }, team: two.teamId, agent: undefined });
     expect(logs, "one line, however many teams").toEqual([expect.stringContaining("MemoryServiceRefused")]);
+  });
+});
+
+describe("names that mean the same (requirement 0005, ME16)", () => {
+  const [KATHI, FULL, ADDRESS, SECRET] = ["Kathi Vogt", "Katharina Vogt", "k.vogt@acme.example", `Hidden ${CANARY}`];
+  const said = (names: string[], text = "Pays by transfer", more: object = {}) => ({
+    id: randomUUID(), kind: "fact", state: "current", until: null, reason: null, replaces: null, replacedBy: null, decision: null, decidedBy: null, wrongBy: null, reported: null, deletion: null, createdAt: "2026-11-20T09:00:00.000Z", endedAt: null,
+    statements: [{ id: randomUUID(), text, about: names, sources: [], origin: "s-1", agent: "a-1", learnedAt: "2026-11-20T09:00:00.000Z" }],
+    ...more,
+  });
+  const asking = { deletion: { by: randomUUID(), at: "2026-11-21T08:00:00.000Z", until: "2026-12-05T08:00:00.000Z", alone: false } };
+  const joined = (...names: string[]) => ({ names: names.map((name) => ({ name, by: "u-1", at: "2026-11-20T09:00:00.000Z" })) });
+  const word = (more: object = {}) => ({ names: [FULL, KATHI], verdict: "same", ...more });
+
+  it("ME16: admins read what was decided and what is suggested; a member reads which names are joined", async () => {
+    const t = await team();
+    const names = { same: [joined(FULL, KATHI)], apart: [{ names: ["ACME GmbH", "ACME AG"], by: "u-1", at: "2026-11-20T09:00:00.000Z" }], suggested: [{ names: [FULL, "K. Vogt"], why: "initials" }] };
+    answers["list_names"] = () => names;
+    answers["list_facts"] = () => ({ facts: [said([FULL]), said([KATHI])] });
+    const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory/names`);
+    expect(await read(t.admin)).toEqual({ status: 200, body: { ...names, mayDecide: true } });
+    expect(await read(t.member)).toEqual({ status: 200, body: { same: names.same, apart: [], suggested: [], mayDecide: false } });
+    expect(asked("list_names")).toEqual([{ args: {}, team: t.teamId, agent: undefined }, { args: {}, team: t.teamId, agent: undefined }]);
+  });
+
+  it("negative (ME16): a member reads no name that only a fact somebody asked to delete has, and nobody outside the team reads any", async () => {
+    const t = await team();
+    answers["list_names"] = () => ({ same: [joined(FULL, SECRET, KATHI, ADDRESS), joined("ACME", SECRET)], apart: [], suggested: [] });
+    // Spelled another way in the fact they may read, and an address its text holds: both are theirs to read already.
+    answers["list_facts"] = () => ({ facts: [said(["katharina  VOGT", KATHI, "ACME"], "Write to K.Vogt@acme.example"), said([SECRET], "A password", asking)] });
+    const read = (who: Person) => request(who, "GET", `/teams/${t.teamId}/memory/names`);
+    expect((await read(t.member)).body.same).toEqual([joined(FULL, KATHI, ADDRESS)]);
+    expect((await read(t.admin)).body.same).toHaveLength(2);
+    // Part of another word is no name they have read.
+    answers["list_names"] = () => ({ same: [joined("ACM", KATHI)], apart: [], suggested: [] });
+    expect((await read(t.member)).body.same).toEqual([]);
+    expect(await read(t.outsider)).toEqual({ status: 404, body: { error: "Team not found" } });
+  });
+
+  it("ME16: an admin joins two names, keeps them apart or takes that back, named by their id, and it is announced without the names", async () => {
+    const t = await team();
+    const path = `/teams/${t.teamId}/memory/names/decision`;
+    for (const verdict of ["same", "different", "take_back"]) expect(await request(t.admin, "POST", path, word({ verdict }))).toEqual({ status: 200, body: { outcome: "done" } });
+    expect(asked("judge_names")).toEqual(["same", "different", "take_back"].map((verdict) => ({ args: { names: [FULL, KATHI], verdict, by: t.admin.id }, team: t.teamId, agent: undefined })));
+    expect(events).toEqual(["same", "different", "take_back"].map((verdict) => ({ type: "memory.names_judged", teamId: t.teamId, userId: t.admin.id, verdict, at: at.toISOString() })));
+    events.splice(0);
+    // Nothing was decided: the person reads why, nobody else hears of it.
+    for (const answer of [{ outcome: "stale" }, { outcome: "apart", names: [FULL, "Katharina Voigt"] }]) {
+      answers["judge_names"] = () => answer;
+      expect(await request(t.admin, "POST", path, word())).toEqual({ status: 200, body: answer });
+    }
+    expect(events).toEqual([]);
+  });
+
+  it("negative (ME16): a member's decision 403, an outsider's 404, a malformed one 400, all without the service", async () => {
+    const t = await team();
+    const path = `/teams/${t.teamId}/memory/names/decision`;
+    expect(await request(t.member, "POST", path, word())).toEqual({ status: 403, body: { error: "Team admin required" } });
+    expect((await request(t.outsider, "POST", path, word())).status).toBe(404);
+    expect((await request(HOST_TOKEN, "POST", path, word())).status).toBe(401);
+    for (const bad of [{}, word({ verdict: "merge" }), word({ verdict: undefined }), word({ names: undefined }), word({ names: [FULL] }), word({ names: [FULL, KATHI, "K"] }), word({ names: [FULL, FULL] }), word({ names: [FULL, ""] }), word({ names: [FULL, 1] }), word({ names: [FULL, "x".repeat(2_001)] }), word({ by: "someone" })])
+      expect((await request(t.admin, "POST", path, bad)).status, JSON.stringify(bad).slice(0, 80)).toBe(400);
+    expect(service.requests).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it("negative (ME16): a service that does not know names, or answers something else, is 503 here, and the memory is read as before", async () => {
+    const t = await team();
+    const [read, decide] = [() => request(t.admin, "GET", `/teams/${t.teamId}/memory/names`), () => request(t.admin, "POST", `/teams/${t.teamId}/memory/names/decision`, word())];
+    const gone = { status: 503, body: { error: "Memory unavailable" } };
+    for (const answer of [`no such tool, ${CANARY}`, FAULT, {}, { same: [{ names: [CANARY] }], apart: [], suggested: [] }, { same: [], apart: [{ names: [CANARY], by: "u-1", at: "x" }], suggested: [] }, { same: [], apart: [], suggested: [{ names: [CANARY, "x"] }] }]) {
+      answers["list_names"] = () => answer;
+      expect(await read()).toEqual(gone);
+    }
+    for (const answer of [`refused, ${CANARY}`, {}, { outcome: "merged" }, { outcome: "apart" }, { outcome: "apart", names: [CANARY] }]) {
+      answers["judge_names"] = () => answer;
+      expect(await decide()).toEqual(gone);
+    }
+    expect(events).toEqual([]);
+    expect((await request(t.admin, "GET", `/teams/${t.teamId}/memory`)).status).toBe(200);
   });
 });
 

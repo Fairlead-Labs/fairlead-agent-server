@@ -21,6 +21,9 @@ export type MemoryDecision = (typeof DECISIONS)[number];
 /** A person's word on a fact that counts, or on one marked as wrong: `report` is anyone's, the others an admin's. */
 export const VERDICTS = ["report", "wrong", "keep", "take_back"] as const;
 export type MemoryVerdict = (typeof VERDICTS)[number];
+/** An admin's word on two names: they mean the same, they do not, or neither is said any more. */
+export const NAME_VERDICTS = ["same", "different", "take_back"] as const;
+export type NameVerdict = (typeof NAME_VERDICTS)[number];
 const STATES = ["current", "held", "replaced", "rejected", "wrong"] as const;
 /** Why a fact waits for a person; `decided`: a person replaced or rejected it before. */
 const REASONS = ["replaces", "injection", "payment", "access", "deleted", "decided"] as const;
@@ -109,6 +112,14 @@ export interface MemoryEvent {
   sources: Source[];
   origin: string | null;
 }
+/** What people decided on the names of the facts, and which more may mean the same (ME16). */
+export interface MemoryNames {
+  /** The names of each person, company or project that has several, with who joined each. */
+  same: { names: { name: string; by: string; at: string }[] }[];
+  apart: { names: [string, string]; by: string; at: string }[];
+  /** The surest first, the full name before its short form; `why` is the service's word for the likeness. */
+  suggested: { names: [string, string]; why: string }[];
+}
 /** The question whether a statement is known, for a model, and the facts it names. */
 export interface StatementCheck {
   question: { system: string; text: string };
@@ -146,6 +157,7 @@ const orNull = (check: Check): Check => (value) => value === null || check(value
 const oneOf = (words: readonly string[]): Check => (value) => words.includes(value as string);
 const each = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
 const shape = (fields: Record<string, Check>): Check => (value) => typeof value === "object" && value !== null && Object.entries(fields).every(([key, check]) => check((value as Record<string, unknown>)[key]));
+const pair: Check = (value) => each(text)(value) && (value as unknown[]).length === 2;
 const hostSource: Check = (value) => hostSourcesOf([value]) !== null;
 const source: Check = (value) => hostSource(value) || shape({ connection: text, agent: text })(value);
 
@@ -167,6 +179,12 @@ const DOCUMENTS = shape({ documents: each(shape({ collection: text, source: host
 const EVENTS = shape({
   events: each(shape({ seq: number, at: text, action: oneOf(ACTIONS), agent: orNull(text), person: orNull(text), fact: text, other: orNull(text), kind: oneOf(FACT_KINDS), reason: orNull(oneOf(REASONS)), sources: each(source), origin: orNull(text) })),
 });
+const NAMES = shape({
+  same: each(shape({ names: each(shape({ name: text, by: text, at: text })) })),
+  apart: each(shape({ names: pair, by: text, at: text })),
+  suggested: each(shape({ names: pair, why: text })),
+});
+const JUDGED: Check = (value) => shape({ outcome: oneOf(["done", "stale"]) })(value) || shape({ outcome: oneOf(["apart"]), names: pair })(value);
 
 // ---- the client
 
@@ -233,6 +251,10 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. */
     judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
+    /** The names of the team's facts, for people: whose facts a name is in is the server's to look at. */
+    names: (teamId: string) => call<MemoryNames>("list_names", {}, NAMES, teamId),
+    /** An admin's word on two names; `take_back` takes the second of two joined ones out again. `apart`: joining them would join the two it answers, which a person kept apart; `stale`: no fact has one of them, or there is nothing to take back. */
+    judgeNames: (teamId: string, what: { names: [string, string]; verdict: NameVerdict; by: string }) => call<{ outcome: "done" | "stale" } | { outcome: "apart"; names: [string, string] }>("judge_names", what, JUDGED, teamId),
     /** An admin deletes a fact: at once, or asked for until another admin approves, or, `alone`, until it is due; `repeated`: asked for before. */
     remove: (teamId: string, what: { fact: string; statements: string[]; by: string; alone: boolean }) =>
       call<{ outcome: "deleted" | "requested" | "waits" | "stale"; until?: string; waits?: boolean; repeated?: boolean; counted?: number }>(
