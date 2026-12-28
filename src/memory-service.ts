@@ -24,6 +24,9 @@ export type MemoryVerdict = (typeof VERDICTS)[number];
 /** An admin's word on two names: they mean the same, they do not, or neither is said any more. */
 export const NAME_VERDICTS = ["same", "different", "take_back"] as const;
 export type NameVerdict = (typeof NAME_VERDICTS)[number];
+/** How two names stood in what the admin saw: neither, joined, or kept apart. */
+export const NAMES_STAND = ["none", "same", "apart"] as const;
+export type NamesStand = (typeof NAMES_STAND)[number];
 const STATES = ["current", "held", "replaced", "rejected", "wrong"] as const;
 /** Why a fact waits for a person; `decided`: a person replaced or rejected it before. */
 const REASONS = ["replaces", "injection", "payment", "access", "deleted", "decided"] as const;
@@ -119,7 +122,11 @@ export interface MemoryNames {
   apart: { names: [string, string]; by: string; at: string }[];
   /** The surest first, the full name before its short form; `why` is the service's word for the likeness. */
   suggested: { names: [string, string]; why: string }[];
+  /** What was decided can't be read, so the rest is empty and nothing can be decided. */
+  unreadable?: true;
 }
+/** What came of an admin's word on two names. */
+export type NamesJudged = { outcome: "done" | "stale" | "full" | "unreadable" } | { outcome: "apart"; names: [string, string] };
 /** The question whether a statement is known, for a model, and the facts it names. */
 export interface StatementCheck {
   question: { system: string; text: string };
@@ -183,8 +190,9 @@ const NAMES = shape({
   same: each(shape({ names: each(shape({ name: text, by: text, at: text })) })),
   apart: each(shape({ names: pair, by: text, at: text })),
   suggested: each(shape({ names: pair, why: text })),
+  unreadable: absentOr((value) => value === true),
 });
-const JUDGED: Check = (value) => shape({ outcome: oneOf(["done", "stale"]) })(value) || shape({ outcome: oneOf(["apart"]), names: pair })(value);
+const JUDGED: Check = (value) => shape({ outcome: oneOf(["done", "stale", "full", "unreadable"]) })(value) || shape({ outcome: oneOf(["apart"]), names: pair })(value);
 
 // ---- the client
 
@@ -253,8 +261,8 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
     /** The names of the team's facts, for people: whose facts a name is in is the server's to look at. */
     names: (teamId: string) => call<MemoryNames>("list_names", {}, NAMES, teamId),
-    /** An admin's word on two names; `take_back` takes the second of two joined ones out again. `apart`: joining them would join the two it answers, which a person kept apart; `stale`: no fact has one of them, or there is nothing to take back. */
-    judgeNames: (teamId: string, what: { names: [string, string]; verdict: NameVerdict; by: string }) => call<{ outcome: "done" | "stale" } | { outcome: "apart"; names: [string, string] }>("judge_names", what, JUDGED, teamId),
+    /** An admin's word on two names; `take_back` takes the second of two joined ones out again. `apart`: joining them would join the two it answers, which a person kept apart; `stale`: no fact has one of them, there is nothing to take back, or they do not stand as `shown` any more; `full`: the team decided on as many as it can; `unreadable`: what was decided can't be read. */
+    judgeNames: (teamId: string, what: { names: [string, string]; verdict: NameVerdict; by: string; shown?: NamesStand }) => call<NamesJudged>("judge_names", what, JUDGED, teamId),
     /** An admin deletes a fact: at once, or asked for until another admin approves, or, `alone`, until it is due; `repeated`: asked for before. */
     remove: (teamId: string, what: { fact: string; statements: string[]; by: string; alone: boolean }) =>
       call<{ outcome: "deleted" | "requested" | "waits" | "stale"; until?: string; waits?: boolean; repeated?: boolean; counted?: number }>(

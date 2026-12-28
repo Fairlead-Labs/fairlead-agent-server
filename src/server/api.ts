@@ -12,7 +12,7 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { ENTRY_TEXT_MAX, hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
-import { DECISIONS, isDay, MemoryServiceError, NAME_VERDICTS, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict, type NameVerdict } from "../memory-service.js";
+import { DECISIONS, isDay, MemoryServiceError, NAME_VERDICTS, NAMES_STAND, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict, type NamesStand, type NameVerdict } from "../memory-service.js";
 import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
@@ -1433,13 +1433,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json({ events: await admin.service.history(teamOf(c), before === undefined ? undefined : Number(before)) });
   });
 
+  /** An address in a text, as the service finds one. */
+  const ADDRESS = /[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu;
   /** Whether a member reads a name anyway: one of these facts is about it, or, an address, says it. As the service compares names, case and spacing aside. */
   const readsName = (facts: readonly MemoryFact[]) => {
     const plain = (value: string) => value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
     const statements = facts.flatMap((fact) => fact.statements);
-    const names = new Set(statements.flatMap((statement) => statement.about.map(plain)));
-    const texts = statements.map((statement) => plain(statement.text));
-    return (name: string) => names.has(plain(name)) || (name.includes("@") && texts.some((said) => said.includes(plain(name))));
+    const names = new Set(statements.flatMap((statement) => [...statement.about.map(plain), ...(plain(statement.text).match(ADDRESS) ?? [])]));
+    return (name: string) => names.has(plain(name));
   };
 
   // ME16: which names mean the same is the admins' to say, so they alone read what is suggested; a member which are joined.
@@ -1447,21 +1448,21 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     if (role === "admin") return c.json({ ...(await deps.memoryService.names(teamOf(c))), mayDecide: true });
-    const [{ same }, { facts }] = await Promise.all([deps.memoryService.names(teamOf(c)), deps.memoryService.list(teamOf(c))]);
+    const [{ same, unreadable }, { facts }] = await Promise.all([deps.memoryService.names(teamOf(c)), deps.memoryService.list(teamOf(c))]);
     // Not from a fact somebody asked to delete, which a member does not read (ME14).
     const reads = readsName(facts.filter((fact) => fact.deletion === null));
     const joined = same.map(({ names }) => ({ names: names.filter(({ name }) => reads(name)) })).filter(({ names }) => names.length > 1);
-    return c.json({ same: joined, apart: [], suggested: [], mayDecide: false });
+    return c.json({ same: joined, apart: [], suggested: [], ...(unreadable ? { unreadable } : {}), mayDecide: false });
   });
 
   app.post("/teams/:teamId/memory/names/decision", async (c) => {
     const admin = await adminService(c);
     if ("response" in admin) return admin.response;
     const given = await body(c);
-    const { names, verdict } = given;
-    check(only(given, ["names", "verdict"]) && NAME_VERDICTS.includes(verdict as NameVerdict));
+    const { names, verdict, shown } = given;
+    check(only(given, ["names", "verdict", "shown"]) && NAME_VERDICTS.includes(verdict as NameVerdict) && (shown === undefined || NAMES_STAND.includes(shown as NamesStand)));
     check(Array.isArray(names) && names.length === 2 && names[0] !== names[1] && names.every((name) => typeof name === "string" && name.length >= 1 && name.length <= ENTRY_TEXT_MAX));
-    const answer = await admin.service.judgeNames(teamOf(c), { names: names as [string, string], verdict: verdict as NameVerdict, by: me(c) });
+    const answer = await admin.service.judgeNames(teamOf(c), { names: names as [string, string], verdict: verdict as NameVerdict, by: me(c), ...(shown === undefined ? {} : { shown: shown as NamesStand }) });
     // The service keeps who decided what stands; what was taken back is only told here.
     if (answer.outcome === "done") notifier.notify({ type: "memory.names_judged", teamId: teamOf(c), userId: me(c), verdict: verdict as NameVerdict, at: now().toISOString() });
     return c.json(answer);

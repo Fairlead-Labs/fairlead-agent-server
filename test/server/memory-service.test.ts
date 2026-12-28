@@ -1336,6 +1336,11 @@ describe("names that mean the same (requirement 0005, ME16)", () => {
     expect(await read(t.admin)).toEqual({ status: 200, body: { ...names, mayDecide: true } });
     expect(await read(t.member)).toEqual({ status: 200, body: { same: names.same, apart: [], suggested: [], mayDecide: false } });
     expect(asked("list_names")).toEqual([{ args: {}, team: t.teamId, agent: undefined }, { args: {}, team: t.teamId, agent: undefined }]);
+    // What was decided is there and can't be read: both are told, since names that were one are not any more.
+    const none = { same: [], apart: [], suggested: [], unreadable: true };
+    answers["list_names"] = () => none;
+    expect((await read(t.admin)).body).toEqual({ ...none, mayDecide: true });
+    expect((await read(t.member)).body).toEqual({ ...none, mayDecide: false });
   });
 
   it("negative (ME16): a member reads no name that only a fact somebody asked to delete has, and nobody outside the team reads any", async () => {
@@ -1349,6 +1354,9 @@ describe("names that mean the same (requirement 0005, ME16)", () => {
     // Part of another word is no name they have read.
     answers["list_names"] = () => ({ same: [joined("ACM", KATHI)], apart: [], suggested: [] });
     expect((await read(t.member)).body.same).toEqual([]);
+    // Nor is part of another address.
+    answers["list_names"] = () => ({ same: [joined("vogt@acme.example", "k.vogt@acme.example.com", "k.vogt@acme.exam", ADDRESS, KATHI)], apart: [], suggested: [] });
+    expect((await read(t.member)).body.same).toEqual([joined(ADDRESS, KATHI)]);
     expect(await read(t.outsider)).toEqual({ status: 404, body: { error: "Team not found" } });
   });
 
@@ -1359,8 +1367,14 @@ describe("names that mean the same (requirement 0005, ME16)", () => {
     expect(asked("judge_names")).toEqual(["same", "different", "take_back"].map((verdict) => ({ args: { names: [FULL, KATHI], verdict, by: t.admin.id }, team: t.teamId, agent: undefined })));
     expect(events).toEqual(["same", "different", "take_back"].map((verdict) => ({ type: "memory.names_judged", teamId: t.teamId, userId: t.admin.id, verdict, at: at.toISOString() })));
     events.splice(0);
+    // How the two stood in what the person saw goes with it.
+    for (const shown of ["none", "same", "apart"]) {
+      expect((await request(t.admin, "POST", path, word({ shown }))).body).toEqual({ outcome: "done" });
+      expect(asked("judge_names").at(-1)!.args).toEqual({ names: [FULL, KATHI], verdict: "same", by: t.admin.id, shown });
+    }
+    events.splice(0);
     // Nothing was decided: the person reads why, nobody else hears of it.
-    for (const answer of [{ outcome: "stale" }, { outcome: "apart", names: [FULL, "Katharina Voigt"] }]) {
+    for (const answer of [{ outcome: "stale" }, { outcome: "full" }, { outcome: "unreadable" }, { outcome: "apart", names: [FULL, "Katharina Voigt"] }]) {
       answers["judge_names"] = () => answer;
       expect(await request(t.admin, "POST", path, word())).toEqual({ status: 200, body: answer });
     }
@@ -1373,7 +1387,7 @@ describe("names that mean the same (requirement 0005, ME16)", () => {
     expect(await request(t.member, "POST", path, word())).toEqual({ status: 403, body: { error: "Team admin required" } });
     expect((await request(t.outsider, "POST", path, word())).status).toBe(404);
     expect((await request(HOST_TOKEN, "POST", path, word())).status).toBe(401);
-    for (const bad of [{}, word({ verdict: "merge" }), word({ verdict: undefined }), word({ names: undefined }), word({ names: [FULL] }), word({ names: [FULL, KATHI, "K"] }), word({ names: [FULL, FULL] }), word({ names: [FULL, ""] }), word({ names: [FULL, 1] }), word({ names: [FULL, "x".repeat(2_001)] }), word({ by: "someone" })])
+    for (const bad of [{}, word({ verdict: "merge" }), word({ verdict: undefined }), word({ names: undefined }), word({ names: [FULL] }), word({ names: [FULL, KATHI, "K"] }), word({ names: [FULL, FULL] }), word({ names: [FULL, ""] }), word({ names: [FULL, 1] }), word({ names: [FULL, "x".repeat(2_001)] }), word({ by: "someone" }), word({ shown: "different" }), word({ shown: null }), word({ shown: ["same"] })])
       expect((await request(t.admin, "POST", path, bad)).status, JSON.stringify(bad).slice(0, 80)).toBe(400);
     expect(service.requests).toEqual([]);
     expect(events).toEqual([]);
@@ -1383,7 +1397,7 @@ describe("names that mean the same (requirement 0005, ME16)", () => {
     const t = await team();
     const [read, decide] = [() => request(t.admin, "GET", `/teams/${t.teamId}/memory/names`), () => request(t.admin, "POST", `/teams/${t.teamId}/memory/names/decision`, word())];
     const gone = { status: 503, body: { error: "Memory unavailable" } };
-    for (const answer of [`no such tool, ${CANARY}`, FAULT, {}, { same: [{ names: [CANARY] }], apart: [], suggested: [] }, { same: [], apart: [{ names: [CANARY], by: "u-1", at: "x" }], suggested: [] }, { same: [], apart: [], suggested: [{ names: [CANARY, "x"] }] }]) {
+    for (const answer of [`no such tool, ${CANARY}`, FAULT, {}, { same: [{ names: [CANARY] }], apart: [], suggested: [] }, { same: [], apart: [{ names: [CANARY], by: "u-1", at: "x" }], suggested: [] }, { same: [], apart: [], suggested: [{ names: [CANARY, "x"] }] }, { same: [], apart: [], suggested: [], unreadable: CANARY }]) {
       answers["list_names"] = () => answer;
       expect(await read()).toEqual(gone);
     }
