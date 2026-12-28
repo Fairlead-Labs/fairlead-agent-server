@@ -191,7 +191,9 @@ describe("recall from a memory service (requirement 0005, ME5)", () => {
         { id: "f-2", text: "ACME pays monthly", note: expect.stringContaining("contradicts") },
         { name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', opening: "Payment is due" },
       ]);
-      expect(text).toMatch(/only a pointer.*read the original with your file tools/);
+      // Not every one is a file: it may be a mail, a task or an event.
+      expect(text).toMatch(/only a pointer.*read the original with your tool for it/);
+      expect(text).not.toContain("file tools");
     }
     expect((await steps(t.teamId, sessionId)).filter((s) => s.tool === RECALL)).toEqual(Array.from({ length: 2 }, () => ({ kind: "tool", tool: RECALL, sources: [read, { connection, agent: t.clerk }, file] })));
 
