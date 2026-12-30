@@ -901,6 +901,41 @@ const SUBJECTS = [
   `ALTER TABLE questions ADD CONSTRAINT questions_kind_check CHECK (kind IN ('agent', 'runner', 'loop', 'subject'))`,
 ];
 
+/**
+ * When the server next has work (ADR 0006 §5; requirement 0002, *Asleep
+ * between work*): one row for the installation, `due_at`, for a host whose
+ * platform stops a server nobody calls. The earliest of: a run working (its
+ * slice's start: due all the while, and if its process is gone until the
+ * scheduler takes it back), a queued run's turn, a parked hand-over's end, and
+ * six hours after the last hourly pass (at once without one). A queued run
+ * only a call to this server or the next pass lets go on is not due: its team
+ * held, its agent paused, removed or without its owner, or waiting on credit.
+ * Nor is a wait on a person. `hourly_pass` is the installation's one row,
+ * without a team.
+ */
+const NEXT_WORK = [
+  `CREATE TABLE hourly_pass (
+        one boolean PRIMARY KEY DEFAULT true CHECK (one),
+        at  timestamptz NOT NULL
+      )`,
+  // Across teams: `runs_queue` starts with the team.
+  `CREATE INDEX runs_due ON runs (queued_at) WHERE state IN ('queued', 'working')`,
+  `CREATE VIEW host_next_work AS
+        SELECT LEAST(
+          (SELECT min(CASE r.state WHEN 'working' THEN r.slice_started_at ELSE r.queued_at END)
+             FROM runs r JOIN agents a ON a.team_id = r.team_id AND a.id = r.agent_id JOIN directory.agents d ON d.id = a.id
+            WHERE r.state IN ('queued', 'working')
+              AND (r.state = 'working'
+                   OR (r.waiting_on->>'kind' IS DISTINCT FROM 'credit'
+                       AND NOT a.paused
+                       AND d.removed_at IS NULL
+                       AND (d.owner_user_id IS NULL OR EXISTS (SELECT 1 FROM directory.members m WHERE m.team_id = d.team_id AND m.user_id = d.owner_user_id))
+                       AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = r.team_id)))),
+          (SELECT min(parked_until) FROM hand_overs WHERE parked_agent_id IS NOT NULL),
+          COALESCE((SELECT at + interval '6 hours' FROM hourly_pass), now())
+        ) AS due_at`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -928,6 +963,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0024-moved-teams-profiles", statements: MOVED_TEAMS },
   { name: "0025-memory-notes", statements: NOTES },
   { name: "0026-session-subjects", statements: SUBJECTS },
+  { name: "0027-host-next-work", statements: NEXT_WORK },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

@@ -164,7 +164,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 ## A host on the same database
 
-A host sharing the database reads three views in `agent_server`, and
+A host sharing the database reads four views in `agent_server`, and
 nothing else of the schema ([ADR 0006](adr/0006-the-host.md) §5). Grant its role
 `USAGE` on the schema and `SELECT` on the views it needs, and on
 `directory.agents` `SELECT` and nothing else: this server alone writes the
@@ -177,6 +177,7 @@ well.
 | `host_runs` | `id`, `team_id`, `agent_id`, `state`, `slice_ends_at` (null while the run holds no slice), `step_id` (its latest step, the one a call in progress names), `session_id`, `session_origin` (the session's origin, which a host may store with what the run creates); a coordinator's runs are not listed |
 | `host_agents` | `id`, `team_id`, `coordinator` (true for a space's coordinator, which a host shows nowhere): the agents this server runs. An agent's name, description, owner and removal are in `directory.agents` |
 | `host_credit` | `team_id`, `monthly_micros` (the budget the host set, null for none; never an installation admin's override), `low_micros`, `grant_max_micros`, `prepaid_micros` (the prepaid balance, 0 without credit), `host_held`, `manual_held`: a row per team with credit or a hold, none for a team with neither (no budget, nothing prepaid, not held). A host compares it before it pushes a team's credit or hold, so it calls only for a change, and reads the prepaid balance there ([requirement 0006](requirements/0006-instance-models-and-credit.md), *The host's view*) |
+| `host_next_work` | `due_at`: one row, when the server next has work. Where the platform stops a server nobody calls, the host calls `GET /health` every minute or so while `due_at` is past, so that no run is cut off and nothing due is left lying ([requirement 0002](requirements/0002-hosting-and-keys.md), *Asleep between work*). Unneeded where the server always runs |
 
 A host that boots the server in its own tests imports `createServer` from
 the package export `./server`: the API and the runner wired as the entry

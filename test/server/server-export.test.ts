@@ -84,6 +84,8 @@ describe("the ./server export (requirement 0002)", () => {
     anthropic.script(say("Booked."), say("Invoice 7 booked."));
     await Promise.all(await server.scheduler.tick());
     expect((await call("GET", `/teams/${teamId}/sessions/${sessionId}`, undefined, token)).body).toMatchObject({ result: "Booked.", runs: [{ state: "completed" }] });
+    // HK17: its first pass was an hourly one, kept; nothing is due before the next.
+    expect((await db.query("SELECT due_at > now() + interval '5 hours' AS later FROM host_next_work")).rows).toEqual([{ later: true }]);
 
     // Negative: the host's credential signs nobody in to the API; no token is 401.
     expect((await call("GET", `/teams/${teamId}/agents`, undefined, HOST_TOKEN)).status).toBe(401);
