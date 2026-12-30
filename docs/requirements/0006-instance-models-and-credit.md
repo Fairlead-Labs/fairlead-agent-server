@@ -138,8 +138,8 @@ Money is in micro-euros throughout; a month is the calendar month in UTC.
   failed call releases it. A charge whose reserve is already gone is still
   charged. Reserves left by a process that stopped are released when the
   run is claimed again, and a run that ended holds none: a pool's reserve
-  counts only runs that have not ended. A call of no run (a memory
-  proposal's, [requirement 0005](0005-coordinators-and-memory.md)) keeps
+  counts only runs that have not ended. A call of no run (the
+  question about a shared note, [requirement 0005](0005-coordinators-and-memory.md)) keeps
   its reserve until charged or released, an hour at most.
 - **Waiting on credit.** A run that cannot reserve makes no call: it goes
   back to `queued` from its checkpoint, waiting on `credit` (the pool

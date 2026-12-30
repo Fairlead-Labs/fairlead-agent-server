@@ -8,8 +8,8 @@ import type { Work } from "./work.js";
  * sign-in service at `POST /users/deleted`: the user's directory row is
  * marked (`deleted_at`, kept from the first time; the email cleared), then
  * their personal agents in teams are removed (their open sessions closed,
- * their credentials and unshared notes deleted), and they leave every session's, agent's and
- * memory proposal's owners. A team's own records stay, a team they were
+ * their credentials and unshared notes deleted), and they leave every session's and agent's
+ * owners. A team's own records stay, a team they were
  * alone in too: a team is removed as a team, never by an account deletion.
  *
  * Every step is safe to repeat, so a failure part-way is finished by the
@@ -83,6 +83,7 @@ export function createAccountDeletion({
           `UPDATE sessions SET owner_user_ids = array_remove(owner_user_ids, $2), updated_at = $3, version = version + 1 WHERE team_id = $1 AND $2 = ANY (owner_user_ids)`,
           [teamId, userId, stamp],
         );
+        // An earlier version's, read by nothing any more.
         await tx.query(`UPDATE memory_proposals SET owner_user_ids = array_remove(owner_user_ids, $2) WHERE team_id = $1 AND $2 = ANY (owner_user_ids)`, [teamId, userId]);
         await tx.query(
           `UPDATE agents SET default_owner_user_ids = array_remove(default_owner_user_ids, $2), updated_at = $3, version = version + 1 WHERE team_id = $1 AND $2 = ANY (default_owner_user_ids)`,

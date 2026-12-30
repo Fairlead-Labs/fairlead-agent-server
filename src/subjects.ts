@@ -1,5 +1,5 @@
 import type { TeamSealer } from "./keys.js";
-import { askHost, SOURCE_CHECK_BATCH, type HostPort } from "./memory.js";
+import { askHost, SOURCE_CHECK_BATCH, type HostPort } from "./sources.js";
 import type { Question, SettledNames, TeamRunStore } from "./store.js";
 
 /**

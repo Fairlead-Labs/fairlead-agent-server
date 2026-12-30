@@ -1,10 +1,10 @@
-# ADR 0012: A memory service in place of the server's own memory
+# ADR 0012: A memory service keeps a space's memory
 
-- Status: **proposed**.
-- Amends: [ADR 0005](0005-coordinators-summaries-memory.md) §8 and §9 (who
-  writes a space's memory, and what may stand in its place),
-  [ADR 0001](0001-architecture.md) §1 (the server's own tools).
-- With: [ADR 0006](0006-the-host.md) (the host's source check).
+- Status: **accepted**.
+- With: [ADR 0005](0005-coordinators-summaries-memory.md) §8–10 (one memory
+  per space, read by what its sources allow),
+  [ADR 0001](0001-architecture.md) §1 (the server's own tools),
+  [ADR 0006](0006-the-host.md) (the host's source check).
 - Amended by: [ADR 0013](0013-whom-the-memory-is-about.md) (whom a
   statement and a recall are about, and that a statement names nobody
   else).
@@ -13,11 +13,10 @@
 
 ## Context
 
-The server's own memory finds an entry by the words it shares with the
-query, and grows only as fast as people confirm proposals. A memory that
-finds by meaning too, follows links between facts, points to a team's
-documents and tells a new fact from a known one needs models, indexes and
-a store of its own. That is a service, not a part of a container that
+Agents should not learn the same thing twice. A memory that finds by
+meaning, follows links between facts, points to a team's documents, tells
+a new fact from a known one and one person from another of the same name
+needs models, indexes and a store of its own. That is a service, not a part of a container that
 runs agents.
 
 Agents that save by themselves bring back the risk
@@ -29,9 +28,7 @@ an agent that could never have read where it came from.
 
 1. **One memory service for the whole installation**, chosen by
    configuration (`MEMORY_URL`) and reached over MCP. Every space's memory
-   is then there; the server's own tables stay empty and nothing is
-   proposed at a session's end. Without it the server keeps its own memory
-   as [ADR 0005](0005-coordinators-summaries-memory.md) describes. The
+   is there. Without it there is none: no tool, no recall and no route. The
    server signs in with its own credential and names the team and the
    agent in each call; the service trusts it for both.
 2. **Agents save themselves**, with the tool `remember`: one statement per
@@ -143,8 +140,13 @@ an agent that could never have read where it came from.
   nobody but admins.
 - **Comparing a statement only with what its agent may read:** what it
   contradicts would stay beside it, both current, and nobody told.
-- **Both memories at once:** a fact would have two places to be corrected
-  and deleted in.
+- **A memory of the server's own for an installation without a service:**
+  it would find by shared words alone, and could tell neither what
+  contradicts a fact nor which of two people of one name it is about, so
+  it would mix them up. A person confirming each entry does not help: they
+  see the name, not whom it stands for. No memory is safer than that one.
+- **Both at once:** a fact would have two places to be corrected and
+  deleted in.
 
 ## Consequences
 
@@ -164,6 +166,7 @@ an agent that could never have read where it came from.
   read, not the mark: a statement saved from it is not suspicious by it.
 - A team's retention does not reach what the service keeps: facts stay
   until they are deleted, or the team is.
-- Entries of the server's own memory are not carried over when a service
-  is configured. They stay in its tables, unread, until the team is
-  deleted.
+- An installation that wants a memory runs one more service.
+- Entries that earlier versions of this server kept in its own tables are
+  not carried over: they name people by name alone. They stay there,
+  unread, until the team is deleted.

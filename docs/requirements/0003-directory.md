@@ -121,9 +121,9 @@ product-specific: no profile, credential, kind or "where it runs".
   listed nowhere. An hour's pass deletes a row removed longer ago than
   the team's retention (*Retention*), with this server's `agents` row,
   the agent's sessions and what hangs on them (runs, steps, triggers,
-  questions, session activity, hand-overs, memory proposals). Memory
-  entries, coordination records, usage and credit stay; they name the
-  agent by its id alone.
+  questions, session activity, hand-overs, settled names, a personal
+  agent's notes). Coordination records, usage and credit stay; they name
+  the agent by its id alone.
 - **Reads name their team.** The directory has no row-level security, so
   every read of agents goes through one function that names the team
   (and the owner, for a person's own), and finds nothing of another team
@@ -147,8 +147,8 @@ Only the sign-in service's own identity is admitted: a token of
   user is never signed in again.
 - Their personal agents in teams are removed (marked in the directory,
   open sessions closed as
-  `agent-removed`, credentials deleted); the organization's profiles stay; they leave every session's owners, every memory proposal's
-  owners and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
+  `agent-removed`, credentials deleted); the organization's profiles stay; they leave every session's owners
+  and every agent's default owners. What they did in team sessions stays as facts (requirement 0004,
   *Who acted*), naming a deleted user.
 - A team's own records stay, a team they were the only member of too: a
   team is removed as a team, never by an account deletion.
@@ -244,7 +244,7 @@ The reads stay.
 | DA2 | One read of a team's agents: live ones oldest first, removed ones only when asked, one by id, a person's own by owner, the team's without one. Negative: another team's id finds none of its agents, whatever agent or owner is named; an id that cannot be one finds nothing | `test/directory.test.ts`, `test/coordinator.test.ts` |
 | DA3 | One validation for every product: a name of 1 to 100 code points (trimmed), a description of at most 1,000; a team's removal takes its agents. Negative: 101 code points, an empty name, a long description, an unknown owner or team refused, by the table too | `test/directory.test.ts` |
 | DA4 | Removed agents removed before a cutoff are deleted for good, the team's only. Negative: live ones and those removed later stay | `test/directory.test.ts` |
-| DA5 | The hourly pass deletes an agent removed longer ago than the team's retention, with this server's row, its sessions, runs and steps; memory entries, coordination records and usage stay. Negative: one removed within the retention, and another team's under its own retention, stay | `test/runner.test.ts` |
+| DA5 | The hourly pass deletes an agent removed longer ago than the team's retention, with this server's row, its sessions, runs and steps; coordination records and usage stay. Negative: one removed within the retention, and another team's under its own retention, stay | `test/runner.test.ts` |
 | DA6 | A team the directory no longer has loses its agents with it, and every other row of the server's at the hourly pass, its key last. Negative: another team's rows stay | `test/runner.test.ts` |
 | D13 | Every team is a team, one with one member too: it carries no kind, and others join it like any. Negative: nothing makes a personal space (`POST /me/personal-space` 404); the directory's teams have no `kind` or `personal_user_id`; a database that had personal spaces keeps none of their records or directory rows, every team's kept (migration `0016-no-personal-spaces`) | `test/directory.test.ts`, `test/server/api.test.ts` (AS2), `test/migrations.test.ts` (DS8) |
 | HM5 | Where the host manages `directory`, members and invitations are still read. Negative: creating, renaming and removing a team, adding, changing and removing members (leaving too), invitations, join codes and joining are 403 `Managed by the host` and change nothing; where the host manages only other kinds they are people's | `test/server/host-manages.test.ts` |

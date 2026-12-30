@@ -84,9 +84,8 @@ product after a while and kept for good by the other.
    (`directory.teams.retention_days`, 30 days when none is set) is
    deleted, with this server's `agents` row, the agent's sessions and
    what hangs on them: runs, steps, triggers, questions, session
-   activity, their hand-overs and memory proposals. Memory entries,
-   coordination records and the records of usage and credit stay; they
-   name the agent by its id alone. Another product's rows under the id go
+   activity and their hand-overs. Coordination records and the records of
+   usage and credit stay; they name the agent by its id alone. Another product's rows under the id go
    by its own foreign key.
 9. **A deleted team is deleted here too.** Its agents' directory rows go
    with the team's row. Hourly, this server deletes every row it holds

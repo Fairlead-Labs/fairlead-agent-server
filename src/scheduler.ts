@@ -3,7 +3,6 @@ import type { Directory } from "./directory/index.js";
 import { agentHold, SUMMARY_LEAD_MS, type Runner } from "./runner.js";
 import { dueRuns, RUN_SLICE_MS, type Run, type RunStore } from "./store.js";
 import type { CreditStore } from "./credit.js";
-import type { Memory } from "./memory.js";
 import { MemoryServiceError } from "./memory-service.js";
 import type { Notes } from "./notes.js";
 import type { Coordination } from "./coordinator.js";
@@ -25,13 +24,9 @@ import type { Coordination } from "./coordinator.js";
  * sessions idle for 7 days close, agents removed longer ago than the
  * retention are deleted for good with their sessions and what hangs on them
  * (ADR 0009, rule 8), and the rows of a team the directory no longer has go
- * (rule 9). With a memory (requirement 0005,
- * ME1), each tick a closed session without a proposal gets its one (one
- * whose claim was interrupted or whose call failed or was not made is taken
- * up again after 10 minutes; none for a team whose retention is 0 days), at
- * most 2 at a time per team and 4 in all, the summaries it
- * will read kept past the retention until then, and hourly proposals older
- * than 7 days are dropped, writing nothing. With the coordinators, each tick
+ * (rule 9). With a memory service (requirement 0005, ME10), each tick the
+ * notes their owners shared are handed over, one pass at a time per team,
+ * and hourly those not answered in time are dropped. With the coordinators, each tick
  * a hand-over parked with an agent of the host whose handing run ended is
  * withdrawn, and one past its wait or parked with an agent removed
  * meanwhile goes back to the coordinator (requirement 0005, OA5, OA7).
@@ -43,9 +38,6 @@ export const IDLE_SESSION_DAYS = 7;
 const DAY_MS = 86_400_000;
 /** A working run this long past its slice has no runner any more. */
 const LOST_AFTER_MS = RUN_SLICE_MS + 5 * 60_000;
-/** Proposals' model calls in flight at most, per team and in all; the rest wait for a later tick. */
-export const PROPOSALS_PER_TEAM = 2;
-export const PROPOSALS_IN_ALL = 4;
 
 export function createScheduler({
   store,
@@ -53,8 +45,6 @@ export function createScheduler({
   directory,
   runner,
   credit,
-  memory,
-  proposes = true,
   notes,
   coordination,
   goneTeams,
@@ -69,10 +59,6 @@ export function createScheduler({
   runner: Runner;
   /** The teams' credit for instance models; without it no run waits on credit. */
   credit?: CreditStore;
-  /** The spaces' memory; without it no proposal is made. */
-  memory?: Memory;
-  /** False with a memory service in its place: no new proposal, while the open ones still expire. */
-  proposes?: boolean;
   /** The notes of personal agents (ME10): each pass, those their owners shared go to the memory service. */
   notes?: Pick<Notes, "handOver" | "dropExpired">;
   /** The spaces' coordinators: each pass, what was parked with an agent of the host is withdrawn or given back as due. */
@@ -86,9 +72,7 @@ export function createScheduler({
   onError?: (error: unknown) => void;
 }) {
   const working = new Set<string>();
-  const proposing = new Set<string>();
   const handingOver = new Set<string>();
-  const proposingIn = new Map<string, number>();
   let lastHourly = 0;
 
   async function team(teamId: string, started: Promise<unknown>[]) {
@@ -96,7 +80,7 @@ export function createScheduler({
     const at = now();
     // Requirement 0005, OA5, OA7: parked hand-overs whose handing run ended are withdrawn, those not taken in time go back to the coordinator, before its runs are picked.
     await coordination?.returnUntaken(teamId);
-    // A held team (ADR 0010, rule 6: the host's hold or the manual one) calls no model: its runs, summaries and memory proposals wait until both are lifted.
+    // A held team (ADR 0010, rule 6: the host's hold or the manual one) calls no model: its runs, summaries and shared notes wait until both are lifted.
     const held = (await runs.held()) !== null;
     const open = await runs.listRuns({ states: ["queued", "working", "input_required", "auth_required"] });
     for (const run of open) {
@@ -107,34 +91,11 @@ export function createScheduler({
         await runner.summarize(teamId, run.id).catch(onError);
     }
     await runs.closeFinishedSessions(at);
-    // ME1: a session's end makes its one proposal (closed, idle or its agent removed: every way a session closes).
-    if (memory && proposes && !held) {
-      let retention: Promise<number | undefined> | undefined;
-      for (const sessionId of await memory.endedSessions(teamId)) {
-        if (proposing.size >= PROPOSALS_IN_ALL || (proposingIn.get(teamId) ?? 0) >= PROPOSALS_PER_TEAM) break;
-        if (proposing.has(sessionId)) continue;
-        proposing.add(sessionId);
-        proposingIn.set(teamId, (proposingIn.get(teamId) ?? 0) + 1);
-        retention ??= directory.retentionDays(teamId).then((days) => days ?? undefined);
-        const days = retention;
-        started.push(
-          days
-            .then((retentionDays) => memory.propose(teamId, sessionId, runner.proposalCall, retentionDays))
-            .catch(onError)
-            .finally(() => {
-              proposing.delete(sessionId);
-              const left = (proposingIn.get(teamId) ?? 1) - 1;
-              if (left > 0) proposingIn.set(teamId, left);
-              else proposingIn.delete(teamId);
-            }),
-        );
-      }
-    }
     if (notes && !held && !handingOver.has(teamId)) {
       handingOver.add(teamId);
       started.push(
         notes
-          .handOver(teamId, runner.proposalCall)
+          .handOver(teamId, runner.noteCall)
           .catch(onError)
           .finally(() => handingOver.delete(teamId)),
       );
@@ -164,11 +125,9 @@ export function createScheduler({
     const at = now();
     const runs = store.forTeam(teamId);
     const days = (await directory.retentionDays(teamId)) ?? TRANSCRIPT_DAYS;
-    // With a memory, the summaries a session's proposal will read wait for it (made within 7 days of its close), whatever the retention.
     const before = new Date(at.getTime() - days * DAY_MS);
-    await runs.purgeTranscripts(before, { at, ...(memory && proposes && days > 0 ? { keepSummaries: await memory.summariesToKeep(teamId, before) } : {}) });
+    await runs.purgeTranscripts(before, { at });
     await runs.closeIdleSessions(new Date(at.getTime() - IDLE_SESSION_DAYS * DAY_MS), at);
-    await memory?.dropExpired(teamId);
     await notes?.dropExpired(teamId, days);
     await directory.purgeRemovedAgents(teamId, before);
   }

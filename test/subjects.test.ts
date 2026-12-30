@@ -70,7 +70,7 @@ describe("names (requirement 0005, SU2)", () => {
 describe("what the host is asked (requirement 0005, SU4)", () => {
   let host: FakeSubjects;
   const [TEAM, AGENT] = ["team-1", "agent-1"];
-  const port = (more: Partial<Parameters<typeof createHostSubjects>[0]> = {}) => createHostSubjects({ url: host.url, token: async () => host.token, timeoutMs: 200, ...more });
+  const port = (more: Partial<Parameters<typeof createHostSubjects>[0]> = {}) => createHostSubjects({ url: host.url, token: async () => host.token, ...more });
   beforeAll(async () => void (host = await startFakeSubjects()));
   afterAll(() => host.close());
   beforeEach(() => {
@@ -96,8 +96,9 @@ describe("what the host is asked (requirement 0005, SU4)", () => {
     const refs = [{ kind: "person", id: ada.id }];
     for (const mode of ["fail", "malformed", "hang"] as const) {
       host.mode = mode;
-      expect(await port().lookup(TEAM, AGENT, refs), mode).toBeUndefined();
-      expect(await port().named(TEAM, AGENT, "Ada Weber"), mode).toBeUndefined();
+      const asked = port(mode === "hang" ? { timeoutMs: 100 } : {});
+      expect(await asked.lookup(TEAM, AGENT, refs), mode).toBeUndefined();
+      expect(await asked.named(TEAM, AGENT, "Ada Weber"), mode).toBeUndefined();
     }
     host.mode = "ok";
     expect(await port({ token: async () => "another-token-that-is-not-the-hosts" }).lookup(TEAM, AGENT, refs)).toBeUndefined();

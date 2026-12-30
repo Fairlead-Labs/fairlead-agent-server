@@ -39,7 +39,7 @@ export interface ToolResult {
   text: string;
   isError: boolean;
   structured?: unknown;
-  /** The answer's `_meta["fairlead/sources"]` as it came, unchecked (the host's objects it read; requirement 0005, *The memory*). */
+  /** The answer's `_meta["fairlead/sources"]` as it came, unchecked (the host's objects it read; requirement 0005, *Sources per step*). */
   sources?: unknown;
   /** The answer's `_meta["fairlead/subjects"]` as it came, unchecked (whom it is about; requirement 0005, *Subjects*). */
   subjects?: unknown;

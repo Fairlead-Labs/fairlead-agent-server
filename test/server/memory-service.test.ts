@@ -6,17 +6,17 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { PostgresConnectionStore } from "../../src/connections.js";
 import { inTeam } from "../../src/db/sql-database.js";
 import { createAccountDeletion } from "../../src/deletion.js";
-import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresMemoryStore, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source, type Subject, type WorkEvent } from "../../src/index.js";
-import { PROPOSAL_DEADLINE_MS } from "../../src/runner.js";
+import { COORDINATOR_TOOLS, createMemoryService, createModelClient, HAND_OVER, localKeyWrapper, PostgresRunStore, RECALL, REMEMBER, type HostSource, type Source, type Subject, type WorkEvent } from "../../src/index.js";
+import { NOTE_DEADLINE_MS } from "../../src/runner.js";
 import { createServer, hostTokenSender, type AgentServer } from "../../src/server/server.js";
 import { startFakeAnthropic, startFakeMcp, startFakeOidcIssuer, startFakeSourceCheck, startFakeSubjects, type FakeAnthropic, type FakeMcp, type FakeOidcIssuer, type FakeSourceCheck, type FakeSubjects, type FakeTool, type FakeToolAnswer } from "../../src/testing/index.js";
 import { database } from "../support/db.js";
 import { call, HOST_TOKEN, MODEL, say } from "../support/world.js";
 
 /**
- * A memory service in place of the server's own memory (requirement 0005,
- * ME2, ME5–ME11; ADR 0012): the server wired as its entry point wires it, the
- * service a real MCP endpoint over loopback HTTP whose answers a test sets.
+ * The memory a service keeps (requirement 0005, ME2, ME5–ME11; ADR 0012):
+ * the server wired as its entry point wires it, the service a real MCP
+ * endpoint over loopback HTTP whose answers a test sets.
  */
 
 const AUDIENCE = "https://agents.example.test";
@@ -179,7 +179,7 @@ const fact = (id: string, text: string, sources: Source[], more: object = {}) =>
 const document = (source: HostSource) => ({ name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', opening: "Payment is due", source, why: { meaning: true } });
 
 describe("recall from a memory service (requirement 0005, ME5)", () => {
-  it("ME5: a run's start and `recall` ask the service as the agent, with the connections it holds; facts and documents come enveloped, the documents as pointers; the step keeps every source; the own tables stay empty and no proposal is made", async () => {
+  it("ME5: a run's start and `recall` ask the service as the agent, with the connections it holds; facts and documents come enveloped, the documents as pointers; the step keeps every source; a session's end asks no model for anything", async () => {
     const t = await team();
     const connection = (await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "crm", url: crm.url, auth: "key" })).body.id as string;
     await request(t.admin, "POST", `/teams/${t.teamId}/connections`, { name: "unused", url: crm.url, auth: "key" });
@@ -207,8 +207,7 @@ describe("recall from a memory service (requirement 0005, ME5)", () => {
     const calls = anthropic.requests.length;
     await request(t.admin, "POST", `/teams/${t.teamId}/sessions/${sessionId}/close`);
     await tick();
-    expect(anthropic.requests.length, "no proposal's call").toBe(calls);
-    for (const table of ["memory_entries", "memory_proposals"]) expect((await inTeam(db, t.teamId, (tx) => tx.query(`SELECT 1 FROM ${table}`))).rows, table).toEqual([]);
+    expect(anthropic.requests).toHaveLength(calls);
   });
 
   it("ME5: what does not fit the answer's budget is counted, and the envelope closes; nothing found says so, with no step", async () => {
@@ -978,7 +977,7 @@ describe("a personal agent and a memory service (requirement 0005, ME10, ME11)",
 
   it("negative (ME10): an answer the server does not know, and one that never came within its time, are paid for too", async () => {
     const timeout = AbortSignal.timeout.bind(AbortSignal);
-    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === PROPOSAL_DEADLINE_MS ? 100 : ms));
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === NOTE_DEADLINE_MS ? 100 : ms));
     let arrives = () => {};
     const late = { status: 200, body: say(NEW), after: new Promise<void>((resolve) => (arrives = resolve)) };
     for (const [name, answer] of [["unknown", { ...say(NEW), stop_reason: "a_new_reason" }], ["late", late]] as const) {
@@ -1392,20 +1391,6 @@ describe("a deleted team and the client (requirement 0005, ME5, ME9)", () => {
     const left = await Promise.all(teams.map(async (t) => (await inTeam(db, t.teamId, (tx) => tx.query("SELECT 1 FROM team_keys WHERE team_id = $1", [t.teamId]))).rows.length));
     expect(left.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(1);
     expect(asked("forget_team").length).toBeGreaterThanOrEqual(3);
-  });
-
-  it("ME1: a proposal of the server's own memory still open when a service takes its place is dropped after its 7 days, its lines with it. Negative: applied no more", async () => {
-    const t = await team();
-    const { sessionId } = await trigger(t.teamId, t.clerk);
-    anthropic.script(say("Done."), say("Summary."));
-    await tick();
-    const own = new PostgresMemoryStore(db).forTeam(t.teamId);
-    const { id, claimedAt } = (await own.claimProposal(sessionId, [], at.toISOString()))!;
-    await own.setLines(id, { sealed: "x" } as never, claimedAt);
-    expect((await request(t.admin, "POST", `/teams/${t.teamId}/memory/proposals/${id}/apply`, { lines: [] })).status).toBe(404);
-    at = new Date(at.getTime() + 8 * 86_400_000);
-    await tick();
-    expect(await own.findProposal(id)).toMatchObject({ lines: null, droppedAt: at.toISOString() });
   });
 
   it("negative (ME5): a service that does not answer in time, refuses the token or answers something else is an error that names only which", async () => {

@@ -76,7 +76,6 @@ export const CHANGING_ROUTES: Readonly<Record<string, Entry>> = {
   "POST /teams/:teamId/profiles/recommended": null,
   "PATCH /organizations/:organizationId/profiles/:profileId": null,
   "DELETE /organizations/:organizationId/profiles/:profileId": null,
-  "DELETE /teams/:teamId/memory/:entryId": null,
   "POST /teams/:teamId/memory/proposals/:proposalId/apply": null,
   "POST /teams/:teamId/memory/facts/:factId/decision": null,
   "POST /teams/:teamId/memory/facts/:factId/verdict": null,

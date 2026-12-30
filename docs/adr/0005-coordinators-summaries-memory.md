@@ -5,10 +5,11 @@
   the loop and cost bounds (5), the server's own summaries (6; owners
   correcting them is not built yet), progress in the API (7) and
   information cheapest first (4: side questions and summaries read), and
-  the memory in the server's own tables (8–10), and agents of the host
+  the space's memory (8–10), and agents of the host
   taking part (3, 8).
-- Amended by: [ADR 0012](0012-a-memory-service.md) (a memory service in
-  place of the server's own memory: 8 and 9).
+- With: [ADR 0012](0012-a-memory-service.md) (the service that keeps a
+  space's memory, and who writes it),
+  [ADR 0013](0013-whom-the-memory-is-about.md) (whom it is about).
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0004](../requirements/0004-agents-sessions-connections.md).
 
@@ -26,8 +27,7 @@ as their own coordinator: two of them take up the same thing, and what one
 learned never reaches the other.
 
 Memory has two risks of its own. Content an agent read can be written into
-memory and recalled later as if it were true, so memory written without a
-person is a path for injected text. And a memory shared by every agent of
+memory and recalled later as if it were true, a path for injected text. And a memory shared by every agent of
 a space shows each of them what only one agent's grants reached.
 
 ## Decision
@@ -97,35 +97,30 @@ a space shows each of them what only one agent's grants reached.
 7. **Progress is in the API.** A session's state, its current run's state
    and its latest summary are readable through the API by whoever may read
    the session, so a client can show that work moves on.
-8. **One memory per space, and nothing enters the server's own without a
-   person.** No agent, the coordinator included, writes it (with a memory
-   service agents save themselves, [ADR 0012](0012-a-memory-service.md)). When a session ends,
-   the server proposes what its work would change: entries new, changed
-   and dropped. The session's owners save, edit or discard each one; what
-   is not answered in 7 days is dropped. Every entry names its sources (the
-   connection and the objects it came from, the host's objects a trigger
-   names) and the origin it was learned in. What a person tells a team's
-   agent is the team's: a person's message is no source, and an entry
-   drawn only from such messages is recalled by every agent of the space. Each run recalls from the memory at its start, and agents may
-   `recall` again; an entry is recalled only by an agent that may still
-   reach its sources, checked at the source's service: the host through
-   a source check it serves; a connection, which has none, by the agent
-   whose session read it alone, while it still holds a credential at that
-   same connection (one made again under its name is another).
+8. **One memory per space, read by what its sources allow.** Every
+   statement names its sources (the connection and the objects it came
+   from, the host's objects a trigger names) and the origin it was learned
+   in. What a person tells a team's agent is the team's: a person's
+   message is no source, and what is drawn only from such messages is
+   recalled by every agent of the space. Each run recalls from the memory
+   at its start, and agents may `recall` again; a statement is recalled
+   only by an agent that may still reach its sources: the host's objects
+   by a source check the host serves; a connection, which has none, by the
+   agent whose session read it alone, while it still holds a credential at
+   that same connection (one made again under its name is another).
    What passes from one agent's sessions to another through the
    coordinator (an answer, delegated work) keeps the host's objects as
    sources and is otherwise bound to the agent receiving it; known to hold
    no source (people's messages only), it carries none; another
    agent's binding is never carried over. An agent of the host recalls
-   through the host by the same rule. People of the space read
-   every entry; its admins delete any, whoever confirmed one that one.
-9. **A default memory in the server, replaceable by a memory service.** The
-   server implements it in its own tables with row-level security. An
-   installation may configure a memory service in its place, for every
-   space ([ADR 0012](0012-a-memory-service.md)).
-10. **The same rules for every memory:** each entry records its source;
-    recalled entries come back in the untrusted envelope; people can read
-    and delete every entry; nothing crosses spaces.
+   through the host by the same rule.
+9. **A memory service keeps it**, one for every space of the installation,
+   and without one a space has no memory. What agents save themselves and
+   what waits for a person is
+   [ADR 0012](0012-a-memory-service.md)'s.
+10. **People and the memory:** what is recalled comes back in the untrusted
+    envelope; people of the space can read every fact, and its admins
+    delete any; nothing crosses spaces.
 
 ## Rejected
 
@@ -151,17 +146,14 @@ a space shows each of them what only one agent's grants reached.
   visible to the whole project although a summary may draw on private
   sources, and editable there by anyone, so untrusted input to the next
   run.
-- **The coordinator, or any agent, writing the server's own memory:**
-  content an agent read would become memory without a person ever seeing
-  it, and this memory cannot tell what contradicts a fact it holds.
+- **A memory of the server's own beside the service, or in its place:**
+  see [ADR 0012](0012-a-memory-service.md).
 - **A memory per project only:** the same fact is learned again in every
   project.
 - **A space's memory open to every agent of the space:** an agent would
   recall what it was never granted.
 - **Memory stored in model weights:** an entry can be neither cited,
   deleted nor hidden from an agent that lost its source.
-- **Memory only as an outside service:** one more thing for every
-  installation to run, for the same limits as a built-in one.
 - **A private memory inside the harness:** it would skip the sources'
   permission checks, and outside agents could not use it.
 
@@ -172,10 +164,8 @@ a space shows each of them what only one agent's grants reached.
   host connection offers one; a team's own connection without one makes
   its entries recalled by no agent but the one that read them.
 - The server gains tools of its own (`hand_over` for agents; delegating,
-  side questions and the records for the coordinator; `recall`; `remember`
-  with a memory service); each
+  side questions and the records for the coordinator; `recall` and
+  `remember` with a memory service); each
   needs a negative test that it reaches nothing beyond the work.
-- Every change of the server's own memory waits for a person, so it grows
-  only as fast as people confirm it.
-- The records, the summaries, the proposals and the progress read need
+- The records, the summaries and the progress read need
   tables and API routes, specified in requirement 0005.

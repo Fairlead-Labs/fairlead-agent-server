@@ -590,6 +590,25 @@ describe("the summary while waiting (requirement 0001)", () => {
     expect(sentTo(w.anthropic, 2)).toContain("Waiting for which invoice.");
     expect(MODEL).toBeTruthy();
   });
+
+  it("ADR 0010, rule 6: while the team is held, by the host's hold or the manual one alone, a waiting run's summary calls no model; lifted, it is made", async () => {
+    const { teamId, agent } = await w.team();
+    for (const kind of ["host", "manual"] as const) {
+      const { sessionId } = await hostTrigger(teamId, agent.id);
+      w.anthropic.script(call("ask_person", { question: "Which?" }, undefined, { input: 40_000, output: 10 }));
+      await w.tick();
+      await w.store.forTeam(teamId).setHeld(kind, true, w.at.toISOString());
+      const before = w.anthropic.requests.length;
+      w.advance(4 * MINUTE);
+      await w.tick();
+      expect(w.anthropic.requests.slice(before), `no model call under the ${kind} hold`).toEqual([]);
+      expect((await lastRun(teamId, sessionId)).summary).toBeNull();
+      await w.store.forTeam(teamId).setHeld(kind, false, w.at.toISOString());
+      w.anthropic.script(say("Waiting for which invoice."));
+      await w.tick();
+      expect((await lastRun(teamId, sessionId)).summary).not.toBeNull();
+    }
+  });
 });
 
 describe("closing after a run and the cap of active sessions (requirement 0004)", () => {

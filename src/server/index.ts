@@ -39,9 +39,9 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   identity token); HOST_SUBJECTS_URL, asked whom its names stand for
  *   (ADR 0013), signed in to with HOST_SUBJECTS_TOKEN or
  *   HOST_SUBJECTS_AUDIENCE (a Google identity token).
- * - The memory service (optional): MEMORY_URL, asked and told in place of
- *   the server's own memory, signed in to with MEMORY_TOKEN or
- *   MEMORY_AUDIENCE (a Google identity token).
+ * - The memory service (optional): MEMORY_URL, signed in to with
+ *   MEMORY_TOKEN or MEMORY_AUDIENCE (a Google identity token). Unset, no
+ *   team has a memory.
  * - HOST_MANAGES (optional): comma-separated kinds of agents, sessions,
  *   coordinator, directory, connections that the host manages (ADR 0010):
  *   a person's change to one is refused; needs HOST_TOKEN or HOST_ISSUER.
@@ -241,9 +241,9 @@ await migrateDatabase(db).catch((error: unknown) => fail(`the database could not
 console.log(`fairlead-agent-server: users sign in at ${oidcIssuer}; teams are created by ${teamCreation}; teams' keys wrapped by ${localKey ? "a local key" : "Cloud KMS"}`);
 console.log(`fairlead-agent-server: host tools ${hostMcp ? `at ${hostMcp.url}` : "none"}; host triggers ${hostToken ? "by a bearer token" : hostIssuer ? `by tokens of ${hostIssuer}` : "none"}; host agent caller ${agentCallerToken ? "by a bearer token" : agentCallerSubject ? `by tokens of ${hostIssuer} naming ${agentCallerSubject}` : "none"}; host webhook ${hostWebhook ? hostWebhook.url : "none"}`);
 console.log(`fairlead-agent-server: the host manages ${hostManages.join(", ") || "nothing"}`);
-console.log(`fairlead-agent-server: host source check ${hostSourceCheck ? hostSourceCheck.url : "none (entries holding the host's sources are not recalled)"}`);
-console.log(`fairlead-agent-server: host subjects ${hostSubjects ? hostSubjects.url : "none (nothing is saved about anybody)"}`);
-console.log(`fairlead-agent-server: memory ${memoryService ? `at ${memoryService.url}` : "the server's own"}`);
+console.log(`fairlead-agent-server: host source check ${hostSourceCheck ? hostSourceCheck.url : "none (no answer drawn from another agent's host tools is passed on)"}`);
+console.log(`fairlead-agent-server: host subjects ${hostSubjects ? hostSubjects.url : "none (nothing is read or saved about anybody)"}`);
+console.log(`fairlead-agent-server: memory ${memoryService ? `at ${memoryService.url}` : "none"}`);
 console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `told by tokens of ${env["ACCOUNT_DELETION_ISSUER"]}` : "not taken"}`);
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);
 console.log(identityProject === undefined ? "fairlead-agent-server: no team identities (no TEAM_IDENTITY_PROJECT): API-key profiles only" : `fairlead-agent-server: team identities in ${identityProject}`);

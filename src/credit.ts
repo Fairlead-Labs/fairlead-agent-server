@@ -83,7 +83,7 @@ export interface TeamCreditStore {
   listGrants(): Promise<Grant[]>;
   setCap(subject: CreditCap["subject"], subjectId: string, monthlyMicros: number): Promise<void>;
   removeCap(subject: CreditCap["subject"], subjectId: string): Promise<boolean>;
-  /** Reserves `micros` for one call of the run (null: a call of no run, a memory proposal's) against the team's month and the agent's and user's caps: the reserve's id, else the pool that refused. */
+  /** Reserves `micros` for one call of the run (null: a call of no run, a shared note's) against the team's month and the agent's and user's caps: the reserve's id, else the pool that refused. */
   reserve(runId: string | null, reserve: Reserve): Promise<{ ok: true; id: string; events: CreditEvent[] } | { ok: false; scope: CreditScope; events: CreditEvent[] }>;
   /** A call cost this much: charged to the pools it drew on, its reserve (if still there) released, its usage added, in one transaction. */
   charge(reserveId: string | null, costMicros: number, call: CreditCall, usage: { day: string; userId: string | null; delta: UsageDelta; instanceModelId: string }): Promise<CreditEvent[]>;
@@ -129,7 +129,7 @@ const n = (value: unknown) => Number(value ?? 0);
 const ENDED = "('completed', 'cancelled', 'failed')";
 /**
  * Reserves that still count this month: a run's that ended does not, whether or not anything released it; one of no run
- * (a memory proposal's call) counts for an hour, longer than any call takes.
+ * (a shared note's) counts for an hour, longer than any call takes.
  */
 const LIVE_RESERVES = `SELECT agent_id, user_id, micros FROM credit_reserves cr WHERE cr.team_id = $1 AND cr.month = $2
   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = cr.team_id AND r.id = cr.run_id AND r.state IN ${ENDED})
