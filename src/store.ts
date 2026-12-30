@@ -251,8 +251,8 @@ export interface SettledNames {
   sessionId: string;
   /** The trigger that gave them. */
   triggerId: string | null;
-  /** A list of `{ name, subject, topic? }`, sealed (`subjects`). */
-  names: SealedValue;
+  /** A list of `{ name, subject, topic?, covers?, unread? }` and `{ name?, unclear, among? }`, sealed (`subjects`); `unknown` in a session from before they were kept. */
+  names: SealedValue | "unknown";
   /** The person who said it; null for the host. */
   settledBy: string | null;
   settledAt: string;
@@ -350,8 +350,8 @@ export interface TeamRunStore {
   /** Did a run of the session, or of one that handed its work on to it, read a suspected injection? */
   injectionSuspected(sessionId: string): Promise<boolean>;
   /** Compare-and-set on `version`; undefined when it changed meanwhile, or would be a second open run of its session. */
-  /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction. */
-  updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[]): Promise<Run | undefined>;
+  /** Compare-and-set on `version`; with `deliver`, those triggers (undelivered ones) marked delivered to the run in the same transaction, and the `names` its transcript brought the agent kept. */
+  updateRun(id: string, version: number, changes: RunChanges, deliver?: readonly string[], names?: SettledNames): Promise<Run | undefined>;
   /** Queued → working at `now`, its slice starting; undefined when another claim won, its agent's working runs are at its cap of active sessions or the team is held by either hold (requirement 0004). */
   claim(id: string, now: Date): Promise<Run | undefined>;
   /** Since when the team is held (ADR 0010, rule 6): the earlier of its holds set; null when neither is. */
@@ -371,9 +371,8 @@ export interface TeamRunStore {
   /** Every run's steps of a session, by run and number. */
   listSessionSteps(sessionId: string): Promise<Step[]>;
 
-  insertSettledNames(names: SettledNames): Promise<void>;
   /** In the order they were settled. */
-  listSettledNames(sessionId: string): Promise<SettledNames[]>;
+  listSettledNames(sessionId: string): Promise<(SettledNames & { seq: number })[]>;
 
   insertQuestion(question: Question): Promise<void>;
   findQuestion(id: string): Promise<Question | undefined>;
@@ -1016,9 +1015,10 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows[0]!.suspected;
   }
 
-  updateRun(id: string, version: number, changes: RunChanges, deliver: readonly string[] = []) {
+  updateRun(id: string, version: number, changes: RunChanges, deliver: readonly string[] = [], names?: SettledNames) {
     return this.update("runs", RUN_COLUMNS, RUN_FIELDS, runOf, id, version, changes, async (tx) => {
       if (deliver.length > 0) await tx.query("UPDATE triggers SET run_id = $3 WHERE team_id = $1 AND id = ANY($2::uuid[]) AND run_id IS NULL", [this.teamId, [...deliver], id]);
+      if (names) await this.addSettledNames(tx, names);
     });
   }
 
@@ -1103,14 +1103,10 @@ class PostgresTeamRunStore implements TeamRunStore {
     await tx.query("INSERT INTO session_subjects (team_id, session_id, trigger_id, names, settled_by, settled_at) VALUES ($1, $2, $3, $4, $5, $6)", [this.teamId, value.sessionId, value.triggerId, json(value.names), value.settledBy, value.settledAt]);
   }
 
-  async insertSettledNames(value: SettledNames) {
-    await this.tx((tx) => this.addSettledNames(tx, value));
-  }
-
   async listSettledNames(sessionId: string) {
     if (!UUID.test(sessionId)) return [];
-    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT session_id, trigger_id, names, settled_by, settled_at FROM session_subjects WHERE team_id = $1 AND session_id = $2 ORDER BY seq", [this.teamId, sessionId]));
-    return rows.map((row) => ({ sessionId: row["session_id"] as string, triggerId: (row["trigger_id"] as string | null) ?? null, names: row["names"] as SealedValue, settledBy: (row["settled_by"] as string | null) ?? null, settledAt: iso(row["settled_at"])! }));
+    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT seq, session_id, trigger_id, names, settled_by, settled_at FROM session_subjects WHERE team_id = $1 AND session_id = $2 ORDER BY seq", [this.teamId, sessionId]));
+    return rows.map((row) => ({ seq: Number(row["seq"]), sessionId: row["session_id"] as string, triggerId: (row["trigger_id"] as string | null) ?? null, names: row["names"] as SettledNames["names"], settledBy: (row["settled_by"] as string | null) ?? null, settledAt: iso(row["settled_at"])! }));
   }
 
   async insertQuestion(value: Question) {

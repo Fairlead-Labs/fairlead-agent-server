@@ -1080,8 +1080,8 @@ export function createCoordination(deps: CoordinationDependencies) {
       if (handOver && handOver.outcome === null && handOver.parkedAgentId === null) await decline(teamId, handOver, UNANSWERED_TEXT);
     }
   }
-  /** The outcome as the waiting run reads it; the coordinator's own words in an envelope. */
-  async function outcomeWords(teamId: string, handOver: HandOver): Promise<ToolAnswer> {
+  /** The outcome as the waiting run reads it; the coordinator's own words in an envelope, `sources` null until `outcomeText` says what they drew on. */
+  async function outcomeWords(teamId: string, handOver: HandOver): Promise<ToolAnswer & { sources?: null }> {
     const said = handOver.answer ? await sealer.open(teamId, "hand-over", handOver.answer) : "";
     const agent = handOver.toAgentId ? await agents.forTeam(teamId).findAgent(handOver.toAgentId) : undefined;
     switch (handOver.outcome) {
@@ -1091,13 +1091,13 @@ export function createCoordination(deps: CoordinationDependencies) {
         if (handOver.toSessionId === null) return { text: `started: ${(await nameOf(teamId, handOver.toAgentId!)) ?? "an agent"} (not on this server) took it on.` };
         return { text: `started: ${agent?.name ?? "an agent"} took it on in session ${handOver.toSessionId}.` };
       case "answered":
-        return { text: IN_HAND.test(said) ? `answered: ${said}.` : `answered: the coordinator's answer:\n${envelope(said)}` };
+        return IN_HAND.test(said) ? { text: `answered: ${said}.` } : { text: `answered: the coordinator's answer:\n${envelope(said)}`, sources: null };
       case "withdrawn":
         // Only the server's own texts.
         return { text: `withdrawn: ${said}.` };
       default:
         // The server's own texts, compared whole; anything else is the coordinator's words.
-        return { text: [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT, loopText(loopHours)].includes(said) || IN_HAND.test(said) ? `declined: ${said}.` : `declined: the coordinator's reason:\n${envelope(said)}` };
+        return [CAP_TEXT, OFF_TEXT, UNANSWERED_TEXT, loopText(loopHours)].includes(said) || IN_HAND.test(said) ? { text: `declined: ${said}.` } : { text: `declined: the coordinator's reason:\n${envelope(said)}`, sources: null };
     }
   }
 
@@ -1201,7 +1201,7 @@ export function createCoordination(deps: CoordinationDependencies) {
     },
 
     /** What the waiting run reads when it resumes: the outcome as its call's result; the coordinator's own words in an envelope. */
-    async outcomeText(teamId: string, handOverId: string): Promise<ToolAnswer & { sources?: Source[] }> {
+    async outcomeText(teamId: string, handOverId: string): Promise<ToolAnswer & { sources?: Source[] | null }> {
       const handOver = await store.forTeam(teamId).findHandOver(handOverId);
       if (!handOver || handOver.outcome === null) return fail("The coordinator has not answered.");
       const words = await outcomeWords(teamId, handOver);

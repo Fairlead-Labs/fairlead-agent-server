@@ -894,6 +894,8 @@ const SUBJECTS = [
         FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id) ON DELETE CASCADE
       )`,
   `CREATE INDEX session_subjects_session ON session_subjects (team_id, session_id, seq)`,
+  // Whom the answers of a session under way named was not kept.
+  `INSERT INTO session_subjects (team_id, session_id, names, settled_at) SELECT team_id, id, '"unknown"', now() FROM sessions WHERE state = 'open'`,
   ...rls("session_subjects"),
   `ALTER TABLE questions DROP CONSTRAINT questions_kind_check`,
   `ALTER TABLE questions ADD CONSTRAINT questions_kind_check CHECK (kind IN ('agent', 'runner', 'loop', 'subject'))`,

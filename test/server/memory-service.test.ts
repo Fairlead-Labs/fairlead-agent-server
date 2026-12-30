@@ -63,6 +63,7 @@ const DEFAULTS: Answers = {
   settle_deletion: () => ({ outcome: "done" }),
   forget_due: () => ({ forgotten: 0 }),
   forget_fact: () => ({ forgotten: true }),
+  reassign_fact: () => ({ outcome: "done" }),
   forget_team: () => ({ forgotten: 0 }),
 };
 let answers: Answers;
@@ -615,6 +616,66 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     for (const before of ["0", "x", "1.5"]) expect((await request(t.admin, "GET", `${base}/history?before=${before}`)).status).toBe(400);
     expect((await request(t.admin, "POST", `${base}/facts/none/decision`, decision)).status).toBe(404);
     expect(service.requests).toEqual([]);
+  });
+
+  it("ME8: a fact saved before its subjects had ids is listed as about nobody known, its text whole and its names no subjects, and is reported, marked, decided on and deleted like any other. Negative: it is filed under nobody else, `stale`", async () => {
+    const t = await team();
+    const second = await person();
+    await request(t.admin, "POST", `/teams/${t.teamId}/members`, { userId: second.id, role: "admin" });
+    at = new Date(at.getTime() + 8 * 86_400_000);
+    const before = (names: string[], more: object = {}, agent = "a-1") => {
+      const { statements, ...fact } = saved(randomUUID(), [{ id: randomUUID(), sources: [S("bm9ib2R5")] }], more);
+      return { ...fact, statements: statements.map((one) => ({ ...one, about: names.map((name) => ({ name })), unassigned: true, agent })) };
+    };
+    const known = saved(randomUUID(), [{ id: randomUUID(), sources: [] }]);
+    const deletion = { by: second.id, at: at.toISOString(), until: new Date(at.getTime() + 86_400_000).toISOString(), alone: false };
+    const [old, nobodys, own, held, asking] = [before(["ACME", "Ada Weber"]), before([]), before(["ACME"], {}, t.mine), before(["ACME"], { state: "held", reason: "replaces", replaces: known.id }), before(["ACME"], { deletion })];
+    // A list with `about` would leave them out; this one does not, and nothing goes wrong either.
+    answers["list_facts"] = () => ({ facts: [known, old, nobodys, own, held, asking] });
+    const listed = (fact: typeof old) => ({ ...fact, statements: fact.statements.map((one) => ({ ...one, about: [], names: one.about.map(({ name }) => name) })) });
+    const base = `/teams/${t.teamId}/memory`;
+    expect(await request(t.member, "GET", base)).toEqual({ status: 200, body: { service: true, facts: [known, ...[old, nobodys, own, held].map(listed)], documents: [], mayDecide: false, mayDelete: [own.id] } });
+    expect((await request(t.admin, "GET", base)).body.facts.at(-1)).toEqual(listed(asking));
+    expect(listed(old).statements).toEqual([{ id: old.statements[0]!.id, text: old.statements[0]!.text, about: [], unassigned: true, names: ["ACME", "Ada Weber"], sources: [S("bm9ib2R5")], origin: "s-1", agent: "a-1", learnedAt: "2026-11-20T09:00:00.000Z" }]);
+
+    const post = (who: Person, fact: typeof old, path: string, body: object) => request(who, "POST", `${base}/facts/${fact.id}/${path}`, { statements: fact.statements.map(({ id }) => id), ...body });
+    subjects.calls.splice(0);
+    for (const from of [ACME.id, "QUNNRQ"]) expect(await post(t.admin, old, "subject", { from, to: { kind: ACME.kind, id: ACME.id } })).toEqual({ status: 200, body: { outcome: "stale" } });
+    for (const from of [undefined, null, "Ada Weber"]) expect((await post(t.admin, old, "subject", { from, to: { kind: ACME.kind, id: ACME.id } })).status).toBe(400);
+    expect(subjects.calls, "nobody is looked up").toEqual([]);
+
+    const done = { status: 200, body: { outcome: "done" } };
+    expect(await post(t.member, old, "verdict", { verdict: "report" })).toEqual(done);
+    expect(await post(t.admin, old, "verdict", { verdict: "wrong" })).toEqual(done);
+    expect(await post(t.admin, held, "decision", { decision: "replace", replaces: known.id })).toEqual(done);
+    expect(await post(t.admin, old, "deletion", {})).toEqual({ status: 200, body: { outcome: "deleted" } });
+    expect(await post(t.admin, asking, "deletion/decision", { approve: true })).toEqual(done);
+    expect((await request(t.member, "DELETE", `${base}/facts/${own.id}`)).status).toBe(204);
+    expect(["judge_fact", "decide", "delete_fact", "settle_deletion", "forget_fact", "reassign_fact"].flatMap((tool) => asked(tool).map(({ args }) => [tool, args.fact, args.statements]))).toEqual(
+      ([["judge_fact", old], ["judge_fact", old], ["decide", held], ["delete_fact", old], ["settle_deletion", asking], ["forget_fact", own]] as const).map(([tool, fact]) => [tool, fact.id, fact.statements.map(({ id }) => id)]),
+    );
+  });
+
+  it("negative (ME8): names without the mark, the mark beside a subject or as anything but true are no answer to use, nor is a recalled fact that has either", async () => {
+    const t = await team();
+    const client = createMemoryService({ url: service.url, token: async () => TOKEN, connections: new PostgresConnectionStore(db) });
+    const fact = (more: object) => {
+      const { statements, ...rest } = saved(randomUUID(), [{ id: randomUUID(), sources: [] }]);
+      return { ...rest, statements: statements.map((one) => ({ ...one, ...more })) };
+    };
+    const recalled = (more: object) => ({ fact: randomUUID(), text: "x", about: [ACME], kind: "fact", sources: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
+    const names = [{ name: "ACME" }];
+    const wrong = [{ about: names }, { about: [ACME, ...names] }, { about: [ACME], unassigned: true }, { about: [ACME, ...names], unassigned: true }, { about: names, unassigned: false }, { about: [{ name: "ACME", kind: "company" }], unassigned: true }, { about: ["ACME"], unassigned: true }];
+    for (const more of wrong) {
+      answers["list_facts"] = () => ({ facts: [fact({ about: [ACME] }), fact(more)] });
+      expect(await request(t.member, "GET", `/teams/${t.teamId}/memory`), JSON.stringify(more)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+    }
+    for (const more of [...wrong, { about: names, unassigned: true }, { about: [], unassigned: true }]) {
+      answers["recall"] = () => ({ facts: [recalled({}), recalled(more)], documents: [], unassigned: [] });
+      await expect(client.recall(t.teamId, t.clerk, "x", [ACME.id]), JSON.stringify(more)).rejects.toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });
+    }
+    answers["recall"] = () => ({ facts: [recalled({})], documents: [], unassigned: [] });
+    expect((await client.recall(t.teamId, t.clerk, "x", [ACME.id])).facts).toHaveLength(1);
   });
 
   it("negative (ME8): a service that is gone or refuses is 503 with no content, never a wrong list", async () => {
@@ -1413,7 +1474,7 @@ describe("a deleted team and the client (requirement 0005, ME5, ME9)", () => {
     const wrong = createMemoryService({ url: service.url, token: async () => "another-token", connections });
     await expect(wrong.history(teamId)).rejects.toMatchObject({ name: "MemoryServiceUnauthorized" });
     const client = createMemoryService({ url: service.url, token: async () => TOKEN, connections });
-    for (const odd of [{}, { facts: [], documents: [] }, { facts: [{ ...fact("1", CANARY, []), about: [CANARY] }], documents: [], unassigned: [] }, { facts: [fact("1", CANARY, [{ connection: "x" } as unknown as Source])], documents: [], unassigned: [] }, { facts: [], unassigned: [], documents: [{ ...document(S("ZQ")), source: { connection: "x", agent: "y" } }] }]) {
+    for (const odd of [{}, { facts: [], documents: [] }, { facts: [{ ...fact("1", CANARY, []), about: [CANARY] }], documents: [], unassigned: [] }, { facts: [{ ...fact("1", CANARY, []), about: [{ name: CANARY, unclear: "x" }] }], documents: [], unassigned: [] }, { facts: [fact("1", CANARY, [{ connection: "x" } as unknown as Source])], documents: [], unassigned: [] }, { facts: [], unassigned: [], documents: [{ ...document(S("ZQ")), source: { connection: "x", agent: "y" } }] }]) {
       answers["recall"] = () => odd;
       const failed = await client.recall(teamId, randomUUID(), "ACME", []).catch((error: Error) => error);
       expect(failed).toMatchObject({ name: "MemoryServiceUnexpectedAnswer" });

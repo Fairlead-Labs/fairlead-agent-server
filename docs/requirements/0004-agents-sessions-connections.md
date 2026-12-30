@@ -365,8 +365,9 @@ host's agent caller may.
   else `400` and nothing starts; an empty list says the trigger carries
   from nothing, as an approval's decision, while leaving `sources` out
   binds the session to the agent; `subjects`: whom and what the trigger is
-  about, at most 500 `{ name, kind, id, topic?: true }` exactly as an
-  answer's `_meta["fairlead/subjects"]` (requirement 0005, *Subjects*), else
+  about, at most 5,000 `{ name, kind, id, topic?: true }` or `{ name,
+  unclear }`, or the word `unknown`, exactly as an answer's
+  `_meta["fairlead/subjects"]` (requirement 0005, *Subjects*), else
   `400` and nothing starts; `instruction`: above; `message`: a
   person's first message, below)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a

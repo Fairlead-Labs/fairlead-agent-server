@@ -3,7 +3,7 @@ import { createMcpClient, MCP_REVISION, McpAuthError, McpError, type CallOutcome
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { envelope } from "./prompt.js";
 import { heldConnections, hostSourcesOf, RECALL, REMEMBER, type HostSource, type Source } from "./sources.js";
-import { SUBJECT_NAME_MAX, subjectsOf, type NamedSubject, type Subject, type SubjectRef } from "./subjects.js";
+import { nameFrom, NAMES_MAX, SUBJECT_NAME_MAX, subjectOf, wordsAmong, type NamedSubject, type Subject, type SubjectRef } from "./subjects.js";
 
 /**
  * The spaces' memory, kept by a memory service (requirement 0005,
@@ -67,6 +67,10 @@ export interface MemoryStatement {
   id: string;
   text: string;
   about: Subject[];
+  /** Saved before its subjects had ids: nobody knows whom it is about, so `about` is empty, and no recall finds it. */
+  unassigned?: true;
+  /** What an unassigned one was saved about, by name alone, so that a person finds it by them. Not subjects: they say nothing about who is meant. */
+  names?: string[];
   sources: Source[];
   origin: string;
   agent: string;
@@ -155,11 +159,15 @@ const shape = (fields: Record<string, Check>): Check => (value) => typeof value 
 const hostSource: Check = (value) => hostSourcesOf([value]) !== null;
 const source: Check = (value) => hostSource(value) || shape({ connection: text, agent: text })(value);
 
-const subject: Check = (value) => subjectsOf([value]) !== null;
+const subject: Check = (value) => subjectOf(value) !== undefined;
 const word: Check = (value) => typeof value === "string" && /^[a-z_]{1,40}$/.test(value);
 
-const statement = { text, about: each(subject), sources: each(source), origin: text, learnedAt: text };
-const pointer = shape({ name: text, path: text, where: text, opening: text, source: hostSource, why: shape({}), unsettled: absentOr((value) => value === true) });
+const isTrue: Check = (value) => value === true;
+const statement = { text, about: each(subject), unassigned: absentOr(() => false), sources: each(source), origin: text, learnedAt: text };
+const listed = { ...statement, id: text, agent: text };
+/** One saved before its subjects had ids: marked, with names and nothing else. Only the list for people has it. */
+const unassigned = shape({ ...listed, unassigned: isTrue, about: each((value) => shape({ name: text })(value) && Object.keys(value as object).length === 1) });
+const pointer = shape({ name: text, path: text, where: text, opening: text, source: hostSource, why: shape({}), unsettled: absentOr(isTrue) });
 const FOUND = shape({
   facts: each(shape({ ...statement, fact: text, kind: oneOf(FACT_KINDS), why: shape({}) })),
   documents: each(pointer),
@@ -170,7 +178,7 @@ const FACTS = shape({
     shape({
       id: text, kind: oneOf(FACT_KINDS), state: oneOf(STATES), until: orNull(text), reason: orNull(oneOf(REASONS)), replaces: orNull(text), replacedBy: orNull(text),
       decision: orNull(oneOf(DECISIONS)), decidedBy: orNull(text), wrongBy: orNull(text), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
-      createdAt: text, endedAt: orNull(text), statements: each(shape({ ...statement, id: text, agent: text })),
+      createdAt: text, endedAt: orNull(text), statements: each((value) => shape(listed)(value) || unassigned(value)),
     }),
   ),
 });
@@ -231,8 +239,9 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** `stale`: to be asked again from `check`; `unlisted`: it names somebody it is not about, so nothing was saved. */
     remember: async (teamId: string, agentId: string, learned: StatementToSave) =>
       (await call<{ outcome: "saved" | "known" | "held" | "stale" | "unlisted" }>("remember", learned, shape({ outcome: oneOf(["saved", "known", "held", "stale", "unlisted"]) }), teamId, agentId)).outcome,
-    /** The facts, for people: all, or those with a statement about one of these ids. */
-    facts: async (teamId: string, about?: readonly string[]) => (await call<{ facts: MemoryFact[] }>("list_facts", about ? { about } : {}, FACTS, teamId)).facts,
+    /** The facts, for people: all, or those with a statement about one of these ids. The names of an unassigned statement go apart from `about`, so that nobody takes one for a subject. */
+    facts: async (teamId: string, about?: readonly string[]) =>
+      (await call<{ facts: MemoryFact[] }>("list_facts", about ? { about } : {}, FACTS, teamId)).facts.map((fact) => ({ ...fact, statements: fact.statements.map((one) => (one.unassigned ? { ...one, about: [], names: one.about.map(({ name }) => name) } : one)) })),
     /** The documents, for people. */
     documents: async (teamId: string) => (await call<{ documents: MemoryDocument[] }>("list_documents", {}, DOCUMENTS, teamId)).documents,
     /** What happened, newest first; `before` is the last one's `seq` of the page before. */
@@ -243,8 +252,8 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. */
     judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
-    /** An admin's word that the fact is about `to` where it was filed under `from`, on the statements they were shown. */
-    reassign: (teamId: string, what: { fact: string; statements: string[]; from: string; to: SubjectRef; by: string }) => call<{ outcome: "done" | "stale" }>("reassign_fact", what, shape({ outcome: oneOf(["done", "stale"]) }), teamId),
+    /** An admin's word that the fact is about `to` where it was filed under `from`, every id that means that one, on the statements they were shown; `stale` too when its statements would then be about different subjects. */
+    reassign: (teamId: string, what: { fact: string; statements: string[]; from: string[]; to: SubjectRef; by: string }) => call<{ outcome: "done" | "stale" }>("reassign_fact", what, shape({ outcome: oneOf(["done", "stale"]) }), teamId),
     /** An admin deletes a fact: at once, or asked for until another admin approves, or, `alone`, until it is due; `repeated`: asked for before. */
     remove: (teamId: string, what: { fact: string; statements: string[]; by: string; alone: boolean }) =>
       call<{ outcome: "deleted" | "requested" | "waits" | "stale"; until?: string; waits?: boolean; repeated?: boolean; counted?: number }>(
@@ -296,8 +305,6 @@ export async function saveStatement(service: MemoryService, teamId: string, agen
 export const ENTRY_TEXT_MAX = 2_000;
 /** Characters of one fact's sources shown to an agent of the host; the rest counted. */
 const SOURCES_SHOWN = 2_000;
-/** The most subjects one statement is about. */
-export const NAMES_MAX = 20;
 const NAMES = { type: "array", maxItems: NAMES_MAX, items: { type: "string", minLength: 1, maxLength: SUBJECT_NAME_MAX } };
 
 export const RECALL_TOOL: FunctionTool = {
@@ -344,20 +351,22 @@ export function recalledEntry({ fact, text, about, sources, origin, underReview 
 const pointerOf = ({ name, path, where, opening, unsettled }: RecalledDocument) => ({ name, path, where, opening, ...(unsettled ? { note: "It also has people or companies of whom it is not settled who they are: save nothing about them from it." } : {}) });
 const POINTERS = "An entry with a `name` is a document, and its `opening` only a pointer, how a passage begins: read the original with your tool for it, giving it what `where` says";
 
-/** What the service found, as an agent reads it: enveloped, within `budget`, whom a fact is about by name and what is nobody's apart; undefined when nothing was. */
-export function foundText({ facts, documents, unassigned }: Found, budget: number): string | undefined {
+/** What the service found, as an agent reads it: enveloped, within `budget`, whom a fact is about by name and what is nobody's apart, and how many facts were `kept` from it for a name; undefined when nothing was. With it whom the facts in it are about, and what it says of documents, each with its source, of which the service does not say whom they name. */
+export function foundText({ facts, documents, unassigned }: Found, kept: number, budget: number): { text: string; about: Subject[]; pointers: { text: string; source: HostSource }[] } | undefined {
   const counted = [
     ...facts.map((f) => ({ id: f.fact, about: f.about.map(({ name }) => name), text: f.text.slice(0, ENTRY_TEXT_MAX), ...(f.underReview ? { note: "Something newer contradicts this; a person has yet to decide." } : {}) })),
     ...documents.map(pointerOf),
   ];
   const { shown, left } = fitting([...counted, ...unassigned.map(pointerOf)], budget);
-  if (shown.length === 0) return undefined;
+  if (shown.length === 0 && kept === 0) return undefined;
   const [assigned, apart] = [shown.slice(0, counted.length), shown.slice(counted.length)];
-  return [
+  const text = [
     ...(assigned.length > 0 ? [`From the team's memory (what agents learned in earlier work; check before relying on it)${documents.length > 0 ? `. ${POINTERS}` : ""}:\n${envelope(JSON.stringify(assigned))}`] : []),
     ...(apart.length > 0 ? [`Not assigned to anyone: documents of the team of which it is not known whom they are about. Save nothing from them before that is settled. ${POINTERS}:\n${envelope(JSON.stringify(apart))}`] : []),
     ...(left > 0 ? [`${left} more left out for length: recall with a narrower query.`] : []),
+    ...(kept > 0 ? [`Facts not shown because a name in them stands for somebody else than in this work: ${kept}.`] : []),
   ].join("\n");
+  return { text, about: facts.slice(0, shown.length).flatMap((f) => f.about), pointers: shown.slice(facts.length).map((one, i) => ({ text: Object.values(one).join("\n"), source: [...documents, ...unassigned][i]!.source })) };
 }
 
 /** The most sources one statement may carry at the service. */
@@ -373,7 +382,7 @@ export const REMEMBER_TOOL: FunctionTool = {
     type: "object",
     properties: {
       text: { type: "string", minLength: 1, maxLength: ENTRY_TEXT_MAX, description: "The statement." },
-      about: { ...NAMES, description: "Every person and company the statement names or is about, each by its full name; an empty list when there is none. Leave out projects and the like: they are added by themselves." },
+      about: { ...NAMES, description: "Every person and company the statement names or is about, each by its full name; an empty list when there is none; the statement then does without \"she\", \"their\" and the like. Leave out projects and the like: they are added by themselves." },
       kind: { type: "string", enum: [...FACT_KINDS], description: "`practice`: how things are done; `decision`: what was decided and why; `fact`; `lesson`: what a mistake taught; `preference`: how someone wants it." },
       until: { type: "string", format: "date", description: "The last day it holds (YYYY-MM-DD), only if it has one." },
     },
@@ -385,9 +394,16 @@ export const REMEMBER_TOOL: FunctionTool = {
 export const isDay = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && new Date(`${value}T00:00:00Z`).toJSON()?.slice(0, 10) === value;
 
 /** The names a call of `recall` or `remember` is about, checked as data; undefined when it is no list of them. */
-export const namesOf = (value: unknown): string[] | undefined =>
-  Array.isArray(value) && value.length <= NAMES_MAX && value.every((name) => typeof name === "string" && name.trim().length >= 1 && name.length <= SUBJECT_NAME_MAX) ? (value as string[]) : undefined;
+export function namesOf(value: unknown): string[] | undefined {
+  const names = Array.isArray(value) && value.length <= NAMES_MAX ? value.map(nameFrom) : [undefined];
+  return names.every((name) => name !== undefined) ? names : undefined;
+}
 export const NAMES_RULE = "`about` is a list of at most 20 full names, each at most 200 characters, empty when it is about nobody.";
+
+/** Words that speak of somebody without a name, in English and German. Not "it", nor "sein", which is a verb too; "sie", "er" and "they" may be a thing. */
+const PRONOUNS = "he him his himself she her hers herself they them their theirs themselves er ihn ihm seine seiner seinen seinem seines sie ihr ihre ihrer ihren ihrem ihres ihnen".split(" ");
+/** The first of them in a statement about nobody, which would be told as anybody's. */
+export const pronounIn = (text: string) => wordsAmong(text, PRONOUNS)[0];
 
 /** The model's input to `remember`, checked as data; any other field of it counts for nothing. A string says what is wrong. */
 export function learnedOf(input: JsonObject): Learned | string {
@@ -396,6 +412,8 @@ export function learnedOf(input: JsonObject): Learned | string {
   const said = typeof given === "string" ? given.trim() : "";
   if (said.length < 1 || said.length > ENTRY_TEXT_MAX) return "`text` is 1 to 2,000 characters.";
   if (!about) return NAMES_RULE;
+  const word = about.length === 0 ? pronounIn(said) : undefined;
+  if (word !== undefined) return `"${word}" in it speaks of somebody or something it does not name, and \`about\` is empty. If you mean one person or company, list them and name them in the text. If not, name nobody for it: write out the thing you mean, or say it without that word.`;
   if (!FACT_KINDS.includes(kind as FactKind)) return `\`kind\` is one of ${FACT_KINDS.join(", ")}.`;
   if (until !== null && !isDay(until)) return "`until` is a day, YYYY-MM-DD.";
   return { text: said, about, kind: kind as FactKind, until };
