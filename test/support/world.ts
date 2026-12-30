@@ -23,7 +23,8 @@ import { PostgresInstanceModelStore } from "../../src/instance-models.js";
 import { PostgresCreditStore } from "../../src/credit.js";
 import { PostgresSessionSettingsStore } from "../../src/session-settings.js";
 import { startFakeAnthropic, startFakeMcp, startFakeSourceCheck, type FakeAnthropic, type FakeMcp, type FakeSourceCheck, type FakeTool } from "../../src/testing/index.js";
-import { createHostSourceCheck, createMemory, PostgresMemoryStore, type Memory } from "../../src/memory.js";
+import { createHostSourceCheck } from "../../src/sources.js";
+import { createMemoryService, type MemoryService } from "../../src/memory-service.js";
 import { emptyGoneTeams } from "../../src/deletion.js";
 import { database, newAgent, newProfile, sealerFor } from "./db.js";
 
@@ -87,10 +88,12 @@ export interface World {
   work: ReturnType<typeof createWork>;
   /** The coordinators (requirement 0005), their window 24 hours. */
   coordination: Coordination;
-  /** With `startWorld({ memory: true })`: the spaces' memory, and the host's source check it and the coordination ask. */
-  memory: Memory;
+  /** With `startWorld({ memory: true })`: the memory service, answering every recall `found`, its client, and the host's source check the coordination asks. */
+  memory: FakeMcp;
+  memoryService: MemoryService;
+  found: () => object | Promise<object>;
   sourceCheck: FakeSourceCheck;
-  /** The runner's and the memory's operator lines, as they would go to stderr. */
+  /** The runner's operator lines, as they would go to stderr. */
   logs: string[];
   scheduler: ReturnType<typeof createScheduler>;
   /** A team with an admin, a member and an agent on a Claude profile. */
@@ -128,7 +131,11 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
   const tools = createToolHub({ host: { url: world.host.url, token: async () => HOST_TOKEN }, connections: world.connections, sealer: world.sealer, now });
   world.work = createWork({ store: world.store, agents: world.agents, directory: world.directory, sealer: world.sealer, notifier, now });
   const check = memory ? (world.sourceCheck = await startFakeSourceCheck()) && createHostSourceCheck({ url: world.sourceCheck.url, token: async () => world.sourceCheck.token, timeoutMs: 500 }) : undefined;
-  if (check) world.memory = createMemory({ store: new PostgresMemoryStore(db), runs: world.store, connections: world.connections, sealer: world.sealer, check, now, log });
+  if (memory) {
+    world.found = () => ({ facts: [], documents: [], unassigned: [] });
+    world.memory = await startFakeMcp({ tools: [{ name: "recall", answer: async () => ({ text: "", structured: await world.found() }) }] });
+    world.memoryService = createMemoryService({ url: world.memory.url, token: async () => "token-at-the-memory-service-00000001", connections: world.connections });
+  }
   world.coordination = createCoordination({ store: new PostgresCoordinationStore(db), runs: world.store, agents: world.agents, directory: world.directory, connections: world.connections, sealer: world.sealer, work: world.work, notifier, now, ...(check ? { sourceCheck: check } : {}) });
   world.runner = createRunner({
     store: world.store,
@@ -140,12 +147,12 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
     instance: { models: world.instanceModels, credit: world.credit, keys: new Map([["anthropic", world.anthropic.apiKey]]) },
     notifier,
     coordination: world.coordination,
-    ...(check ? { memory: world.memory } : {}),
+    ...(memory ? { memoryService: world.memoryService } : {}),
     now,
     log,
     client: (choice, context) => createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: world.anthropic.url } : choice.target, context),
   });
-  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, ...(check ? { memory: world.memory } : {}), coordination: world.coordination, goneTeams: () => emptyGoneTeams(db), now, onError: (error) => { throw error; } });
+  world.scheduler = createScheduler({ store: world.store, agents: world.agents, directory: world.directory, runner: world.runner, credit: world.credit, coordination: world.coordination, goneTeams: () => emptyGoneTeams(db), now, onError: (error) => { throw error; } });
   world.tick = async () => {
     await Promise.all(await world.scheduler.tick());
   };
@@ -166,6 +173,7 @@ export async function startWorld({ memory = false }: { memory?: boolean } = {}):
     await world.anthropic.close();
     await world.host.close();
     await world.sourceCheck?.close();
+    await world.memory?.close();
     await db.close();
   };
   return world;

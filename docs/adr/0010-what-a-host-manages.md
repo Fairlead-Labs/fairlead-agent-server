@@ -73,8 +73,7 @@ it.
    their team's history. While the team is held, no run of the
    team starts: a run that would waits `queued`, as a run without credit
    does, and goes on when both holds are lifted. No model is called for
-   the team either: a waiting run's summary and a closed session's memory
-   proposal wait for the lift too. Reading stays possible. A hold is for
+   the team either: a waiting run's summary waits for the lift too. Reading stays possible. A hold is for
    a rule about the whole team, which no single route could carry: a
    message, an answer and a decided approval all start a run.
 7. **Everything else stays people's,** judged by this server from their

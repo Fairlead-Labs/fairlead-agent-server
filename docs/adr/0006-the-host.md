@@ -131,7 +131,7 @@ installation already knows.
   keeps that window under an hour; a bearer token lasts until it is
   changed, so the configuration reference recommends the identity.
 - The host reads a parked hand-over's need, after the in-hand rule, and
-  memory entries, as the agent it names: a leaked host credential reads
+  the memory, as the agent it names: a leaked host credential reads
   them for every team's agents of the host.
 - The host may name a second, narrower credential, its agent caller, for
   the part of it that serves its agents' tool calls: it lists, takes and

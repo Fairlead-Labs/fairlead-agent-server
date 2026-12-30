@@ -91,8 +91,7 @@
   one of them renewed is taken by the others.
 - **Safety controls.** A team admin may stop or pause any agent of the
   team, a personal one included. Editing a personal agent stays its
-  owner's. A paused agent's ended sessions wait for its resume
-  before their memory proposal is asked (requirement 0005).
+  owner's.
 - A personal agent's questions go to its owner by default.
 - **Behaviour:** the playbooks ship with the server and are refined in this
   repository for everyone. An agent's owner adds free-text instructions.
@@ -425,8 +424,7 @@ is held while either is set.
 - While a team is held, no run of the team starts: the scheduler passes
   it by and a claim is refused, so a run that would start waits `queued`,
   as a run without credit does, and goes on once both holds are lifted.
-  No model is called for the team: a waiting run's summary and a closed
-  session's memory proposal wait too. Triggers, messages, answers and
+  No model is called for the team: a waiting run's summary waits too. Triggers, messages, answers and
   decided approvals are taken as ever and leave their runs `queued`; a
   waiting run whose service task is due to be asked again is not asked
   until then. A run already working finishes its slice. Reading stays
@@ -514,9 +512,7 @@ is held while either is set.
   key the service refuses, and a 403 `insufficient_scope` mark the
   credential *needs sign-in*; the run waits in `auth_required`, and the
   next sign-in asks for the scope held plus the one missing.
-- A team may mark one connection as its **task service** and one as its
-  **memory** ([requirement 0005](0005-coordinators-and-memory.md); not
-  built yet).
+- A team may mark one connection as its **task service** (not built yet).
 - Where the host manages `connections`, a person's change to a team's
   connections or to its agents' credentials for them (adding, changing,
   removing, an OAuth sign-in started) is 403 `Managed by the host`; they
@@ -594,7 +590,7 @@ the services with the fake MCP server over real HTTP.
 | HM7 | Where the host manages `sessions`, its trigger with `message: { userId, text }` starts a session that is the person's: sealed, their message in the history and their `started`, the model reading a person's message, no host event; them as owner unless `ownerUserIds` names others; the reference again `200`. Negative: a person's `POST …/sessions` is 403; a user not in the team (another team's member, an unknown one), an empty or non-string text, no user, a non-object, another field, beside a body, sources, an actor, a session or an instruction, or while the host does not manage `sessions`: `400` and nothing started | `test/server/host-manages.test.ts` |
 | HM8 | Where the host manages `connections`, a team's connections and its agents' credentials are listed. Negative: adding or changing them is 403 `Managed by the host` | `test/server/host-manages.test.ts` |
 | HM9 | `PUT /teams/{team}/hold` by the host sets and lifts the host's hold, by an installation admin the manual hold, a second set keeping its time; members and installation admins read both, `held` and `since` the team's, whatever the host manages (with `hostManages` listing every kind too). Negative: a team's admin or member 403 `Installation admin required`, an outsider 404, no credential 401, a body other than `{ held: boolean }` 400 (one naming a hold included), a team the directory lacks 404; another team's holds are its own | `test/server/host-manages.test.ts` |
-| HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary and a closed session's memory proposal wait too, under either hold alone) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/memory.test.ts` › ADR 0010, rule 6 |
+| HM10 | While a team is held, a trigger, a message, an answer and a decided approval leave their runs `queued`, no model is called (a waiting run's summary waits too, under either hold alone) and no task polled, the session readable; another team works on; lifted, they go on | `test/server/host-manages.test.ts`; `test/runner.test.ts` › ADR 0010, rule 6 |
 | HM11 | A held team's queued run is not claimed, and is once lifted; both holds go with a team the directory no longer has. Negative: one team's holds neither hold, lift nor show for another; row-level security keeps their rows to their team | `test/stores.test.ts`, `test/runner.test.ts` (DA6) |
 | HM14 | A manual hold names the installation admin who set it, a second set keeping the first, and the hold's answer says so (`manual.by`); each change a call's own write made is announced to the host webhook as `hold.set` / `hold.lifted` with the team and the user of the admin who made it, the server's entry point handing its notifier to the API. Negative: a repeated set or lift, the host's own set and lift and a refused call announce nothing; the host's hold names no one (the table refuses it); a manual hold from before names no one | `test/server/host-manages.test.ts`, `test/migrations.test.ts` |
 | HM13 | A team has two holds, the host's and the manual one, set and lifted apart; it is held while either is set, `since` the earlier; a claim is refused under either alone; a hold from before the two became the host's; a team keeps one hold of each kind. Negative: the host's lift leaves a manual hold and an installation admin's lift the host's, the team held; another team's holds and lifts reach neither; a second hold of a kind, another kind or none is refused by the table; row-level security keeps both to their team | `test/stores.test.ts`, `test/server/host-manages.test.ts`, `test/migrations.test.ts`, `test/runner.test.ts` (DA6) |

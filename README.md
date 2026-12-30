@@ -17,10 +17,9 @@ sessions, the coordinator setting, the directory, connections), which
 people then no longer change here. A space may switch on a coordinator that takes the agents'
 hand-overs (also for agents that run at the host, parked until it takes them
 or the session's people withdraw them)
-and may ask active sessions a side question. A space keeps a
-memory its people confirm and its agents recall; an installation may name a
-memory service instead, where agents save what they learn themselves and
-people decide what replaces a fact. Usage limits are next
+and may ask active sessions a side question. An installation may
+name a memory service: then agents save what they learn and recall it, by
+whom it is about, and people decide what replaces a fact. Usage limits are next
 (see *Not built yet*).
 
 ## What is here
@@ -38,9 +37,9 @@ people decide what replaces a fact. Usage limits are next
 | `src/agents.ts`, `src/profiles.ts` | Agents (team and personal) and model profiles, and the runner's view of them; each agent's name, owner and removal in the directory, written here in the same transaction, and the agents a host names |
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
 | `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents (derived from the directory), the hand-overs parked with them, given back or withdrawn |
-| `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
+| `src/sources.ts` | Where what an agent knows comes from: the sources of steps and triggers, what a session drew on, and the host's source check |
 | `src/subjects.ts` | Whom the memory is about: what the host names, what a session settled, and the host's word on it |
-| `src/memory-service.ts` | The client of a memory service in place of `src/memory.ts`'s entries: recall, the agents' `remember`, what people list, decide and delete there |
+| `src/memory-service.ts` | The client of the memory service: recall, the agents' `remember`, what people list, decide and delete there |
 | `src/notes.ts` | A personal agent's notes, with a memory service: which its owner decides on, their list, and the hand-over of what they share |
 | `src/notify.ts` | What the server announces; the host webhook |
 | `src/keys.ts` | A key per team, sealing transcripts, summaries and model keys; wrapped by a key service (Cloud KMS) or a local key |
@@ -77,6 +76,22 @@ runtime and Postgres, no particular cloud.
   outbox for webhook events.
 - An adapter for the host's record of calls (`RunCallLog`).
 
+## Upgrading
+
+What an installation has to know that comes from an earlier version:
+
+- **The server's own memory is gone.** Without `MEMORY_URL` there is no
+  memory: no `recall`, no `remember`, no proposal at a session's end, and
+  its routes are `404`. Its entries are not carried over. They stay in the
+  database, read by nobody, until their team is deleted.
+- **The memory goes by whom it is about.** Set `HOST_SUBJECTS_URL`
+  ([configuration](docs/configuration.md)): without it nothing is read or
+  saved about any person or company. `recall`, `remember` and the recall of
+  the host's own agents need `about`.
+- **Notes of personal agents that were waiting** for their owner or for the
+  service named people by name alone: those lapse, and nothing of them is
+  saved.
+
 ## Documents
 
 Requirements (what it does, with criteria mapped to tests):
@@ -101,7 +116,7 @@ Decisions:
 - [ADR 0009 Agents in the shared directory, written by this server](docs/adr/0009-agents-in-the-directory.md) (proposed)
 - [ADR 0010 What a host manages, people no longer change here](docs/adr/0010-what-a-host-manages.md) (proposed)
 - [ADR 0011 Model profiles are the organization's](docs/adr/0011-organization-profiles.md) (proposed)
-- [ADR 0012 A memory service in place of the server's own memory](docs/adr/0012-a-memory-service.md) (proposed)
+- [ADR 0012 A memory service keeps a space's memory](docs/adr/0012-a-memory-service.md)
 - [ADR 0013 Whom the memory is about](docs/adr/0013-whom-the-memory-is-about.md)
 
 Also: [configuration](docs/configuration.md) and the

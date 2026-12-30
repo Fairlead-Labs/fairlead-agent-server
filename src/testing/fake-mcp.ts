@@ -37,7 +37,7 @@ export interface FakeTool {
   /** A scope the token must hold, else 403 `insufficient_scope`. */
   scope?: string;
   /** Throwing answers 502 with no body: the call cut off on its way back. */
-  answer(args: Record<string, unknown>, request: FakeMcpRequest): FakeToolAnswer | FakeTask;
+  answer(args: Record<string, unknown>, request: FakeMcpRequest): FakeToolAnswer | FakeTask | Promise<FakeToolAnswer>;
 }
 
 export interface FakeMcpRequest {
@@ -99,7 +99,7 @@ export async function startFakeMcp(options: FakeMcpOptions): Promise<FakeMcp> {
   let origin = "";
 
   const server = createServer((incoming, outgoing) => {
-    void read(incoming).then((raw) => {
+    void read(incoming).then(async (raw) => {
       const url = new URL(incoming.url ?? "/", origin);
       const headers = Object.fromEntries(Object.entries(incoming.headers).map(([name, value]) => [name, Array.isArray(value) ? value.join(", ") : (value ?? "")]));
       let body: any;
@@ -230,7 +230,7 @@ export async function startFakeMcp(options: FakeMcpOptions): Promise<FakeMcp> {
         const args = (message.params?.["arguments"] ?? {}) as Record<string, unknown>;
         let answer: FakeToolAnswer | FakeTask;
         try {
-          answer = tool.answer(args, request);
+          answer = await tool.answer(args, request);
         } catch {
           outgoing.writeHead(502);
           return outgoing.end();

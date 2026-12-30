@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 
 /**
  * The host's source check over loopback HTTP, for tests (requirement 0005,
- * *The memory*): `POST` with the configured bearer, `{ teamId, agentId,
+ * *Checked against the host*): `POST` with the configured bearer, `{ teamId, agentId,
  * sources }` of at most 100, answered `{ readable }` in order by the
  * test's `readable` rule; with `whose: true` whose they are, `{ owners }` by
  * its `owner` rule. `mode` makes it fail (500), answer malformed, or

@@ -4,7 +4,7 @@ import type { Directory } from "./directory/index.js";
 import type { TeamSealer } from "./keys.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { agentHold } from "./runner.js";
-import type { Source } from "./memory.js";
+import type { Source } from "./sources.js";
 import { hostNames, openQuestion, sealedNames, type CurrentSubject, type HostSubjects, type Subject, type SubjectRef } from "./subjects.js";
 import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, type Run, type RunStore, type Session, type SessionLabels, type TeamRunStore, type Trigger } from "./store.js";
 

@@ -3,7 +3,7 @@ import { ACTIVE_SESSIONS_SQL } from "./agents.js";
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { SealedValue } from "./keys.js";
 import type { AgentRunReader, RunAdmission } from "./runs.js";
-import type { Source } from "./memory.js";
+import type { Source } from "./sources.js";
 
 /**
  * The work store (requirements 0001 and 0004): sessions, the triggers they
@@ -221,7 +221,7 @@ export interface Step {
   /** An instance model's call (requirement 0006): its model and cost in micro-euros; null on a team's own account. */
   instanceModelId: string | null;
   costMicros: number | null;
-  /** A tool step's sources (requirement 0005, *The memory*): what its answer named, the team connection bound to the agent, a recall's entries'; null when unknown. */
+  /** A tool step's sources (requirement 0005, *Sources per step*): what its answer named, the team connection bound to the agent, a recall's; null when unknown. */
   sources: Source[] | null;
 }
 /** A step as stored: the cache tokens, model and cost only for a model call; its sources set once its answer came. */
@@ -363,7 +363,7 @@ export interface TeamRunStore {
 
   /** Stored before the next; a step's number is unique in its run. */
   insertStep(step: NewStep): Promise<void>;
-  /** A step's sources, once its answer came (requirement 0005, *The memory*). */
+  /** A step's sources, once its answer came (requirement 0005, *Sources per step*). */
   setStepSources(stepId: string, sources: Source[] | null): Promise<void>;
   /** A call's sources on every tool step of the run that made it (a retry, a task's polls) whose sources are still unknown. */
   setCallSources(runId: string, toolCallId: string, sources: Source[]): Promise<void>;
@@ -388,16 +388,12 @@ export interface TeamRunStore {
 
   /**
    * Drops transcripts, summaries, results and delivered triggers' bodies of
-   * runs ended before `before`, and the lines of memory proposals made
-   * before it (an open one dropped, stamped `at`), and the names settled in
+   * runs ended before `before`, the lines of memory proposals an earlier
+   * version left (an open one dropped, stamped `at`), and the names settled in
    * sessions nothing happened in since (all of one or none: some alone could
    * make two of a name look like one); answers how many runs.
-   * The summaries of `keepSummaries`' runs stay (a memory's: those a
-   * proposal still to be made will read).
    */
-  purgeTranscripts(before: Date, options?: { at?: Date; keepSummaries?: readonly string[] }): Promise<number>;
-  /** Agents' sessions still awaiting their proposal (open, or closed since `since`, none made, applied or dropped) that hold a summary of a run ended before `endedBefore`. */
-  awaitingProposal(since: Date, endedBefore: Date): Promise<string[]>;
+  purgeTranscripts(before: Date, options?: { at?: Date }): Promise<number>;
 }
 
 export type RunStore = TeamScoped<TeamRunStore> & AgentRunReader;
@@ -1183,27 +1179,13 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string, coordinator: row["coordinator"] as boolean }));
   }
 
-  async awaitingProposal(since: Date, endedBefore: Date) {
-    const { rows } = await this.tx((tx) =>
-      tx.query<{ id: string }>(
-        `SELECT s.id FROM sessions s JOIN agents a ON a.team_id = s.team_id AND a.id = s.agent_id
-          WHERE s.team_id = $1 AND a.kind = 'agent' AND (s.state = 'open' OR s.closed_at >= $2)
-            AND NOT EXISTS (SELECT 1 FROM memory_proposals p WHERE p.team_id = s.team_id AND p.session_id = s.id AND (p.lines IS NOT NULL OR p.applied_at IS NOT NULL OR p.dropped_at IS NOT NULL))
-            AND EXISTS (SELECT 1 FROM runs r WHERE r.team_id = s.team_id AND r.session_id = s.id AND r.summary IS NOT NULL AND r.ended_at < $3)
-          ORDER BY s.id`,
-        [this.teamId, since.toISOString(), endedBefore.toISOString()],
-      ),
-    );
-    return rows.map((row) => row.id);
-  }
-
-  async purgeTranscripts(before: Date, { at = new Date(), keepSummaries = [] }: { at?: Date; keepSummaries?: readonly string[] } = {}) {
+  async purgeTranscripts(before: Date, { at = new Date() }: { at?: Date } = {}) {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<{ id: string }>(
-        `UPDATE runs SET transcript = NULL, summary = CASE WHEN id = ANY($3::uuid[]) THEN summary END, result = NULL, version = version + 1
-         WHERE team_id = $1 AND state IN ('completed', 'cancelled', 'failed') AND ended_at < $2 AND (transcript IS NOT NULL OR result IS NOT NULL OR (summary IS NOT NULL AND NOT id = ANY($3::uuid[])))
+        `UPDATE runs SET transcript = NULL, summary = NULL, result = NULL, version = version + 1
+         WHERE team_id = $1 AND state IN ('completed', 'cancelled', 'failed') AND ended_at < $2 AND (transcript IS NOT NULL OR result IS NOT NULL OR summary IS NOT NULL)
          RETURNING id`,
-        [this.teamId, before.toISOString(), keepSummaries],
+        [this.teamId, before.toISOString()],
       );
       await tx.query(
         `UPDATE memory_proposals SET lines = NULL, dropped_at = CASE WHEN applied_at IS NULL THEN COALESCE(dropped_at, $3) ELSE dropped_at END

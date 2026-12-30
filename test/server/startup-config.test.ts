@@ -149,7 +149,7 @@ describe("the entry point", () => {
     expect(output).toContain("fairlead-agent-server listening on port");
     expect(output).toContain("host tools none; host triggers none; host agent caller none; host webhook none");
     expect(output).toContain("host source check none");
-    expect(output, "ME5: without a memory service").toContain("memory the server's own");
+    expect(output, "ME1: without a memory service").toContain("memory none");
   });
 
   it.each([

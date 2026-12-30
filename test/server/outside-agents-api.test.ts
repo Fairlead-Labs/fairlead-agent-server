@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Agent } from "../../src/agents.js";
-import { inTeam } from "../../src/db/sql-database.js";
-import type { HostSource, Source } from "../../src/memory.js";
+import type { HostSource, Source } from "../../src/sources.js";
 import { createApiApp } from "../../src/server/api.js";
 import { createOidcVerifier } from "../../src/server/oidc.js";
 import { hostTokenSender } from "../../src/server/senders.js";
@@ -43,7 +42,7 @@ beforeAll(async () => {
       sealer: w.sealer,
       work: w.work,
       coordination: w.coordination,
-      memory: w.memory,
+      memoryService: w.memoryService,
       sessionSettings: w.sessionSettings,
       senders: hostTokenSender(HOST_TOKEN),
       agentCallers: hostTokenSender(AGENT_CALLER_TOKEN),
@@ -263,7 +262,7 @@ describe("the host's agent caller (requirement 0005, OA10)", () => {
     expect((await request(AGENT_CALLER, "GET", `${t.base}/hand-overs`)).body.handOvers.map((h: { id: string }) => h.id).sort()).toEqual([first.handOverId, second.handOverId].sort());
     expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${first.handOverId}/take`)).status).toBe(200);
     expect((await request(AGENT_CALLER, "POST", `${t.base}/hand-overs/${second.handOverId}/decline`)).status).toBe(204);
-    expect(await request(AGENT_CALLER, "POST", `${t.base}/recall`, { query: "invoices" })).toEqual({ status: 200, body: { entries: [] } });
+    expect(await request(AGENT_CALLER, "POST", `${t.base}/recall`, { query: "invoices", about: [] })).toEqual({ status: 200, body: { entries: [], documents: [], unassigned: [] } });
   });
 
   it("negative (OA10): the agent caller names, renames or removes no agent and sends no trigger", async () => {
@@ -363,49 +362,29 @@ describe("parked hand-overs through the host (requirement 0005, OA3–OA5)", () 
 });
 
 describe("recall as an agent of the host (requirement 0005, OA6)", () => {
-  async function remember(teamId: string, text: string, sources: Source[]) {
-    const id = randomUUID();
-    const sealed = await w.sealer.seal(teamId, "memory", text);
-    await inTeam(w.db, teamId, (tx) =>
-      tx.query("INSERT INTO memory_entries (id, team_id, text, sources, origin, confirmed_by, created_at, updated_at) VALUES ($1, $2, $3, $4, 'task:p1:t1', 'someone', $5, $5)", [id, teamId, JSON.stringify(sealed), JSON.stringify(sources), w.at.toISOString()]),
-    );
-    return id;
-  }
+  const recall = (path: string, body: object = { query: "invoices", about: [] }) => request(HOST, "POST", `${path}/recall`, body);
 
-  it("OA6: recall answers the entries whose every source the agent may read, with their sources and origin: host sources the check confirms for it, and entries with none", async () => {
+  it("OA6: recall asks the memory service as that agent, and answers what it finds with its sources and origin", async () => {
     const t = await team();
-    allowed.add(`${t.ledger}:b2s`);
-    const confirmed = await remember(t.teamId, "Invoices from ACME go to ledger 4", [S("b2s")]);
-    const told = await remember(t.teamId, "Invoices are booked on Fridays", []);
-    const recalled = await request(HOST, "POST", `${t.base}/recall`, { query: "where do invoices go" });
-    expect(recalled.status).toBe(200);
-    expect(recalled.body.entries).toEqual(
-      expect.arrayContaining([
-        { id: confirmed, text: "Invoices from ACME go to ledger 4", sources: [S("b2s")], origin: "task:p1:t1" },
-        { id: told, text: "Invoices are booked on Fridays", sources: [], origin: "task:p1:t1" },
-      ]),
-    );
-    expect(recalled.body.entries).toHaveLength(2);
+    w.memory.requests.splice(0);
+    const found = { fact: randomUUID(), text: "Invoices from ACME go to ledger 4", about: [], kind: "fact", sources: [S("b2s")], origin: "task:p1:t1", learnedAt: w.at.toISOString(), why: {} };
+    w.found = () => ({ facts: [found], documents: [], unassigned: [] });
+    expect(await recall(t.base)).toEqual({ status: 200, body: { entries: [{ id: found.fact, text: found.text, about: [], sources: found.sources, origin: found.origin }], documents: [], unassigned: [] } });
+    expect(w.memory.requests.map((r) => [r.headers["fairlead-team"], r.headers["fairlead-agent"]])).toEqual([[t.teamId, t.ledger]]);
+    w.found = () => ({ facts: [], documents: [], unassigned: [] });
   });
 
-  it("negative (OA6): an entry with a host source the check denies (or a failed check), one bound to another agent, another team's: never; an empty, long or missing query 400; an unknown or removed agent 404", async () => {
+  it("negative (OA6): an empty, long or missing query 400; an unknown, removed or hosted agent 404, and another team's; the service asked nothing", async () => {
     const t = await team();
-    const CANARY = `canary-${randomUUID()}`;
-    allowed.add(`${t.clerk.id}:ZGVuaWVk`);
-    await remember(t.teamId, `Invoices ${CANARY} denied`, [S("ZGVuaWVk")]);
-    await remember(t.teamId, `Invoices ${CANARY} bound`, [{ connection: "@host", agent: t.clerk.id }]);
     const other = await team();
-    await remember(other.teamId, `Invoices ${CANARY} elsewhere`, []);
-    expect(await request(HOST, "POST", `${t.base}/recall`, { query: "invoices" })).toEqual({ status: 200, body: { entries: [] } });
-    allowed.add(`${t.ledger}:ZGVuaWVk`);
-    w.sourceCheck.mode = "fail";
-    expect((await request(HOST, "POST", `${t.base}/recall`, { query: "invoices" })).body).toEqual({ entries: [] });
-    for (const bad of [{}, { query: "" }, { query: "x".repeat(2001) }, { query: 7 }, { query: "invoices", extra: 1 }])
-      expect((await request(HOST, "POST", `${t.base}/recall`, bad)).status, JSON.stringify(bad)).toBe(400);
-    expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${randomUUID()}/recall`, { query: "invoices" })).status).toBe(404);
-    expect((await request(HOST, "POST", `/teams/${t.teamId}/outside-agents/${t.clerk.id}/recall`, { query: "invoices" })).status, "a hosted agent recalls in its runs").toBe(404);
+    w.memory.requests.splice(0);
+    for (const bad of [{}, { query: "" }, { query: "x".repeat(2001) }, { query: 7 }, { query: "invoices", extra: 1 }]) expect((await recall(t.base, { about: [], ...bad })).status, JSON.stringify(bad)).toBe(400);
+    expect((await recall(`/teams/${t.teamId}/outside-agents/${randomUUID()}`)).status).toBe(404);
+    expect((await recall(`/teams/${other.teamId}/outside-agents/${t.ledger}`)).status, "another team's").toBe(404);
+    expect((await recall(`/teams/${t.teamId}/outside-agents/${t.clerk.id}`)).status, "a hosted agent recalls in its runs").toBe(404);
     await request(HOST, "DELETE", t.named);
-    expect((await request(HOST, "POST", `${t.base}/recall`, { query: "invoices" })).status).toBe(404);
+    expect((await recall(t.base)).status).toBe(404);
+    expect(w.memory.requests).toEqual([]);
   });
 });
 

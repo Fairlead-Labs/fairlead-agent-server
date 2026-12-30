@@ -586,14 +586,12 @@ const COORDINATOR = [
 ];
 
 /**
- * A space's memory (requirement 0005, ME1–ME4, ADR 0005 §8–10): its
- * entries, each text sealed, its sources (the host's `{ feature, kind, id }`
- * or `{ connection, agent }` for a source without a check, a team
- * connection named by its id) and the origin it was learned in; the
- * proposals a session's end makes, their lines sealed, written only when an
- * owner applies them (a claim interrupted is taken up again, three counted
- * attempts at most, one that made no model call not counted). A step keeps the sources
- * its call's answer named (null: unknown), for recall and the in-hand rule.
+ * A step keeps the sources its call's answer named (the host's `{ feature,
+ * kind, id }` or `{ connection, agent }` for a source without a check, a team
+ * connection named by its id; null: unknown), for the memory and the in-hand
+ * rule (requirement 0005, *Sources per step*). `memory_entries` and
+ * `memory_proposals` held the memory this server once kept itself: nothing
+ * reads them any more, and they go with their team (ME1).
  */
 const MEMORY = [
   `ALTER TABLE steps ADD COLUMN sources jsonb`,

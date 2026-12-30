@@ -11,9 +11,9 @@ import { createMcpClient, McpAuthError } from "../mcp/client.js";
 import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover, exchangeCode, OAuthError, type AuthorizationServer } from "../mcp/oauth.js";
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
-import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
+import { hostSourcesOf } from "../sources.js";
 import { isSubjectId, openQuestion, recallIds, subjectRefOf, subjectsOf, type HostSubjects, type SubjectRef } from "../subjects.js";
-import { DECISIONS, isDay, MemoryServiceError, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict } from "../memory-service.js";
+import { DECISIONS, isDay, MemoryServiceError, recalledEntry, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict } from "../memory-service.js";
 import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
@@ -41,9 +41,8 @@ import { managedGuard, type ManagedKind } from "./managed.js";
  * `personalSessions: owner` a personal agent's sessions are its owner's
  * alone. A space's admins switch its coordinator and every member reads
  * its setting; its records are read, never edited (requirement 0005). The
- * space's memory is read by what each person could recall and changed only
- * by applying a proposal (requirement 0005, ME1, ME4); with a memory service
- * the space's admins decide what waits there and delete facts (ME8). A space
+ * space's memory, where there is a memory service, every member reads whole
+ * and its admins decide what waits there (requirement 0005, ME8). A space
  * the caller is not in is 404. Secrets are write-only. The host's triggers come in by its own
  * credential, and the OAuth callback by its state. A team has two holds,
  * the host's and an installation admin's manual one, each set and lifted
@@ -61,9 +60,7 @@ export interface ApiDependencies {
   work: Work;
   /** The spaces' coordinators (requirement 0005); without it their routes are 404. */
   coordination?: Coordination;
-  /** The spaces' memory (requirement 0005, ME1, ME4); without it its routes are 404. */
-  memory?: Memory;
-  /** A memory service in place of `memory`'s own entries (requirement 0005, ME5, ME8; ADR 0012); needs `memory` for who may read what. */
+  /** The memory service (requirement 0005, ME5, ME8; ADR 0012); without it the memory's routes are 404. */
   memoryService?: MemoryService;
   /** The notes of personal agents waiting for their owners (ME10), with a memory service. */
   notes?: Notes;
@@ -330,7 +327,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (error instanceof UnknownProfileError) return c.json({ error: "Unknown profile" }, 400);
     if (error instanceof CoordinationError) return c.json({ error: "Invalid request" }, 400);
     if (error instanceof MemoryServiceError) {
-      deps.memory?.log(`fairlead-agent-server: the memory service gave no answer to use (${error.name})`);
+      console.error(`fairlead-agent-server: the memory service gave no answer to use (${error.name})`);
       return c.json({ error: "Memory unavailable" }, 503);
     }
     if (error instanceof WorkError) {
@@ -602,22 +599,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.post("/teams/:teamId/outside-agents/:agentId/recall", async (c) => {
     const host = await outsideAgentFor(c);
     if ("response" in host) return host.response;
-    if (!deps.memory) return c.json({ error: "Not found" }, 404);
+    if (!deps.memoryService) return c.json({ error: "Not found" }, 404);
     const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
     const query = given["query"];
-    if (!only(given, deps.memoryService ? ["query", "about"] : ["query"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
-    if (deps.memoryService) {
-      const about = Array.isArray(given["about"]) && given["about"].length <= 100 ? given["about"].map(subjectRefOf) : [undefined];
-      if (about.includes(undefined)) return c.json({ error: "Invalid request" }, 400);
-      const { facts, documents, unassigned } = await deps.memoryService.recall(host.teamId, host.agentId, query, recallIds(await currentSubjects(deps.subjects, host.teamId, host.agentId, about as SubjectRef[])));
-      const pointer = ({ name, path, where, opening, source, unsettled }: (typeof documents)[number]) => ({ name, path, where, opening, source, ...(unsettled ? { unsettled } : {}) });
-      return c.json({
-        entries: facts.map(({ fact, text, about, sources, origin, underReview }) => ({ ...recalledEntry({ id: fact, text, sources, origin }), about, ...(underReview ? { underReview } : {}) })),
-        documents: documents.map(pointer),
-        unassigned: unassigned.map(pointer),
-      });
-    }
-    return c.json({ entries: (await deps.memory.recall(host.teamId, host.agentId, query)).map(recalledEntry) });
+    if (!only(given, ["query", "about"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
+    const about = Array.isArray(given["about"]) && given["about"].length <= 100 ? given["about"].map(subjectRefOf) : [undefined];
+    if (about.includes(undefined)) return c.json({ error: "Invalid request" }, 400);
+    const { facts, documents, unassigned } = await deps.memoryService.recall(host.teamId, host.agentId, query, recallIds(await currentSubjects(deps.subjects, host.teamId, host.agentId, about as SubjectRef[])));
+    const pointer = ({ name, path, where, opening, source, unsettled }: (typeof documents)[number]) => ({ name, path, where, opening, source, ...(unsettled ? { unsettled } : {}) });
+    return c.json({ entries: facts.map(recalledEntry), documents: documents.map(pointer), unassigned: unassigned.map(pointer) });
   });
 
   app.get("/oauth/client-metadata.json", (c) => c.json(clientMetadata(metadataUrl, redirectUri)));
@@ -1382,26 +1372,21 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(await deps.coordination.recordView(teamOf(c), record));
   });
 
-  // ---- the memory (requirement 0005, ME1, ME4, ME8): entries read and deleted, proposals applied by the session's owners; with a memory service its facts, decided and deleted by admins
+  // ---- the memory (requirement 0005, ME8): its facts and documents, decided on by admins, and the notes of the reader's own agents
 
   // Everyone in the space sees the whole memory; what an agent recalls is its sources' matter.
-  const entryView = ({ id, text, sources, origin, entry }: Awaited<ReturnType<Memory["opened"]>>[number]) => ({ id, text, sources, origin, confirmedBy: entry.confirmedBy, createdAt: entry.createdAt, updatedAt: entry.updatedAt });
-
   app.get("/teams/:teamId/memory", async (c) => {
     const role = await roleIn(c);
-    if (!deps.memory || !role) return notFound(c, "Team not found");
-    if (deps.memoryService) {
-      // With `about`, the facts about these ids alone; whoever asks knows them from the host.
-      const about = c.req.query("about")?.split(",");
-      check(about === undefined || (about.length <= 100 && about.every(isSubjectId)));
-      const [facts, documents] = await Promise.all([deps.memoryService.facts(teamOf(c), about), about ? undefined : deps.memoryService.documents(teamOf(c))]);
-      const settled = role === "admin" ? await settledFrom(c) : undefined;
-      const from = settled && later(settled.get(me(c)));
-      // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
-      const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
-      return c.json({ service: true, facts: seen, ...(documents ? { documents } : {}), mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
-    }
-    return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
+    if (!deps.memoryService || !role) return notFound(c, "Team not found");
+    // With `about`, the facts about these ids alone; whoever asks knows them from the host.
+    const about = c.req.query("about")?.split(",");
+    check(about === undefined || (about.length <= 100 && about.every(isSubjectId)));
+    const [facts, documents] = await Promise.all([deps.memoryService.facts(teamOf(c), about), about ? undefined : deps.memoryService.documents(teamOf(c))]);
+    const settled = role === "admin" ? await settledFrom(c) : undefined;
+    const from = settled && later(settled.get(me(c)));
+    // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
+    const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
+    return c.json({ service: true, facts: seen, ...(documents ? { documents } : {}), mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
   });
 
   /** Of these facts, those only the person's own agents saved (ME11): theirs to delete. */
@@ -1553,72 +1538,29 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return gone ? c.body(null, 204) : c.json({ error: "Changed meanwhile" }, 409);
   });
 
-  app.delete("/teams/:teamId/memory/:entryId", async (c) => {
-    const role = await roleIn(c);
-    if (!deps.memory || !role) return notFound(c, "Team not found");
-    const entry = await deps.memory.store.forTeam(teamOf(c)).findEntry(c.req.param("entryId"));
-    if (!entry) return notFound(c, "Entry not found");
-    // The space's admins delete any entry, whoever confirmed one that one.
-    if (role !== "admin" && entry.confirmedBy !== me(c)) return forbidden(c, "Team admin required");
-    await deps.memory.store.forTeam(teamOf(c)).deleteEntry(entry.id);
-    return c.body(null, 204);
-  });
-
-  /** A proposal and its session, when the reader may read that session; `owns`: one of its owners (none: the whole space). */
-  const proposalOf = async (c: Context<Env>, proposal: MemoryProposal, settings: EffectiveSessionSettings, seen?: Map<string, Agent | undefined>) => {
-    const session = await store.forTeam(teamOf(c)).findSession(proposal.sessionId);
-    if (!session || (await hidden(teamOf(c), session, me(c), settings, seen))) return undefined;
-    return { session, owns: proposal.ownerUserIds.length === 0 || proposal.ownerUserIds.includes(me(c)) };
-  };
-  const proposalView = async (c: Context<Env>, proposal: MemoryProposal, session: Session, owns: boolean, retentionDays: number) => {
-    let opened;
-    try {
-      opened = await deps.memory!.linesOf(teamOf(c), proposal);
-    } catch {
-      // Lines that do not open (their key gone) leave this proposal out, never the list.
-      deps.memory!.log("fairlead-agent-server: a memory proposal's lines did not open; left out");
-      return undefined;
-    }
-    const lines = opened.map((line, i) => ({ n: i + 1, ...line }));
-    return { id: proposal.id, sessionId: proposal.sessionId, agentId: session.agentId, origin: session.origin, ownerUserIds: proposal.ownerUserIds, lines, createdAt: proposal.createdAt, expiresAt: deps.memory!.expiresAt(proposal, retentionDays), mayApply: owns };
-  };
+  // What the reader's own agents noted (ME10).
   app.get("/teams/:teamId/memory/proposals", async (c) => {
-    const role = await roleIn(c);
-    if (!deps.memory || !role) return notFound(c, "Team not found");
-    const retentionDays = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    // With a memory service agents save themselves: nothing is proposed but what the person's own agents noted (ME10).
-    if (deps.memoryService) return c.json({ proposals: (await deps.notes?.waiting(teamOf(c), me(c), retentionDays)) ?? [] });
-    const settings = await deps.sessionSettings.forTeam(teamOf(c)).effective();
-    const seen = new Map<string, Agent | undefined>();
-    const proposals = [];
-    for (const proposal of await deps.memory.store.forTeam(teamOf(c)).listOpenProposals()) {
-      const found = deps.memory.isOpen(proposal, retentionDays) ? await proposalOf(c, proposal, settings, seen) : undefined;
-      const view = found && (await proposalView(c, proposal, found.session, found.owns, retentionDays));
-      if (view) proposals.push(view);
-    }
-    return c.json({ proposals });
+    if (!deps.notes || !(await roleIn(c))) return notFound(c, "Team not found");
+    return c.json({ proposals: await deps.notes.waiting(teamOf(c), me(c), (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS) });
   });
 
   app.post("/teams/:teamId/memory/proposals/:proposalId/apply", async (c) => {
-    if (!deps.memory || !(await roleIn(c))) return notFound(c, "Team not found");
-    // With a memory service a list is a session's notes, and its agent's owner alone decides on them (ME10).
-    const session = deps.notes ? await store.forTeam(teamOf(c)).findSession(c.req.param("proposalId")) : undefined;
-    const proposal = deps.memoryService ? undefined : await deps.memory.store.forTeam(teamOf(c)).findProposal(c.req.param("proposalId"));
-    const found = proposal && (await proposalOf(c, proposal, await deps.sessionSettings.forTeam(teamOf(c)).effective()));
-    if (deps.memoryService ? !session || (await agents.forTeam(teamOf(c)).findAgent(session.agentId))?.ownerUserId !== me(c) : !found) return notFound(c, "Proposal not found");
-    if (found && !found.owns) return forbidden(c, "Not an owner");
+    if (!deps.notes || !(await roleIn(c))) return notFound(c, "Team not found");
+    // A list is a session's notes, and its agent's owner alone decides on them (ME10).
+    const session = await store.forTeam(teamOf(c)).findSession(c.req.param("proposalId"));
+    if (!session || (await agents.forTeam(teamOf(c)).findAgent(session.agentId))?.ownerUserId !== me(c)) return notFound(c, "Proposal not found");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
     // A note's answer names it by its own id: its number may be a later note's by now. An edit may say its last day too.
     const answers = (given["lines"] as Json[]).map((line) => {
-      check(typeof line === "object" && line !== null && only(line, session ? ["id", "n", "action", "text", ...(line["action"] === "edit" ? ["until"] : [])] : ["n", "action", "text"]) && (!session || (typeof line["id"] === "string" && UUID.test(line["id"]))) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
+      check(typeof line === "object" && line !== null && only(line, ["id", "n", "action", "text", ...(line["action"] === "edit" ? ["until"] : [])]) && typeof line["id"] === "string" && UUID.test(line["id"]) && Number.isInteger(line["n"]) && ["save", "edit", "discard"].includes(line["action"] as string));
       check(line["text"] === undefined || typeof line["text"] === "string");
       const until = line["until"] as string | null | undefined;
       check(until === undefined || until === null || isDay(until));
       return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}), ...(until === undefined ? {} : { until }) };
     });
     const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!, me(c), answers, days));
+    const outcome = await deps.notes.decide(teamOf(c), session, me(c), answers, days);
     if (outcome === "invalid") return c.json({ error: "Invalid request" }, 400);
     if (outcome === "closed") return c.json({ error: "Closed" }, 409);
     if (outcome === "host") return c.json({ error: "Host unavailable" }, 503);

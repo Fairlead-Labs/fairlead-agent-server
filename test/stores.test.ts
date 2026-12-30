@@ -667,19 +667,19 @@ describe("the credit store (requirement 0006)", () => {
     expect((await credit.reserve(randomUUID(), { ...call, micros: 860 })).ok).toBe(true);
   });
 
-  it("CR10: a call of no run (a memory proposal's) keeps its reserve whatever runs end, until it is charged or released", async () => {
+  it("CR10: a call of no run (a shared note's question) keeps its reserve whatever runs end, until it is charged or released", async () => {
     const { teamId, run } = await queuedRun();
     const credit = stores().forTeam(teamId);
     await credit.setOverride(1_000, at);
     const call = { month: "2026-11", agentId: run.agentId, userId: null };
-    const proposal = await credit.reserve(null, { ...call, micros: 600 });
-    if (!proposal.ok) throw new Error("not reserved");
+    const question = await credit.reserve(null, { ...call, micros: 600 });
+    if (!question.ok) throw new Error("not reserved");
     const current = (await runs.forTeam(teamId).findRun(run.id))!;
     await runs.forTeam(teamId).updateRun(run.id, current.version, { state: "cancelled", endedAt: T0, stopReason: "stopped" });
-    // The next reserve sweeps ended runs' reserves: the proposal's stays and counts.
+    // The next reserve sweeps ended runs' reserves: the question's stays and counts.
     expect(await credit.reserve(randomUUID(), { ...call, micros: 600 })).toMatchObject({ ok: false, scope: "team" });
     expect(await credit.get(at)).toMatchObject({ reservedMicros: 600 });
-    await credit.charge(proposal.id, 100, call, { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() });
+    await credit.charge(question.id, 100, call, { day: "2026-11-01", userId: null, delta: {}, instanceModelId: randomUUID() });
     expect(await credit.get(at)).toMatchObject({ reservedMicros: 0, spentMicros: 100 });
   });
 });

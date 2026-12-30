@@ -1,7 +1,7 @@
 import { inTeam, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { SealedValue, TeamSealer } from "./keys.js";
-import { saveStatement, STATEMENT_SOURCES_MAX, type Learned, type MemoryService } from "./memory-service.js";
-import { ENTRY_TEXT_MAX, isHostSource, PROPOSAL_DAYS, sourcesOfSession, uniqueSources, type HostSource, type ProposalCall, type Source, type SourceCheck } from "./memory.js";
+import { ENTRY_TEXT_MAX, saveStatement, STATEMENT_SOURCES_MAX, type Learned, type MemoryService } from "./memory-service.js";
+import { isHostSource, sourcesOfSession, uniqueSources, type HostSource, type Source, type SourceCheck } from "./sources.js";
 import type { RunStore, Session } from "./store.js";
 import { holds, namesOnly, subjectsOf, type HostSubjects, type Subject } from "./subjects.js";
 
@@ -20,6 +20,8 @@ import { holds, namesOnly, subjectsOf, type HostSubjects, type Subject } from ".
  */
 
 const DAY_MS = 86_400_000;
+/** A note its owner has not answered in this many days is dropped. */
+export const NOTE_DAYS = 7;
 /** When a shared note the service did not take is due again: after 10 minutes, twice as long for each try before that paid a model for nothing, 5 hours 20 minutes at most. */
 const NEXT_TRY = "tried_at + interval '10 minutes' * power(2, least(paid_tries, 5))";
 /** Handed over per pass and team, one after another. */
@@ -38,6 +40,16 @@ interface Waiting {
 }
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
+/**
+ * One model call for a shared note, charged as the session's agent's: the
+ * answer's text; `false` when no call was made now (the agent may not run,
+ * its model or credit is not available): tried again, not counted;
+ * undefined when the call failed (an outage), "" when it was paid for in
+ * vain (an answer refused, cut off, unknown or too late): tried again,
+ * counted; null when it never can be made (the agent gone or without a
+ * model, a request the provider refused as such).
+ */
+export type NoteCall = (teamId: string, sessionId: string, system: string, text: string) => Promise<string | false | undefined | null>;
 /** `unlisted`: shared before, and the service found that it names somebody it is not about. */
 interface Note extends Learned<Subject> {
   unlisted?: true;
@@ -63,7 +75,7 @@ export function createNotes({
 }) {
   const tx = <T>(teamId: string, work: (tx: SqlDatabase) => Promise<T>) => inTeam(db, teamId, work);
   /** A note made before this waits no more. */
-  const cutoff = (retentionDays: number) => new Date(now().getTime() - Math.min(PROPOSAL_DAYS, retentionDays) * DAY_MS).toISOString();
+  const cutoff = (retentionDays: number) => new Date(now().getTime() - Math.min(NOTE_DAYS, retentionDays) * DAY_MS).toISOString();
 
   /** Whose the host's objects among these are, by object; undefined when the host did not say. */
   async function ownersOf(teamId: string, agentId: string, sources: readonly Source[]): Promise<((source: HostSource) => "team" | "person" | null) | undefined> {
@@ -87,7 +99,7 @@ export function createNotes({
   const drop = (teamId: string, id: string) => tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND id = $2", [teamId, id]));
 
   /** One shared note to the service, its row gone once the service took it, or with the agent whose model would be asked. */
-  async function give(teamId: string, row: Row, ask: ProposalCall): Promise<void> {
+  async function give(teamId: string, row: Row, ask: NoteCall): Promise<void> {
     const { id, session_id: sessionId, agent_id: agentId, approved_by: approvedBy } = row as Record<string, string>;
     if (row["agent_gone"]) {
       log("fairlead-agent-server: a shared note was not saved (its agent is gone); dropped");
@@ -197,7 +209,7 @@ export function createNotes({
               return { id, n, op: "add" as const, text, about, kind, until, sources, origin, ...(unlisted ? { unlisted } : {}) };
             }),
           );
-          const expiresAt = new Date(Date.parse(createdAt) + Math.min(PROPOSAL_DAYS, retentionDays) * DAY_MS).toISOString();
+          const expiresAt = new Date(Date.parse(createdAt) + Math.min(NOTE_DAYS, retentionDays) * DAY_MS).toISOString();
           out.push({ id: sessionId, sessionId, agentId, origin, ownerUserIds: [userId], lines, createdAt, expiresAt, mayApply: true, personal: true });
         } catch {
           // Notes that do not open (their key gone) leave their list out, never the others.
@@ -254,7 +266,7 @@ export function createNotes({
      * question whether it is known goes to the agent's own model, charged as
      * its work.
      */
-    async handOver(teamId: string, ask: ProposalCall): Promise<void> {
+    async handOver(teamId: string, ask: NoteCall): Promise<void> {
       const at = now();
       const { rows } = await tx(teamId, (t) =>
         t.query<Row>(
