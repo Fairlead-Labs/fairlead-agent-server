@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createScheduler, inTeam, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
+import { createModelClient, createRunner, createScheduler, createToolHub, inTeam, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
 import { emptyGoneTeams } from "../src/deletion.js";
 import { newAgent, newProfile } from "./support/db.js";
-import { call, MODEL, say, sentTo, startWorld, type World } from "./support/world.js";
+import { call, HOST_TOKEN, MODEL, say, noIdentity, sentTo, startWorld, type World } from "./support/world.js";
 
 /**
  * The runner, the scheduler and work intake together (requirement 0001,
@@ -160,6 +160,134 @@ describe("a run from trigger to result (requirement 0001)", () => {
   });
 });
 
+describe("runs that get nowhere, and a server that stops (requirement 0001, RN6, RN21, RN22)", () => {
+  const outage = { status: 529, body: { type: "error", error: { type: "overloaded_error", message: "busy" } } };
+  const wait = async (teamId: string, sessionId: string) => Date.parse((await lastRun(teamId, sessionId)).queuedAt) - w.at.getTime();
+
+  it("RN6: a model that keeps refusing is asked less and less, at most hourly; a longer Retry-After holds; an answer starts over; a person's message has it tried at once. Negative: a host's trigger does not", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent, member } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const waits: number[] = [];
+    for (let i = 0; i < 11; i += 1) {
+      w.anthropic.script(outage);
+      await w.tick();
+      waits.push((await wait(teamId, sessionId)) / 1000);
+      w.advance(await wait(teamId, sessionId));
+    }
+    expect(waits).toEqual([10, 20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600]);
+    w.anthropic.script({ ...outage, headers: { "retry-after": "7200" } });
+    await w.tick();
+    expect(await wait(teamId, sessionId)).toBe(7_200_000);
+
+    await hostTrigger(teamId, agent.id, {}, randomUUID(), sessionId, "task.changed");
+    expect(await wait(teamId, sessionId), "a host's trigger").toBe(7_200_000);
+    await w.work.receive({ teamId, agentId: agent.id, sender: "user", userId: member, event: "message", reference: randomUUID(), body: "Try again.", sessionId });
+    expect(await wait(teamId, sessionId)).toBe(0);
+    w.anthropic.script(call("read_invoice", { id: "1" }), outage);
+    await w.tick();
+    expect(await wait(teamId, sessionId), "after an answer").toBe(10_000);
+    expect((await runsOf(teamId, sessionId)).length).toBe(1);
+  });
+
+  it("RN22: a run whose slices are lost five times in a row fails without another call. Negative: one that ended a slice by itself in between starts over", async () => {
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const runs = w.store.forTeam(teamId);
+    const lose = async (times: number) => {
+      for (let i = 0; i < times; i += 1) {
+        const run = await lastRun(teamId, sessionId);
+        // Claimed by a server that is gone.
+        expect(await runs.claim(run.id, w.at)).toBeDefined();
+        w.advance(21 * MINUTE);
+        if (i < times - 1) {
+          await w.agents.forTeam(teamId).updateAgent(agent.id, (await w.agents.forTeam(teamId).findAgent(agent.id))!.version, { paused: true });
+          await w.tick();
+          await w.agents.forTeam(teamId).updateAgent(agent.id, (await w.agents.forTeam(teamId).findAgent(agent.id))!.version, { paused: false });
+        }
+      }
+    };
+    await lose(4);
+    w.anthropic.script(outage);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", lostSlices: 0, retries: 1 });
+    w.advance(MINUTE);
+    const calls = w.anthropic.requests.length;
+    await lose(5);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "cut-off" });
+    expect(w.anthropic.requests).toHaveLength(calls);
+    expect(w.events.filter((e) => e.type === "run.ended")).toHaveLength(1);
+  });
+
+  /** A server of its own beside the world's, over the same stores; its first model answer is kept back until `answer`. */
+  const another = () => {
+    let [asked, answer]: (() => void)[] = [];
+    const reached = new Promise<void>((resolve) => (asked = resolve));
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    const now = () => w.at;
+    const runner = createRunner({
+      store: w.store, agents: w.agents, directory: w.directory, sealer: w.sealer, identity: noIdentity, now,
+      tools: createToolHub({ host: { url: w.host.url, token: async () => HOST_TOKEN }, connections: w.connections, sealer: w.sealer, now }),
+      client: (choice, context) => {
+        const client = createModelClient(choice.target.provider === "claude-api" ? { ...choice.target, baseUrl: w.anthropic.url } : choice.target, context);
+        return {
+          format: client.format,
+          model: client.model,
+          complete: async (request) => {
+            const turn = await client.complete(request);
+            asked!();
+            await held;
+            return turn;
+          },
+        };
+      },
+    });
+    const server = createScheduler({ store: w.store, agents: w.agents, directory: w.directory, runner, now, onError: (error) => { throw error; } });
+    return { server, reached, answer: answer! };
+  };
+
+  it("RN21: a stopping server lets a run finish its step, puts it back uncounted and takes no other; the next goes on from there", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const { server: stopping, reached, answer } = another();
+    w.anthropic.script(call("read_invoice", { id: "1" }));
+    await stopping.tick();
+    await reached;
+    const stopped = stopping.shutdown(10_000);
+    answer();
+    await stopped;
+    const run = await lastRun(teamId, sessionId);
+    expect(run).toMatchObject({ state: "queued", steps: 1, sliceStartedAt: null, lostSlices: 0, queuedAt: w.at.toISOString() });
+    await Promise.all(await stopping.tick());
+    expect(await lastRun(teamId, sessionId)).toEqual(run);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ id: run.id, state: "completed", steps: 2 });
+    expect(w.host.requests.filter((r) => r.body?.method === "tools/call")).toHaveLength(1);
+  });
+
+  it("RN21: a step that does not end in time is cut off: the run is put back as last stored, and what its old slice still gets changes nothing", async () => {
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const { server: stopping, reached, answer } = another();
+    w.anthropic.script(say("Too late."));
+    const started = await stopping.tick();
+    await reached;
+    await stopping.shutdown(20);
+    const run = await lastRun(teamId, sessionId);
+    expect(run).toMatchObject({ state: "queued", steps: 0, sliceStartedAt: null, lostSlices: 0, queuedAt: new Date(w.at.getTime() + 10_000).toISOString() });
+    answer();
+    await Promise.all(started);
+    expect(await lastRun(teamId, sessionId)).toEqual(run);
+    w.advance(10_000);
+    w.anthropic.script(say("Done."), say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ id: run.id, state: "completed" });
+  });
+});
+
 describe("waiting and resuming (requirements 0001, 0004)", () => {
   it("AS9: ask_person keeps the question sealed for the session's owners; only an owner answers; the answer resumes the run with what arrived meanwhile", async () => {
     const { teamId, agent, admin, member } = await w.team();
@@ -228,8 +356,6 @@ describe("waiting and resuming (requirements 0001, 0004)", () => {
     expect(w.events.filter((e) => e.type === "run.waiting")).toHaveLength(1);
     w.host.settle(taskId, { status: "completed", result: { text: "Sent." } });
     w.advance(20_000);
-    await w.tick();
-    expect((await lastRun(teamId, sessionId)).state).toBe("queued");
     w.anthropic.script(say("Sent it."), say("Summary."));
     await w.tick();
     expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed" });

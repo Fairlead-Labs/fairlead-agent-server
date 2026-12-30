@@ -290,6 +290,8 @@ export function createWork({
           (r.state === "input_required" || r.state === "queued") && r.waitingOn?.kind === "task" && r.waitingOn.taskId === input.reference ? { state: "queued", queuedAt: at() } : undefined,
         );
       }
+      // A person's message has a run that waits for its next try after an outage tried at once.
+      else if (input.sender === "user" && waiting) await changeRun(runs, waiting.id, (r) => (r.state === "queued" && r.retries > 0 && r.waitingOn === null ? { queuedAt: at() } : undefined));
       await queueRun(runs, session, { priority: input.priority ?? null, dueOn: input.dueOn ?? null });
       if (input.close === true) await runs.closeAfterRun(session.id);
       return { sessionId: session.id, triggerId: trigger.id, duplicate: false, queued: await waitsForCap(runs, agent!, session.id) };

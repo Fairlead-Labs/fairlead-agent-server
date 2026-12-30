@@ -202,6 +202,10 @@ export interface Run {
   summary: SealedValue | null;
   /** The run's final answer, sealed (`result`). */
   result: SealedValue | null;
+  /** Tries in a row that got no answer from the model or the host (`later` in the runner): the next waits longer. */
+  retries: number;
+  /** Slices in a row whose runner was gone before their end; after `MAX_LOST_SLICES` the run fails. */
+  lostSlices: number;
   version: number;
 }
 
@@ -301,6 +305,8 @@ export type RunChanges = Partial<
     | "summary"
     | "result"
     | "queuedAt"
+    | "retries"
+    | "lostSlices"
   >
 >;
 export type QuestionChanges = Partial<Pick<Question, "state" | "answer" | "answeredBy" | "answeredAt">>;
@@ -451,6 +457,8 @@ export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentI
     transcript: null,
     summary: null,
     result: null,
+    retries: 0,
+    lostSlices: 0,
     version: 1,
     ...fields,
   };
@@ -475,7 +483,7 @@ const json = (v: unknown) => (v === null || v === undefined ? null : JSON.string
 const SESSION_COLUMNS =
   "id, team_id, agent_id, state, close_reason, owner_user_ids, started_by_user_id, created_at, updated_at, last_activity_at, closed_at, close_after_run, version, title, project_id, project_name, task_id, origin";
 const RUN_COLUMNS = `id, team_id, session_id, agent_id, state, cause, priority, due_on, queued_at, claimed_at, slice_started_at, ended_at, stop_reason, model,
-  steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at`;
+  steps, input_tokens, output_tokens, injection_suspected, read_versions, waiting_on, cache_until, transcript, summary, result, version, created_at, retries, lost_slices`;
 const STEP_COLUMNS = "id, run_id, n, kind, at, tool, tool_call_id, input_tokens, output_tokens, cached_read, cache_write, instance_model_id, cost_micros, sources";
 const TRIGGER_COLUMNS = "id, team_id, session_id, agent_id, sender, user_id, event, reference, body, received_at, run_id, origin, sources, instruction";
 const QUESTION_COLUMNS = "id, team_id, session_id, run_id, kind, cause, body, state, answer, answered_by, created_at, answered_at, version";
@@ -527,6 +535,8 @@ const runOf = (row: Row): Run => ({
   transcript: (row["transcript"] as Run["transcript"]) ?? null,
   summary: (row["summary"] as Run["summary"]) ?? null,
   result: (row["result"] as Run["result"]) ?? null,
+  retries: Number(row["retries"]),
+  lostSlices: Number(row["lost_slices"]),
   version: Number(row["version"]),
 });
 
@@ -623,6 +633,8 @@ const RUN_FIELDS: Record<keyof RunChanges, [string, (value: unknown) => unknown]
   readVersions: ["read_versions", json],
   waitingOn: ["waiting_on", json],
   cacheUntil: ["cache_until", identity],
+  retries: ["retries", identity],
+  lostSlices: ["lost_slices", identity],
   transcript: ["transcript", json],
   summary: ["summary", json],
   result: ["result", json],
@@ -953,7 +965,7 @@ class PostgresTeamRunStore implements TeamRunStore {
     await this.tx((tx) =>
       tx.query(
         `INSERT INTO runs (${RUN_COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
         [
           value.id,
           this.teamId,
@@ -981,6 +993,8 @@ class PostgresTeamRunStore implements TeamRunStore {
           json(value.result),
           value.version,
           value.createdAt,
+          value.retries,
+          value.lostSlices,
         ],
       ),
     );

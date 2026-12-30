@@ -632,6 +632,8 @@ describe("a coordinator's run ending (requirement 0005, HO5)", () => {
 
   it("a coordinator's run ending on a failed model call or at its limit queues its next run for the hand-overs that came meanwhile; none is left undelivered", async () => {
     const { teamId, clerk, coordinator, first, run } = await heldByCoordinator();
+    // Past the wait after the outage.
+    w.advance(10_000);
     const second = await arrivesDuring(teamId, clerk, failing(400));
     expect(await w.store.forTeam(teamId).findRun(run.id)).toMatchObject({ state: "failed", stopReason: "model-400" });
     expect(await outcomeOf(teamId, first.handOver.id), "delivered to the failed run").toBe("declined");

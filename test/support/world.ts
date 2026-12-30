@@ -58,7 +58,7 @@ export const call = (name: string, input: Record<string, unknown> = {}, id = `to
   usage: { input_tokens: 10, cache_creation_input_tokens: usage.input - 10, cache_read_input_tokens: 0, output_tokens: usage.output },
 });
 
-const noIdentity: TeamIdentity = {
+export const noIdentity: TeamIdentity = {
   googleAccessToken: () => Promise.reject(new Error("none")),
   awsCredentials: () => Promise.reject(new Error("none")),
   azureAccessToken: () => Promise.reject(new Error("none")),

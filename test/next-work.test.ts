@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { SUMMARY_LEAD_MS, SUMMARY_MIN_TOKENS } from "../src/runner.js";
 import { createScheduler, inTeam, recordHourlyPass, SERVER_SCHEMA, type Run } from "../src/index.js";
 import { newAgent } from "./support/db.js";
 import { call, startWorld, type World } from "./support/world.js";
@@ -103,6 +104,34 @@ describe("host_next_work (requirement 0002, HK17)", () => {
     expect(await dueAt(), "its owner in the team").toEqual(START);
     await w.db.query("DELETE FROM directory.members WHERE team_id = $1 AND user_id = $2", [teamId, member]);
     expect(await dueAt(), "its owner left").toEqual(PASS_DUE);
+  });
+
+  it("a long conversation waiting on a person is due shortly before its prompt cache goes cold, for its summary; negative: a short one, one with its summary, one of a held team or one whose cache is cold already is not", async () => {
+    const { teamId, agent } = await w.team();
+    const runs = w.store.forTeam(teamId);
+    // Its window is compared with the database's clock.
+    const warm = new Date(Date.now() + HOUR);
+    const waiting = async (input: number, cacheUntil: Date) => {
+      await queue(teamId, agent.id);
+      w.anthropic.script(call("ask_person", { question: "Which account?" }, undefined, { input, output: 20 }));
+      await w.tick();
+      const run = (await runs.listRuns({ states: ["input_required"] })).at(-1)!;
+      await change(run, { cacheUntil: cacheUntil.toISOString() });
+      return run;
+    };
+    await recordHourlyPass(w.db)(warm);
+    const pass = new Date(warm.getTime() + 6 * HOUR);
+    await waiting(SUMMARY_MIN_TOKENS, warm);
+    expect(await dueAt(), "short").toEqual(pass);
+    await waiting(SUMMARY_MIN_TOKENS + 1, new Date(Date.now() - 1_000));
+    expect(await dueAt(), "cold").toEqual(pass);
+    const run = await waiting(SUMMARY_MIN_TOKENS + 1, warm);
+    expect(await dueAt()).toEqual(new Date(warm.getTime() - SUMMARY_LEAD_MS));
+    await runs.setHeld("host", true, START.toISOString());
+    expect(await dueAt(), "held").toEqual(pass);
+    await runs.setHeld("host", false, START.toISOString());
+    await change(run, { summary: await w.sealer.seal(teamId, "summary", "So far.") });
+    expect(await dueAt(), "with its summary").toEqual(pass);
   });
 
   it("a parked hand-over is due when its wait ends; negative: one not parked is not", async () => {

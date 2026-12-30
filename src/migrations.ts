@@ -907,19 +907,25 @@ const SUBJECTS = [
  * platform stops a server nobody calls. The earliest of: a run working (its
  * slice's start: due all the while, and if its process is gone until the
  * scheduler takes it back), a queued run's turn, a parked hand-over's end, and
- * six hours after the last hourly pass (at once without one). A queued run
+ * six hours after the last hourly pass (at once without one); and while its
+ * cache is still warm, the summary of a long conversation waiting on a person
+ * (`SUMMARY_LEAD_MS`, `SUMMARY_MIN_TOKENS` in the runner). A queued run
  * only a call to this server or the next pass lets go on is not due: its team
  * held, its agent paused, removed or without its owner, or waiting on credit.
- * Nor is a wait on a person. `hourly_pass` is the installation's one row,
- * without a team.
+ * Nor is a wait on a person itself. `hourly_pass` is the installation's one
+ * row, without a team. `retries` and `lost_slices` let a run that gets nowhere
+ * wait longer each time, or end, so that it does not keep the server up.
  */
 const NEXT_WORK = [
+  `ALTER TABLE runs ADD COLUMN retries integer NOT NULL DEFAULT 0 CHECK (retries >= 0),
+     ADD COLUMN lost_slices integer NOT NULL DEFAULT 0 CHECK (lost_slices >= 0)`,
   `CREATE TABLE hourly_pass (
         one boolean PRIMARY KEY DEFAULT true CHECK (one),
         at  timestamptz NOT NULL
       )`,
   // Across teams: `runs_queue` starts with the team.
   `CREATE INDEX runs_due ON runs (queued_at) WHERE state IN ('queued', 'working')`,
+  `CREATE INDEX runs_summary_due ON runs (cache_until) WHERE state IN ('input_required', 'auth_required') AND summary IS NULL`,
   `CREATE VIEW host_next_work AS
         SELECT LEAST(
           (SELECT min(CASE r.state WHEN 'working' THEN r.slice_started_at ELSE r.queued_at END)
@@ -931,6 +937,11 @@ const NEXT_WORK = [
                        AND d.removed_at IS NULL
                        AND (d.owner_user_id IS NULL OR EXISTS (SELECT 1 FROM directory.members m WHERE m.team_id = d.team_id AND m.user_id = d.owner_user_id))
                        AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = r.team_id)))),
+          (SELECT min(r.cache_until) - interval '90 seconds' FROM runs r
+            WHERE r.state IN ('input_required', 'auth_required') AND r.summary IS NULL AND r.cache_until > now()
+              AND r.transcript IS NOT NULL AND r.waiting_on->>'callId' IS NOT NULL
+              AND (SELECT s.input_tokens FROM steps s WHERE s.team_id = r.team_id AND s.run_id = r.id AND s.kind = 'model' AND s.tool IS NULL ORDER BY s.n DESC LIMIT 1) > 30000
+              AND NOT EXISTS (SELECT 1 FROM team_holds h WHERE h.team_id = r.team_id)),
           (SELECT min(parked_until) FROM hand_overs WHERE parked_agent_id IS NOT NULL),
           COALESCE((SELECT at + interval '6 hours' FROM hourly_pass), now())
         ) AS due_at`,

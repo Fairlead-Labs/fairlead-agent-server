@@ -11,7 +11,8 @@ import type { SqlDatabase } from "./db/sql-database.js";
 /**
  * The server's own scheduler (requirement 0001, *Decided*; requirement
  * 0004): each tick, per team, a run whose slice is long over goes back to
- * the queue from its checkpoint (its runner is gone), a run waiting on a
+ * the queue from its checkpoint (its runner is gone; counted, so that a run
+ * lost each time ends), a run waiting on a
  * service's task is queued when its poll is due, a waiting run gets its
  * summary before the cache goes cold, sessions asked to close after their
  * run close once it has ended, and due runs are handed to the runner, per
@@ -43,6 +44,10 @@ export const IDLE_SESSION_DAYS = 7;
 const DAY_MS = 86_400_000;
 /** A working run this long past its slice has no runner any more. */
 const LOST_AFTER_MS = RUN_SLICE_MS + 5 * 60_000;
+/** A stopping server's runs get this long for the step they are at; platforms commonly kill it 10 seconds after the signal. */
+export const DRAIN_MS = 6_000;
+/** A run put back while its step was cut off is not taken before a call under way has arrived where it goes. */
+const CUT_OFF_PAUSE_MS = 10_000;
 
 /** Keeps when the last hourly pass ended, for `host_next_work`. */
 export const recordHourlyPass = (db: SqlDatabase) => (at: Date) =>
@@ -83,7 +88,9 @@ export function createScheduler({
   concurrency?: number;
   onError?: (error: unknown) => void;
 }) {
-  const working = new Set<string>();
+  /** The runs under way here: each with its team and its end. */
+  const working = new Map<string, { teamId: string; done: Promise<unknown> }>();
+  let stopping = false;
   const handingOver = new Set<string>();
   let lastHourly = 0;
 
@@ -97,7 +104,7 @@ export function createScheduler({
     const open = await runs.listRuns({ states: ["queued", "working", "input_required", "auth_required"] });
     for (const run of open) {
       if (run.state === "working" && !working.has(run.id) && run.sliceStartedAt && at.getTime() - Date.parse(run.sliceStartedAt) > LOST_AFTER_MS)
-        await runs.updateRun(run.id, run.version, { state: "queued", queuedAt: at.toISOString(), sliceStartedAt: null });
+        await runs.updateRun(run.id, run.version, { state: "queued", queuedAt: at.toISOString(), sliceStartedAt: null, lostSlices: run.lostSlices + 1 });
       if (run.state === "input_required" && run.waitingOn?.kind === "task" && Date.parse(run.waitingOn.nextPollAt) <= at.getTime()) await runs.updateRun(run.id, run.version, { state: "queued", queuedAt: at.toISOString() });
       if (!held && (run.state === "input_required" || run.state === "auth_required") && run.cacheUntil && Date.parse(run.cacheUntil) - at.getTime() <= SUMMARY_LEAD_MS)
         await runner.summarize(teamId, run.id).catch(onError);
@@ -123,13 +130,13 @@ export function createScheduler({
     for (const run of dueRuns(candidates, at, (agentId) => caps.get(agentId) ?? 1)) {
       if (working.size >= concurrency) return;
       if (working.has(run.id) || (await agentHold(await team.findAgent(run.agentId), directory)) !== undefined) continue;
-      working.add(run.id);
-      started.push(
-        runner
-          .work(teamId, run.id)
-          .catch(onError)
-          .finally(() => working.delete(run.id)),
-      );
+      if (stopping) return;
+      const done = runner
+        .work(teamId, run.id)
+        .catch(onError)
+        .finally(() => working.delete(run.id));
+      working.set(run.id, { teamId, done });
+      started.push(done);
     }
   }
 
@@ -188,12 +195,37 @@ export function createScheduler({
     start(intervalMs = 5_000) {
       const loop = async () => {
         await tick().catch(onError);
-        timer = setTimeout(loop, intervalMs);
+        if (!stopping) timer = setTimeout(loop, intervalMs);
       };
       timer = setTimeout(loop, 0);
     },
     stop() {
+      stopping = true;
       if (timer) clearTimeout(timer);
+    },
+    /**
+     * The server is being stopped (RN21): no run starts any more, those under
+     * way go back to the queue after the step they are at, and one still at it
+     * after `graceMs` is put back as it is last stored, for whichever server
+     * runs next. Its slice here can store nothing after that; the process
+     * ends right after.
+     */
+    async shutdown(graceMs = DRAIN_MS) {
+      this.stop();
+      runner.drain();
+      let grace: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.all([...working.values()].map(({ done }) => done)), new Promise((resolve) => (grace = setTimeout(resolve, graceMs)))]);
+      clearTimeout(grace);
+      await Promise.all(
+        [...working].map(async ([id, { teamId }]) => {
+          const runs = store.forTeam(teamId);
+          // Again when the slice stored something in between.
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const run = await runs.findRun(id);
+            if (run?.state !== "working" || (await runs.updateRun(id, run.version, { state: "queued", queuedAt: new Date(now().getTime() + CUT_OFF_PAUSE_MS).toISOString(), sliceStartedAt: null }))) return;
+          }
+        }).map((put) => put.catch(onError)),
+      );
     },
   };
 }

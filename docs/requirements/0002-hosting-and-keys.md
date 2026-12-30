@@ -39,13 +39,19 @@ scheduler in the same process.
   answered, so a platform that stops a server nobody calls may stop one that
   works. The view `agent_server.host_next_work` says when the server next has
   work: one row, `due_at`, never null. A host on the same database reads it
-  and, while `due_at` is past, calls `GET /health` at least every few
-  minutes: that keeps a working server up and wakes a stopped one, whose
-  scheduler goes on from there. `due_at` is the earliest of:
+  and, while `due_at` is past, calls `GET /health` every minute or so: that
+  wakes a stopped server, whose scheduler goes on from there, and makes a
+  stop during work unlikely. It does not rule one out: only a server kept
+  running all the time does. One that is stopped puts its runs back in the
+  queue first ([requirement 0001](0001-runs.md), RN21), so the next call has
+  them go on. `due_at` is the earliest of:
   - the start of a working run's slice, so past until the run stops, a
     coordinator's too; past as well when its process is gone, until the
     scheduler takes the run back 20 minutes after that start;
   - a queued run's turn, a service's next poll included;
+  - 90 seconds before the prompt cache of a long conversation waiting on a
+    person goes cold, for its summary ([requirement 0001](0001-runs.md),
+    RN10), until it is cold;
   - the end of a parked hand-over's wait;
   - six hours after the last hourly pass, which purges and closes what is
     due, or now when there was none.
@@ -189,7 +195,7 @@ do.
 | HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; `host_credit` team, monthly budget, threshold, largest grant, prepaid balance and the two holds (its rows: requirement 0006, CR12); read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
 | HK16 | A lost database connection does not end the server. Negative: an idle one is one line naming at most the error's code, never its text; one lost inside a transaction fails that call alone; the next call gets a new connection | `test/server/startup-config.test.ts` |
-| HK17 | `host_next_work` is one row, `due_at`: a working run's slice start until it stops, a queued run's turn, a parked hand-over's end, six hours after the last hourly pass (now without one), the earliest across teams; the scheduler records each hourly pass. Negative: a run waiting on a person or on credit, a queued run of a held team or of an agent paused, removed or without its owner, and a hand-over not parked are not due; a role granted only the view reads no table | `test/next-work.test.ts`, `test/migrations.test.ts`, `test/server/server-export.test.ts` |
+| HK17 | `host_next_work` is one row, `due_at`: a working run's slice start until it stops, a queued run's turn, a long waiting conversation's summary, a parked hand-over's end, six hours after the last hourly pass (now without one), the earliest across teams; the scheduler records each hourly pass. Negative: a run waiting on a person or on credit, a queued run of a held team or of an agent paused, removed or without its owner, and a hand-over not parked are not due; a role granted only the view reads no table | `test/next-work.test.ts`, `test/migrations.test.ts`, `test/server/server-export.test.ts` |
 | HM1 | `HOST_MANAGES` lists the kinds the host manages, logged at the start; unset, the host manages nothing. Negative: an unknown kind or an empty entry, or a kind without the host's credential, stops the start, the value never echoed; the package export refuses kinds without `senders` | `test/server/startup-config.test.ts`, `test/server/host-manages.test.ts` |
 | HM2 | Every route that changes something has exactly one entry in the table of kinds, and every entry is a route: held to the router; every kind names routes | `test/server/host-manages.test.ts` |
 | HM3 | Negative: a person's call to every route of a managed kind is 403 `Managed by the host`, the team's admin and an installation admin alike, and changes nothing; a route of no kind is never refused so; with no kinds listed nothing is refused | `test/server/host-manages.test.ts` |
