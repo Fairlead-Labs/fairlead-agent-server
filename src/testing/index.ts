@@ -7,3 +7,4 @@ export * from "./fake-symmetric-kms.js";
 export * from "./fake-oidc-issuer.js";
 export * from "./fake-mcp.js";
 export * from "./fake-source-check.js";
+export * from "./fake-subjects.js";

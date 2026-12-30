@@ -1,5 +1,6 @@
 import type { TeamSealer } from "./keys.js";
 import { ASK_PERSON } from "./prompt.js";
+import { openQuestion, subjectAnswerOf } from "./subjects.js";
 import type { Transcript } from "./runner.js";
 import { ENDED_RUN_STATES, type Activity, type Question, type Run, type RunStore, type Session, type Step, type Trigger } from "./store.js";
 
@@ -145,11 +146,9 @@ export async function sessionHistory(
     const facts = { kind: "question", at: question.createdAt, id: question.id, runId: question.runId, state: question.state, answeredBy: question.answeredBy, answeredAt: question.answeredAt };
     // A purged question's body is a mark, no longer a sealed value.
     if (!("sealed" in question.body)) return { ...facts, text: null, answer: null, purged: true };
-    return {
-      ...facts,
-      text: await sealer.open(teamId, "question", question.body),
-      answer: question.answer ? await sealer.open(teamId, "answer", question.answer) : null,
-    };
+    const { text, subject } = await openQuestion(sealer, question);
+    if (subject) return { ...facts, text, answer: null, subject: { ...subject, answer: question.answer ? await subjectAnswerOf(sealer, question) : null } };
+    return { ...facts, text, answer: question.answer ? await sealer.open(teamId, "answer", question.answer) : null };
   }
 
   /** A run's text and tool calls: each assistant message at its model step's time, a call at its first step's (never earlier than what came before). */

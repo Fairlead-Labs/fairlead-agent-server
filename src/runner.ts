@@ -46,7 +46,8 @@ import {
 import { COORDINATOR_TOOL_NAMES, COORDINATOR_TOOLS, coordinatorPrompt, HAND_OVER, HAND_OVER_TOOL, type Coordination } from "./coordinator.js";
 import { hostSourcesOf, RECALL, RECALL_TOOL, recalledText, REMEMBER, sourcesOfSession, uniqueSources, type Memory, type Source } from "./memory.js";
 import type { Notes } from "./notes.js";
-import { foundText, learnedOf, REMEMBER_TOOL, saveStatement, SERVICE_RECALL_TOOL, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
+import { holds, hostNames, nameKey, namesOnly, openQuestion, recallIds, sealedNames, settlementsOf, standsFor, subjectAnswerOf, subjectsOf, unsettled, type CurrentSubject, type HostSubjects, type NamedSubject, type SubjectQuestion, type SubjectRef } from "./subjects.js";
+import { foundText, learnedOf, NAMES_MAX, NAMES_RULE, namesOf, REMEMBER_TOOL, saveStatement, SERVICE_RECALL_TOOL, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
 /**
@@ -81,6 +82,8 @@ export interface RunnerDependencies {
   memory?: Memory;
   /** A memory service, asked instead of `memory`; only with it a team's agents have `remember` (ADR 0012). */
   memoryService?: MemoryService;
+  /** The host's word on subjects (ADR 0013); without it nothing is saved about anybody. */
+  subjects?: HostSubjects;
   /** A personal agent's notes, waiting for its owner; only with them it has `remember` (ME10). */
   notes?: Notes;
   now?: () => Date;
@@ -127,6 +130,12 @@ export const PROPOSAL_DEADLINE_MS = 5 * 60_000;
 /** The question whether a statement is known: its answer is a few words, a model that thinks first included, and the run waits for it. */
 const JUDGE_OUTPUT_TOKENS = 2_000;
 const JUDGE_DEADLINE_MS = 60_000;
+/** What an agent hears when the memory, or the host's word on whom it is about, is not there. */
+const NO_MEMORY = "the team's memory is not available now; go on without it.";
+/** Never whom: the agent has it in its own words. */
+const UNLISTED = "it names somebody `about` does not list. List every person and company it names, or leave them out of it.";
+const HOST_SILENT = "fairlead-agent-server: the host did not say whom the memory was asked about; answered as a tool error";
+const quoted = (names: readonly string[]) => names.map((name) => `"${name}"`).join(", ");
 
 class RunStopped extends Error {}
 
@@ -434,7 +443,9 @@ export function createRunner(deps: RunnerDependencies) {
       let recalled: string | undefined;
       if (fresh && this.triggerBodies.length > 0)
         try {
-          recalled = await this.recall(this.triggerBodies.join("\n"), null);
+          const about = deps.memoryService ? await this.triggerSubjects() : [];
+          if (about) recalled = await this.recall(this.triggerBodies.join("\n"), null, about);
+          else log("fairlead-agent-server: the host did not say whom a run's triggers are about; the run goes on without the memory");
         } catch (error) {
           log(`fairlead-agent-server: recall at a run's start failed (${error instanceof Error ? error.name : "error"}); the run goes on without the memory`);
         }
@@ -587,14 +598,20 @@ export function createRunner(deps: RunnerDependencies) {
       if (call.name === RECALL && (deps.memory || deps.memoryService)) {
         const query = typeof call.input["query"] === "string" ? call.input["query"].trim() : "";
         if (query.length < 1 || query.length > 2000) return fail("Not recalled: `query` is 1 to 2,000 characters.");
+        const names = deps.memoryService ? namesOf(call.input["about"]) : [];
+        if (!names) return fail(`Not recalled: ${NAMES_RULE}`);
+        const about = await this.settle(RECALL, names, query, call.id);
+        if ("refused" in about) return fail(`Not recalled: ${about.refused}`);
+        if ("wait" in about) return about;
         let recalled: string | undefined;
         try {
-          recalled = await this.recall(query, call.id);
+          recalled = await this.recall(query, call.id, recallIds(about.subjects));
         } catch (error) {
           log(`fairlead-agent-server: recall failed (${error instanceof Error ? error.name : "error"}); answered as a tool error`);
-          return fail("Not recalled: the team's memory is not available now; go on without it.");
+          return fail(`Not recalled: ${NO_MEMORY}`);
         }
-        return { result: { type: "tool_result", callId: call.id, content: recalled ?? "Nothing in the team's memory that you may read matches." } };
+        const without = about.unknown.length > 0 ? `It is not known who ${quoted(about.unknown)} is: looked up without them.\n` : "";
+        return { result: { type: "tool_result", callId: call.id, content: `${without}${recalled ?? "Nothing in the team's memory that you may read matches."}` } };
       }
       // Not held after a suspected injection: the statement is saved as suspicious, and a person decides there.
       if (call.name === REMEMBER && this.savesAt) {
@@ -604,6 +621,7 @@ export function createRunner(deps: RunnerDependencies) {
             : this.sliceUsed() || this.limitReached()
               ? "this step has used its time or tokens; go on without it."
               : await this.remember(this.savesAt, call);
+        if (typeof refused === "object") return refused;
         return refused === undefined ? { result: { type: "tool_result", callId: call.id, content: "Noted." } } : fail(`Not noted: ${refused}`);
       }
       if (call.name === READ_PLAYBOOK) {
@@ -673,22 +691,112 @@ export function createRunner(deps: RunnerDependencies) {
     /**
      * What a host answer read (requirement 0005, *The memory*): its objects
      * as it named them (unknown, null as stored, when it named none or not as data),
-     * written onto every step of its call (a retry's, a task's polls).
+     * written onto every step of its call (a retry's, a task's polls). And
+     * whom it names (*Subjects*), settled for the session before the agent
+     * reads of them: a second one of a name must not go unnoticed.
      */
     private async noteSources(stepId: string, connection: string | null, result: ToolResult, callId: string | null) {
-      const sources: Source[] | null = connection === null ? hostSourcesOf(result.sources) : null;
+      if (connection !== null) return;
+      const names = hostNames(subjectsOf(result.subjects) ?? []);
+      const fresh = names.length > 0 ? unsettled(names, await this.settlements()) : [];
+      if (fresh.length > 0) await this.runs.insertSettledNames(await sealedNames(deps.sealer, this.teamId, fresh, { sessionId: this.session.id, triggerId: null, settledBy: null, settledAt: now().toISOString() }));
+      const sources: Source[] | null = hostSourcesOf(result.sources);
       if (!sources?.length) return;
       if (callId === null) await this.runs.setStepSources(stepId, sources);
       else await this.runs.setCallSources(this.run.id, callId, sources);
     }
 
-    /** ME3, ME5: what the memory (the memory service where there is one) finds that the agent may read, as its text, kept as a step with every source; undefined when nothing. */
-    private async recall(query: string, callId: string | null): Promise<string | undefined> {
+    private settlements() {
+      return settlementsOf(this.runs, deps.sealer, this.teamId, this.session.id);
+    }
+
+    /**
+     * Whom the names of a call stand for (requirement 0005, *Subjects*), as
+     * the host has them now, and those a person said are not known. A name
+     * that is not settled is a question to the people who may read the
+     * session, one at a time: answered, the same call is made again and
+     * finds the answer. Why not, when nobody can say.
+     */
+    private async settle(tool: SubjectQuestion["tool"], names: readonly string[], text: string, callId: string): Promise<{ subjects: (CurrentSubject & { name: string })[]; unknown: string[] } | { refused: string } | { wait: Waiting }> {
+      const each = [...new Map(names.map((name) => [nameKey(name), name])).values()];
+      if (each.length === 0) return { subjects: [], unknown: [] };
+      if (!deps.subjects) return { refused: "nobody can say here whom a name stands for, so the memory is used only for what is about no person and no company: with `about` an empty list." };
+      const settlements = await this.settlements();
+      // What people answered for this very call.
+      const answers = new Map<string, SubjectRef | null>();
+      for (const question of await this.runs.listQuestions({ state: "answered", sessionId: this.session.id })) {
+        // An ended run's may be purged already.
+        if (question.kind !== "subject" || question.runId !== this.run.id) continue;
+        const asked = JSON.parse(await deps.sealer.open(this.teamId, "question", question.body)) as SubjectQuestion;
+        if (asked.callId === callId) answers.set(nameKey(asked.name), await subjectAnswerOf(deps.sealer, question));
+      }
+      const keys = new Set(each.map(nameKey));
+      const refs = [...settlements.filter((one) => keys.has(nameKey(one.name))).map((one) => one.subject), ...answers.values()].filter((ref) => ref !== null);
+      const found = await deps.subjects.lookup(this.teamId, this.agent.id, refs);
+      if (!found) {
+        log(HOST_SILENT);
+        return { refused: NO_MEMORY };
+      }
+      const byRef = new Map(refs.map((ref, i) => [`${ref.kind} ${ref.id}`, found[i]!]));
+      const current = (ref: SubjectRef) => byRef.get(`${ref.kind} ${ref.id}`) ?? null;
+      const settled = each.map((name) => {
+        const answer = answers.get(nameKey(name));
+        const said = answer && current(answer);
+        return { name, stands: said || answer === null ? { settled: said ?? null } : standsFor(name, settlements, current) };
+      });
+      const topic = settled.find(({ stands }) => stands === "topic");
+      if (topic) return { refused: `"${topic.name}" is no person and no company. Leave it out of \`about\`.` };
+      const unknown = settled.filter(({ stands }) => typeof stands === "object" && "settled" in stands && stands.settled === null).map(({ name }) => name);
+      if (unknown.length > 0 && tool === REMEMBER) return { refused: `it is not known who ${quoted(unknown)} is, so nothing is saved about them.` };
+      // Two names of one are that one, as first written.
+      const subjects = new Map<string, CurrentSubject & { name: string }>();
+      for (const { name, stands } of settled) {
+        if (typeof stands === "object" && "given" in stands) return { wait: { question: { kind: "subject", cause: null, text: JSON.stringify({ name, tool, text, given: stands.given, callId } satisfies SubjectQuestion), callId } } };
+        const one = typeof stands === "object" ? stands.settled : null;
+        if (one && !subjects.has(`${one.kind} ${one.id}`)) subjects.set(`${one.kind} ${one.id}`, { ...one, name });
+      }
+      return { subjects: [...subjects.values()], unknown };
+    }
+
+    /** SU12: every id of whom the triggers just taken are about, as the host has them now; one that is gone is left out, nobody asked. Undefined when the host did not say. */
+    private async triggerSubjects(): Promise<string[] | undefined> {
+      if (!deps.subjects) return [];
+      const refs = (await settlementsOf(this.runs, deps.sealer, this.teamId, this.session.id, this.undelivered)).flatMap((one) => one.subject ?? []);
+      const found = await deps.subjects.lookup(this.teamId, this.agent.id, refs);
+      return found && recallIds(found.filter((one) => one !== null));
+    }
+
+    /**
+     * SU14, SU15: whom and what a statement is about, as the memory service
+     * is told: the people settled, and the host's topics of this session
+     * that stand in it, one of a name. Why not, when the host does not say or
+     * finds somebody else named in it.
+     */
+    private async aboutOf(text: string, people: readonly (CurrentSubject & { name: string })[]): Promise<NamedSubject[] | string> {
+      if (!deps.subjects) return [];
+      const named = (await this.settlements()).filter((one) => one.topic && holds(nameKey(text), nameKey(one.name)));
+      const found = await deps.subjects.lookup(this.teamId, this.agent.id, named.flatMap((one) => one.subject ?? []));
+      if (!found) return log(HOST_SILENT), NO_MEMORY;
+      const topics = new Map<string, Map<string, NamedSubject>>();
+      for (const [i, { name }] of named.entries()) {
+        const now = found[i];
+        if (now) topics.set(nameKey(name), (topics.get(nameKey(name)) ?? new Map<string, NamedSubject>()).set(now.id, { name, kind: now.kind, id: now.id, same: now.same, topic: true }));
+      }
+      const about: NamedSubject[] = people.map(({ name, kind, id, same }) => ({ name, kind, id, same }));
+      for (const ofName of topics.values()) if (ofName.size === 1 && about.length < NAMES_MAX) about.push(...ofName.values());
+      // A topic it finds in the text is nobody, added or not.
+      const only = await namesOnly(deps.subjects, this.teamId, this.agent.id, text, [...about, ...found.filter((one) => one !== null)]);
+      if (only === undefined) return log(HOST_SILENT), NO_MEMORY;
+      return only ? about : UNLISTED;
+    }
+
+    /** ME3, ME5: what the memory (the memory service where there is one, `about` these ids or nobody) finds that the agent may read, as its text, kept as a step with every source; undefined when nothing. */
+    private async recall(query: string, callId: string | null, about: readonly string[]): Promise<string | undefined> {
       if (this.coordinates) return undefined;
       if (deps.memoryService) {
-        const found = await deps.memoryService.recall(this.teamId, this.agent.id, query);
+        const found = await deps.memoryService.recall(this.teamId, this.agent.id, query, about);
         const text = foundText(found, budget);
-        if (text !== undefined) await this.addStep("tool", RECALL, callId, { sources: uniqueSources([...found.facts.flatMap((f) => f.sources), ...found.documents.map((d) => d.source)]) });
+        if (text !== undefined) await this.addStep("tool", RECALL, callId, { sources: uniqueSources([...found.facts.flatMap((f) => f.sources), ...[...found.documents, ...found.unassigned].map((d) => d.source)]) });
         return text;
       }
       if (!deps.memory) return undefined;
@@ -703,18 +811,24 @@ export function createRunner(deps: RunnerDependencies) {
      * source its session read or recalled, never the model's word for them.
      * Undefined when the service took it: what became of it (known already,
      * waiting for a person) may tell of facts the agent can't read, so it is
-     * never told. Else why it was not noted. A personal agent's note waits
+     * never told, only when its own words name somebody it did not list. Else why it was not noted. A personal agent's note waits
      * for its owner unless its work drew on what is the team's alone (ME10).
+     * Whom it is about is settled first (`settle`), or the run waits for that.
      */
-    private async remember(service: MemoryService, call: ToolCallPart): Promise<string | undefined> {
+    private async remember(service: MemoryService, call: ToolCallPart): Promise<string | undefined | { wait: Waiting }> {
       const learned = learnedOf(call.input);
       if (typeof learned === "string") return learned;
+      const settled = await this.settle(REMEMBER, learned.about, learned.text, call.id);
+      if ("refused" in settled) return settled.refused;
+      if ("wait" in settled) return settled;
+      const about = await this.aboutOf(learned.text, settled.subjects);
+      if (typeof about === "string") return about;
       const personal = this.agent.ownerUserId !== null;
       const drawn = personal ? await deps.notes!.drawnOn(this.teamId, this.session) : await this.drawnOn();
       if (drawn.tooMany) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
       // The same id when a run cut off here answers the call again: the service then saves nothing twice.
       const hash = sha(`${this.run.id} ${call.id}`);
-      const statement = { ...learned, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
+      const statement = { ...learned, about, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
       await this.addStep("tool", REMEMBER, call.id, { sources: [] });
       if (!drawn.teams) {
         await deps.notes!.keep(this.teamId, this.session.id, statement);
@@ -724,8 +838,9 @@ export function createRunner(deps: RunnerDependencies) {
       // A personal agent's session is its owner's to read: the team is told what the work was about instead.
       const why = await saveStatement(service, this.teamId, this.agent.id, { ...statement, origin: personal ? this.session.origin : this.session.id, suspicious }, (question) => this.judge(question));
       if (why === undefined) return undefined;
+      if (why === "unlisted") return UNLISTED;
       log(`fairlead-agent-server: a statement was not saved (${why}); answered as a tool error`);
-      return "the team's memory is not available now; go on without it.";
+      return NO_MEMORY;
     }
 
     /** What a team's agent's session read and recalled: all of it the team's. */
@@ -809,7 +924,7 @@ export function createRunner(deps: RunnerDependencies) {
       if ("question" in waiting) {
         const { kind, cause, text, callId } = waiting.question;
         const question = await this.ask(kind, cause, text);
-        await this.save({ state: "input_required", waitingOn: kind === "agent" ? { kind: "question", callId: callId!, questionId: question.id } : { kind: "runner-question", callId, questionId: question.id, cause: cause! }, sliceStartedAt: null }, () =>
+        await this.save({ state: "input_required", waitingOn: kind !== "runner" ? { kind: "question", callId: callId!, questionId: question.id } : { kind: "runner-question", callId, questionId: question.id, cause: cause! }, sliceStartedAt: null }, () =>
           this.runs.updateQuestion(question.id, question.version, { state: "withdrawn" }),
         );
         notifier.notify({ type: "question.created", teamId: this.teamId, agentId: this.agent.id, sessionId: this.session.id, runId: this.run.id, questionId: question.id, kind, cause, ownerUserIds: this.session.ownerUserIds });
@@ -895,7 +1010,8 @@ export function createRunner(deps: RunnerDependencies) {
         const question = await this.runs.findQuestion(on.questionId);
         const answer = question?.answer ? await deps.sealer.open(this.teamId, "answer", question.answer) : undefined;
         if (on.kind === "question") {
-          results.push({ type: "tool_result", callId: on.callId, content: answer !== undefined ? `The answer from the session's owners:\n${answer}` : "The question was withdrawn without an answer." });
+          // Whom a name stands for is no answer to the call: it is made again below, and `settle` finds it.
+          if (question?.kind !== "subject") results.push({ type: "tool_result", callId: on.callId, content: answer !== undefined ? `The answer from the session's owners:\n${answer}` : "The question was withdrawn without an answer." });
         } else if (on.callId !== null) {
           if (on.cause === "unknown-outcome")
             results.push({

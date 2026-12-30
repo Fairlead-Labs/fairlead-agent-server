@@ -146,6 +146,29 @@ export const noSourceCheck: SourceCheck = { readable: async (_team, _agent, sour
 
 export const SOURCE_CHECK_BATCH = 100;
 
+/** Where the host is asked something: its address and the server's own token there; `timeoutMs` for one whole question. */
+export interface HostPort {
+  url: string;
+  token: () => Promise<string>;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/** One question to the host, its answer's fields unchecked; undefined when it gave none. */
+export async function askHost({ url, token, fetch: fetchImpl = fetch }: HostPort, body: object, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  try {
+    const response = await fetchImpl(url, { method: "POST", headers: { Authorization: `Bearer ${await token()}`, "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const answer: unknown = await response.json();
+    return typeof answer === "object" && answer !== null ? (answer as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The host's check (`HOST_SOURCE_CHECK_URL`): `POST { teamId, agentId,
  * sources }`, at most 100 sources a call, answered `{ readable: boolean[] }`
@@ -157,26 +180,12 @@ export const SOURCE_CHECK_BATCH = 100;
  * are, answered `{ owners: ("team" | "person" | null)[] }`; there any failure
  * leaves the whole question unanswered.
  */
-export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, timeoutMs = 10_000 }: { url: string; token: () => Promise<string>; fetch?: typeof fetch; timeoutMs?: number }): SourceCheck {
+export function createHostSourceCheck({ url, token, fetch: fetchImpl = fetch, timeoutMs = 10_000 }: HostPort): SourceCheck {
   /** One call's answers under `field`; undefined when it failed. */
   async function batch<T>(about: { teamId: string; agentId: string; whose?: true }, field: string, isAnswer: (value: unknown) => value is T, sources: readonly HostSource[], signal: AbortSignal): Promise<T[] | undefined> {
-    try {
-      const response = await fetchImpl(url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${await token()}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ teamId: about.teamId, agentId: about.agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })), ...(about.whose ? { whose: true } : {}) }),
-        redirect: "error",
-        signal,
-      });
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        return undefined;
-      }
-      const answers = ((await response.json()) as Record<string, unknown> | null)?.[field];
-      return Array.isArray(answers) && answers.length === sources.length && answers.every(isAnswer) ? answers : undefined;
-    } catch {
-      return undefined;
-    }
+    const body = { teamId: about.teamId, agentId: about.agentId, sources: sources.map(({ feature, kind, id }) => ({ feature, kind, id })), ...(about.whose ? { whose: true } : {}) };
+    const answers = (await askHost({ url, token, fetch: fetchImpl }, body, signal))?.[field];
+    return Array.isArray(answers) && answers.length === sources.length && answers.every(isAnswer) ? answers : undefined;
   }
   return {
     async readable(teamId, agentId, sources) {

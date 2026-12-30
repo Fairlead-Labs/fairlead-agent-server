@@ -232,18 +232,30 @@ export interface Question {
   teamId: string;
   sessionId: string;
   runId: string;
-  /** `loop`: the coordinator's loop rule stopped the run (requirement 0005, LP1); its answer is a message to the session. */
-  kind: "agent" | "runner" | "loop";
+  /** `loop`: the coordinator's loop rule stopped the run (requirement 0005, LP1); its answer is a message to the session. `subject`: whom a name stands for (requirement 0005, *Subjects*). */
+  kind: "agent" | "runner" | "loop" | "subject";
   cause: RunnerQuestionCause | null;
-  /** The question as asked, sealed (`question`). */
+  /** The question as asked, sealed (`question`); of kind `subject` its `SubjectQuestion` as JSON. */
   body: SealedValue;
   state: "open" | "answered" | "withdrawn";
-  /** The answer, sealed (`answer`). */
+  /** The answer, sealed (`answer`); of kind `subject` its `{ kind, id }` or null as JSON. */
   answer: SealedValue | null;
   answeredBy: string | null;
   createdAt: string;
   answeredAt: string | null;
   version: number;
+}
+
+/** Names settled in a session at once (requirement 0005, *Subjects*): added, never changed, so that two who settle at the same time lose none. */
+export interface SettledNames {
+  sessionId: string;
+  /** The trigger that gave them. */
+  triggerId: string | null;
+  /** A list of `{ name, subject, topic? }`, sealed (`subjects`). */
+  names: SealedValue;
+  /** The person who said it; null for the host. */
+  settledBy: string | null;
+  settledAt: string;
 }
 
 export interface UsageRow {
@@ -323,8 +335,8 @@ export interface TeamRunStore {
   /** Closes sessions marked to close that have no open run and no undelivered trigger (`closed`); answers how many. */
   closeFinishedSessions(at: Date): Promise<number>;
 
-  /** `exists` (with the trigger stored before) when its sender already sent this reference for the agent. */
-  insertTrigger(trigger: Trigger): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }>;
+  /** `exists` (with the trigger stored before) when its sender already sent this reference for the agent; else with the names it settles, in one transaction. */
+  insertTrigger(trigger: Trigger, names?: SettledNames): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }>;
   /** In the order they arrived. */
   listTriggers(sessionId: string, query?: { undelivered?: boolean }): Promise<Trigger[]>;
   findTriggerByReference(agentId: string, sender: Trigger["sender"], reference: string): Promise<Trigger | undefined>;
@@ -359,10 +371,15 @@ export interface TeamRunStore {
   /** Every run's steps of a session, by run and number. */
   listSessionSteps(sessionId: string): Promise<Step[]>;
 
+  insertSettledNames(names: SettledNames): Promise<void>;
+  /** In the order they were settled. */
+  listSettledNames(sessionId: string): Promise<SettledNames[]>;
+
   insertQuestion(question: Question): Promise<void>;
   findQuestion(id: string): Promise<Question | undefined>;
   listQuestions(query?: { state?: Question["state"]; sessionId?: string }): Promise<Question[]>;
-  updateQuestion(id: string, version: number, changes: QuestionChanges): Promise<Question | undefined>;
+  /** Compare-and-set on `version`; with the names its answer settles for the session, in one transaction. */
+  updateQuestion(id: string, version: number, changes: QuestionChanges, names?: SettledNames): Promise<Question | undefined>;
 
     /** Added to the day's row of the agent and user, and for an instance model's call to that model's row too. */
   addUsage(day: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId?: string | null): Promise<void>;
@@ -372,7 +389,9 @@ export interface TeamRunStore {
   /**
    * Drops transcripts, summaries, results and delivered triggers' bodies of
    * runs ended before `before`, and the lines of memory proposals made
-   * before it (an open one dropped, stamped `at`); answers how many runs.
+   * before it (an open one dropped, stamped `at`), and the names settled in
+   * sessions nothing happened in since (all of one or none: some alone could
+   * make two of a name look like one); answers how many runs.
    * The summaries of `keepSummaries`' runs stay (a memory's: those a
    * proposal still to be made will read).
    */
@@ -889,14 +908,17 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.length;
   }
 
-  async insertTrigger(value: Trigger): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }> {
+  async insertTrigger(value: Trigger, names?: SettledNames): Promise<{ stored: "ok" } | { stored: "exists"; trigger: Trigger }> {
     return this.tx(async (tx) => {
       const { rows } = await tx.query<Row>(
         `INSERT INTO triggers (${TRIGGER_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (team_id, agent_id, sender, reference) DO NOTHING RETURNING id`,
         [value.id, this.teamId, value.sessionId, value.agentId, value.sender, value.userId, value.event, value.reference, json(value.body), value.receivedAt, value.runId, value.origin, json(value.sources), json(value.instruction)],
       );
-      if (rows.length === 1) return { stored: "ok" as const };
+      if (rows.length === 1) {
+        if (names) await this.addSettledNames(tx, names);
+        return { stored: "ok" as const };
+      }
       const before = await tx.query<Row>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE team_id = $1 AND agent_id = $2 AND sender = $3 AND reference = $4`, [
         this.teamId,
         value.agentId,
@@ -1081,6 +1103,20 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.map(stepOf);
   }
 
+  private async addSettledNames(tx: SqlDatabase, value: SettledNames) {
+    await tx.query("INSERT INTO session_subjects (team_id, session_id, trigger_id, names, settled_by, settled_at) VALUES ($1, $2, $3, $4, $5, $6)", [this.teamId, value.sessionId, value.triggerId, json(value.names), value.settledBy, value.settledAt]);
+  }
+
+  async insertSettledNames(value: SettledNames) {
+    await this.tx((tx) => this.addSettledNames(tx, value));
+  }
+
+  async listSettledNames(sessionId: string) {
+    if (!UUID.test(sessionId)) return [];
+    const { rows } = await this.tx((tx) => tx.query<Row>("SELECT session_id, trigger_id, names, settled_by, settled_at FROM session_subjects WHERE team_id = $1 AND session_id = $2 ORDER BY seq", [this.teamId, sessionId]));
+    return rows.map((row) => ({ sessionId: row["session_id"] as string, triggerId: (row["trigger_id"] as string | null) ?? null, names: row["names"] as SealedValue, settledBy: (row["settled_by"] as string | null) ?? null, settledAt: iso(row["settled_at"])! }));
+  }
+
   async insertQuestion(value: Question) {
     await this.tx((tx) =>
       tx.query(`INSERT INTO questions (${QUESTION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`, [
@@ -1119,8 +1155,8 @@ class PostgresTeamRunStore implements TeamRunStore {
     return rows.map(questionOf);
   }
 
-  updateQuestion(id: string, version: number, changes: QuestionChanges) {
-    return this.update("questions", QUESTION_COLUMNS, QUESTION_FIELDS, questionOf, id, version, changes);
+  updateQuestion(id: string, version: number, changes: QuestionChanges, names?: SettledNames) {
+    return this.update("questions", QUESTION_COLUMNS, QUESTION_FIELDS, questionOf, id, version, changes, names && ((tx) => this.addSettledNames(tx, names)));
   }
 
   async addUsage(on: string, agentId: string, userId: string | null, delta: UsageDelta, instanceModelId: string | null = null) {
@@ -1182,6 +1218,12 @@ class PostgresTeamRunStore implements TeamRunStore {
       await tx.query(
         `UPDATE questions q SET body = '{"purged":true}'::jsonb, answer = NULL FROM runs r
          WHERE q.team_id = $1 AND r.team_id = $1 AND r.id = q.run_id AND q.state <> 'open' AND r.state IN ('completed', 'cancelled', 'failed') AND r.ended_at < $2`,
+        [this.teamId, before.toISOString()],
+      );
+      await tx.query(
+        `DELETE FROM session_subjects n WHERE n.team_id = $1
+           AND NOT EXISTS (SELECT 1 FROM session_subjects x WHERE x.team_id = $1 AND x.session_id = n.session_id AND x.settled_at >= $2)
+           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.team_id = $1 AND r.session_id = n.session_id AND (r.ended_at IS NULL OR r.ended_at >= $2))`,
         [this.teamId, before.toISOString()],
       );
       return rows.length;

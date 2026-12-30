@@ -23,14 +23,14 @@ export type WorkEvent =
       sessionId: string;
       runId: string;
       questionId: string;
-      /** `loop`: the coordinator's loop rule stopped the session's run (requirement 0005, LP1). */
-      kind: "agent" | "runner" | "loop";
+      /** `loop`: the coordinator's loop rule stopped the session's run (requirement 0005, LP1); `subject`: whom a name stands for (requirement 0005, *Subjects*). */
+      kind: "agent" | "runner" | "loop" | "subject";
       /** The runner's reason, for a runner question. */
       cause: string | null;
       /** Users; empty = the whole team. */
       ownerUserIds: string[];
     }
-  | { type: "question.answered"; teamId: string; agentId: string; sessionId: string; runId: string; questionId: string; kind: "agent" | "runner" | "loop" }
+  | { type: "question.answered"; teamId: string; agentId: string; sessionId: string; runId: string; questionId: string; kind: "agent" | "runner" | "loop" | "subject" }
   /** `queued` waiting on `credit`: its instance model's pool is used up (requirement 0006). */
   | { type: "run.waiting"; teamId: string; agentId: string; sessionId: string; runId: string; state: "input_required" | "auth_required" | "queued"; waitingOn: string }
   | { type: "run.ended"; teamId: string; agentId: string; sessionId: string; runId: string; state: "completed" | "cancelled" | "failed"; stopReason: string | null }

@@ -5,6 +5,9 @@
   writes a space's memory, and what may stand in its place),
   [ADR 0001](0001-architecture.md) §1 (the server's own tools).
 - With: [ADR 0006](0006-the-host.md) (the host's source check).
+- Amended by: [ADR 0013](0013-whom-the-memory-is-about.md) (whom a
+  statement and a recall are about, and that a statement names nobody
+  else).
 - Requirements: [0005](../requirements/0005-coordinators-and-memory.md),
   [0002](../requirements/0002-hosting-and-keys.md).
 
@@ -67,7 +70,8 @@ an agent that could never have read where it came from.
    the agent's own, and hands back the answer as it is. The call is
    metered and billed to the run. The service holds no model account of a
    space.
-6. **The agent hears only that it was noted.** Whether the statement was
+6. **The agent hears only that it was noted**, or that its own words name
+   somebody it did not list. Whether the statement was
    saved, known or held may tell of facts it cannot read. Known limit: an
    agent that recalls its own statement afterwards finds it when it was
    saved and not when it was held, so it can learn that something it may
@@ -126,8 +130,11 @@ an agent that could never have read where it came from.
 - **A personal agent saving, its statements bound to itself:** nobody
   else's work would gain, and the space would read what a member told
   their own agent.
-- **Asking the owner in the run:** the work would wait for an answer it does
-  not need. The notes are collected, and the owner is asked once, after.
+- **Asking the owner in the run whether a note may be shared:** the work
+  would wait for an answer it does not need. The notes are collected, and
+  the owner is asked once, after. Whom a note is about is asked in the run
+  ([ADR 0013](0013-whom-the-memory-is-about.md)): afterwards the owner
+  would no longer know which of two the work was about.
 - **The admins seeing what waits for an owner:** the question itself would
   tell them what it asks permission for.
 - **People seeing only what an agent they may use could recall:** two

@@ -879,6 +879,28 @@ const NOTES = [
   ...rls("memory_notes"),
 ];
 
+/**
+ * Whom the names of a session stand for (ADR 0013; requirement 0005,
+ * *Subjects*): the host's or a person's word, sealed, one row for each time
+ * something was settled, none ever changed. They go with their session.
+ */
+const SUBJECTS = [
+  `CREATE TABLE session_subjects (
+        seq        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id    text NOT NULL,
+        session_id uuid NOT NULL,
+        trigger_id uuid,
+        names      jsonb NOT NULL,
+        settled_by text,
+        settled_at timestamptz NOT NULL,
+        FOREIGN KEY (team_id, session_id) REFERENCES sessions (team_id, id) ON DELETE CASCADE
+      )`,
+  `CREATE INDEX session_subjects_session ON session_subjects (team_id, session_id, seq)`,
+  ...rls("session_subjects"),
+  `ALTER TABLE questions DROP CONSTRAINT questions_kind_check`,
+  `ALTER TABLE questions ADD CONSTRAINT questions_kind_check CHECK (kind IN ('agent', 'runner', 'loop', 'subject'))`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -905,6 +927,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0023-organization-profiles", statements: ORGANIZATION_PROFILES },
   { name: "0024-moved-teams-profiles", statements: MOVED_TEAMS },
   { name: "0025-memory-notes", statements: NOTES },
+  { name: "0026-session-subjects", statements: SUBJECTS },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

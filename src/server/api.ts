@@ -12,6 +12,7 @@ import { authorizationRequest, checkIssuer, clientFor, clientMetadata, discover,
 import type { CreditStore } from "../credit.js";
 import { CoordinationError, RUNS_PER_MONTH_RANGE, type Coordination, type CoordinationRecord } from "../coordinator.js";
 import { hostSourcesOf, recalledEntry, type Memory, type MemoryProposal, type Source } from "../memory.js";
+import { isSubjectId, openQuestion, recallIds, subjectRefOf, subjectsOf, type HostSubjects, type SubjectRef } from "../subjects.js";
 import { DECISIONS, isDay, MemoryServiceError, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict } from "../memory-service.js";
 import type { Notes } from "../notes.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
@@ -20,7 +21,7 @@ import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profil
 import { parseHistoryCursor, sessionHistory } from "../history.js";
 import { isSessionSettingValue, SESSION_SETTING_NAMES, teamMayStore, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
 import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type HoldKind, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus, type TeamHolds } from "../store.js";
-import { WorkError, type Work } from "../work.js";
+import { currentSubjects, WorkError, type Work } from "../work.js";
 import { noNotifier, type Notifier } from "../notify.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 import type { DeleteUser } from "../deletion.js";
@@ -35,7 +36,8 @@ import { managedGuard, type ManagedKind } from "./managed.js";
  * OR6): a team's admins manage its team agents and connections; an organization's admins its model profiles, which its
  * departments' admins and its teams' members read; a personal agent
  * is its owner's alone; every member reads the team's sessions, starts work and
- * answers the questions of sessions they own; under the session setting
+ * answers the questions of sessions they own, and in any they read whom a
+ * name stands for (requirement 0005, *Subjects*); under the session setting
  * `personalSessions: owner` a personal agent's sessions are its owner's
  * alone. A space's admins switch its coordinator and every member reads
  * its setting; its records are read, never edited (requirement 0005). The
@@ -65,6 +67,8 @@ export interface ApiDependencies {
   memoryService?: MemoryService;
   /** The notes of personal agents waiting for their owners (ME10), with a memory service. */
   notes?: Notes;
+  /** The host's word on subjects; without it nobody recalls or files anything about somebody. */
+  subjects?: HostSubjects;
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
   sessionSettings: PostgresSessionSettingsStore;
   senders: TriggerSenders;
@@ -330,7 +334,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       return c.json({ error: "Memory unavailable" }, 503);
     }
     if (error instanceof WorkError) {
-      const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"], fixed: [409, "Owners fixed"] } as const)[error.code];
+      const [status, text] = ({ "not-found": [404, "Not found"], invalid: [400, "Invalid request"], closed: [409, "Closed"], forbidden: [403, "Not an owner"], conflict: [409, "Changed meanwhile"], fixed: [409, "Owners fixed"], "no-subject": [409, "Subject not found"], host: [503, "Host unavailable"] } as const)[error.code];
       return c.json({ error: text }, status);
     }
     throw error;
@@ -358,6 +362,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     // What the trigger carries from, for the memory: checked exactly as a host answer's `fairlead/sources`.
     const sources = given["sources"] === undefined ? undefined : hostSourcesOf(given["sources"]);
     if (sources === null) return c.json({ error: "Invalid request" }, 400);
+    const subjects = given["subjects"] === undefined ? undefined : subjectsOf(given["subjects"]);
+    if (subjects === null) return c.json({ error: "Invalid request" }, 400);
     const labels: Record<string, string | null> = {};
     for (const key of ["title", "projectId", "projectName", "taskId"]) {
       const value = given[key];
@@ -370,7 +376,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (message !== undefined) {
       const fine =
         managed.has("sessions") && isJson(message) && only(message, ["userId", "text"]) && typeof message["userId"] === "string" && typeof message["text"] === "string" && message["text"].trim().length >= 1 &&
-        ["body", "sources", "actorUserId", "sessionId", "instruction"].every((key) => given[key] === undefined);
+        ["body", "sources", "subjects", "actorUserId", "sessionId", "instruction"].every((key) => given[key] === undefined);
       if (!fine || !(await directory.standingIn(given["teamId"], message["userId"] as string))) return c.json({ error: "Invalid request" }, 400);
     }
     const result = await work.receive({
@@ -389,6 +395,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       ...(typeof given["origin"] === "string" ? { origin: given["origin"] } : {}),
       ...(typeof given["instruction"] === "string" ? { instruction: given["instruction"] } : {}),
       ...(sources ? { sources } : {}),
+      ...(subjects ? { subjects } : {}),
       ...labels,
     });
     return c.json(result, result.duplicate ? 200 : 202);
@@ -598,12 +605,16 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.memory) return c.json({ error: "Not found" }, 404);
     const given = ((await c.req.json().catch(() => undefined)) ?? {}) as Json;
     const query = given["query"];
-    if (!only(given, ["query"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
+    if (!only(given, deps.memoryService ? ["query", "about"] : ["query"]) || typeof query !== "string" || query.trim().length < 1 || query.length > 2000) return c.json({ error: "Invalid request" }, 400);
     if (deps.memoryService) {
-      const { facts, documents } = await deps.memoryService.recall(host.teamId, host.agentId, query);
+      const about = Array.isArray(given["about"]) && given["about"].length <= 100 ? given["about"].map(subjectRefOf) : [undefined];
+      if (about.includes(undefined)) return c.json({ error: "Invalid request" }, 400);
+      const { facts, documents, unassigned } = await deps.memoryService.recall(host.teamId, host.agentId, query, recallIds(await currentSubjects(deps.subjects, host.teamId, host.agentId, about as SubjectRef[])));
+      const pointer = ({ name, path, where, opening, source, unsettled }: (typeof documents)[number]) => ({ name, path, where, opening, source, ...(unsettled ? { unsettled } : {}) });
       return c.json({
-        entries: facts.map(({ fact, text, sources, origin, underReview }) => ({ ...recalledEntry({ id: fact, text, sources, origin }), ...(underReview ? { underReview } : {}) })),
-        documents: documents.map(({ name, path, where, opening, source }) => ({ name, path, where, opening, source })),
+        entries: facts.map(({ fact, text, about, sources, origin, underReview }) => ({ ...recalledEntry({ id: fact, text, sources, origin }), about, ...(underReview ? { underReview } : {}) })),
+        documents: documents.map(pointer),
+        unassigned: unassigned.map(pointer),
       });
     }
     return c.json({ entries: (await deps.memory.recall(host.teamId, host.agentId, query)).map(recalledEntry) });
@@ -1380,12 +1391,15 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.memory || !role) return notFound(c, "Team not found");
     if (deps.memoryService) {
-      const { facts, documents } = await deps.memoryService.list(teamOf(c));
+      // With `about`, the facts about these ids alone; whoever asks knows them from the host.
+      const about = c.req.query("about")?.split(",");
+      check(about === undefined || (about.length <= 100 && about.every(isSubjectId)));
+      const [facts, documents] = await Promise.all([deps.memoryService.facts(teamOf(c), about), about ? undefined : deps.memoryService.documents(teamOf(c))]);
       const settled = role === "admin" ? await settledFrom(c) : undefined;
       const from = settled && later(settled.get(me(c)));
       // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
       const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
-      return c.json({ service: true, facts: seen, documents, mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
+      return c.json({ service: true, facts: seen, ...(documents ? { documents } : {}), mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
     }
     return c.json({ entries: (await deps.memory.opened(teamOf(c))).map(entryView) });
   });
@@ -1466,6 +1480,23 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(answer);
   });
 
+  // SU18: filed under somebody else than it is about; whom it belongs to is looked up as the agent that saved it would have it.
+  app.post("/teams/:teamId/memory/facts/:factId/subject", async (c) => {
+    const admin = await adminService(c);
+    if ("response" in admin) return admin.response;
+    const fact = c.req.param("factId");
+    if (!UUID.test(fact)) return notFound(c, "Fact not found");
+    const given = await body(c);
+    const { from } = given;
+    const to = subjectRefOf(given["to"]);
+    if (!only(given, ["statements", "from", "to"]) || !isSubjectId(from) || !to) throw new Invalid();
+    const statements = shownOf(given["statements"]);
+    const agent = (await admin.service.facts(teamOf(c), [from])).find((one) => one.id === fact)?.statements.find((one) => statements.includes(one.id))?.agent;
+    if (agent === undefined) return c.json({ outcome: "stale" });
+    const [now] = await currentSubjects(deps.subjects, teamOf(c), agent, [to]);
+    return c.json(await admin.service.reassign(teamOf(c), { fact, statements, from, to: { kind: now!.kind, id: now!.id }, by: me(c) }));
+  });
+
   // ME14, ME15: gone at once while it is new, else with another admin's yes, or after some days when there is no other.
   app.post("/teams/:teamId/memory/facts/:factId/deletion", async (c) => {
     const admin = await adminService(c);
@@ -1496,7 +1527,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const { approve } = given;
     check(only(given, ["approve", "statements"]) && typeof approve === "boolean");
     const statements = shownOf(given["statements"]);
-    const asker = (await admin.service.list(teamOf(c))).facts.find((one) => one.id === fact)?.deletion?.by;
+    const asker = (await admin.service.facts(teamOf(c))).find((one) => one.id === fact)?.deletion?.by;
     if (asker === undefined) return c.json({ outcome: "stale" });
     const settled = await settledFrom(c);
     const own = settled.get(me(c));
@@ -1514,7 +1545,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
-    const own = (await ownFacts(c, (await deps.memoryService.list(teamOf(c))).facts)).find((one) => one.id === fact);
+    const own = (await ownFacts(c, await deps.memoryService.facts(teamOf(c)))).find((one) => one.id === fact);
     if (!own) return forbidden(c, "Not only your own agents saved it");
     if (!mayForget(role, own)) return forbidden(c, "Marked as wrong by an admin");
     // For the wordings just looked at: another's agent may add one meanwhile, or an admin mark it as wrong.
@@ -1587,18 +1618,20 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}), ...(until === undefined ? {} : { until }) };
     });
     const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!.id, me(c), answers, days));
+    const outcome = await (proposal ? deps.memory.apply(teamOf(c), proposal, answers, me(c), days) : deps.notes!.decide(teamOf(c), session!, me(c), answers, days));
     if (outcome === "invalid") return c.json({ error: "Invalid request" }, 400);
     if (outcome === "closed") return c.json({ error: "Closed" }, 409);
+    if (outcome === "host") return c.json({ error: "Host unavailable" }, 503);
+    if ("unlisted" in outcome) return c.json({ error: "Does not name whom the note is about", lines: outcome.unlisted }, 409);
     return c.json({ applied: true, stale: outcome.stale });
   });
 
-  // ---- questions: listed to the sessions' owners
+  // ---- questions: listed to the sessions' owners, whom a name stands for to whoever may read the session
 
-  /** A question to its session's owners; its agent, and its run's priority and due date (the trigger's), for a host's order. */
+  /** A question as whoever may answer it reads it; its agent, and its run's priority and due date (the trigger's), for a host's order. */
   const questionView = async (teamId: string, q: Question) => {
     const runs = store.forTeam(teamId);
-    const [session, run] = await Promise.all([runs.findSession(q.sessionId), runs.findRun(q.runId)]);
+    const [session, run, asked] = await Promise.all([runs.findSession(q.sessionId), runs.findRun(q.runId), openQuestion(sealer, q)]);
     return {
       id: q.id,
       sessionId: q.sessionId,
@@ -1608,7 +1641,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       dueOn: run?.dueOn ?? null,
       kind: q.kind,
       cause: q.cause,
-      text: await sealer.open(teamId, "question", q.body),
+      ...asked,
       state: q.state,
       createdAt: q.createdAt,
       answeredAt: q.answeredAt,
@@ -1623,7 +1656,10 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const mine: Question[] = [];
     for (const q of await runs.listQuestions({ state: "open" })) {
       const session = await runs.findSession(q.sessionId);
-      if (session && (session.ownerUserIds.length === 0 || session.ownerUserIds.includes(me(c))) && !(await hidden(teamOf(c), session, me(c), settings, owners))) mine.push(q);
+      if (!session || (await hidden(teamOf(c), session, me(c), settings, owners))) continue;
+      // Whom a name stands for is anybody's to say who may read the session, a personal agent's its owner's alone.
+      const anybodys = q.kind === "subject" && owners.get(session.agentId)?.ownerUserId === null;
+      if (anybodys || session.ownerUserIds.length === 0 || session.ownerUserIds.includes(me(c))) mine.push(q);
     }
     return c.json({ questions: await Promise.all(mine.map((q) => questionView(teamOf(c), q))) });
   });
@@ -1631,12 +1667,14 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
   app.post("/teams/:teamId/questions/:questionId/answer", async (c) => {
     if (!(await roleIn(c))) return notFound(c, "Team not found");
     const given = await body(c);
-    check(typeof given["answer"] === "string");
+    const subject = given["subject"] === null ? null : subjectRefOf(given["subject"]);
+    if (given["subject"] === undefined) check(typeof given["answer"] === "string");
+    else check(only(given, ["subject"]) && subject !== undefined);
     const runs = store.forTeam(teamOf(c));
     const question = await runs.findQuestion(c.req.param("questionId")!);
     const session = question && (await runs.findSession(question.sessionId));
     if (session && (await hidden(teamOf(c), session, me(c), await deps.sessionSettings.forTeam(teamOf(c)).effective()))) return notFound(c);
-    const answered = await work.answer(teamOf(c), c.req.param("questionId")!, me(c), given["answer"] as string);
+    const answered = await work.answer(teamOf(c), c.req.param("questionId")!, me(c), subject === undefined ? (given["answer"] as string) : { subject });
     return c.json(await questionView(teamOf(c), answered));
   });
 
