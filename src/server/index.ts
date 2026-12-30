@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import pg from "pg";
 import { CLOUD_KMS_URL, isSecureUrl, KMS_CRYPTO_KEY_PATTERN, metadataAccessToken, metadataIdentityToken } from "../google.js";
 import { poolDatabase } from "../db/sql-database.js";
-import { cloudKmsKeyWrapper, createTeamIdentity, createWebhookNotifier, localKeyWrapper, migrateDatabase, SERVER_SCHEMA, WEBHOOK_SECRET } from "../index.js";
+import { cloudKmsKeyWrapper, createTeamIdentity, createWebhookNotifier, DRAIN_MS, localKeyWrapper, migrateDatabase, SERVER_SCHEMA, WEBHOOK_SECRET } from "../index.js";
 import { MANAGED_KINDS, type ManagedKind } from "./managed.js";
 import { createServer } from "./server.js";
 import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
@@ -250,4 +250,18 @@ console.log(identityProject === undefined ? "fairlead-agent-server: no team iden
 console.log(`fairlead-agent-server: instance model keys: ${instanceKeys.size === 0 ? "none" : [...instanceKeys.keys()].join(", ")}; instance identity ${instanceIdentity ?? "none"}`);
 console.log(`fairlead-agent-server: coordinator loop window ${coordinatorLoopHours} hours; a hand-over parked with an agent of the host waits ${coordinatorParkedHours} hours`);
 scheduler.start();
-serve({ fetch: app.fetch, port }, (info) => console.log(`fairlead-agent-server listening on port ${info.port}`));
+const server = serve({ fetch: app.fetch, port }, (info) => console.log(`fairlead-agent-server listening on port ${info.port}`));
+// A platform that stops or replaces the server says so first: its runs go back to the queue, not lost until the scheduler misses them.
+process.once("SIGTERM", () => {
+  // Requests under way are answered too, for as long as the runs get.
+  const answered = new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    setTimeout(resolve, DRAIN_MS).unref();
+  });
+  void Promise.all([scheduler.shutdown(), answered])
+    .catch((error: unknown) => console.error("fairlead-agent-server: stopping:", error instanceof Error ? error.name : "error"))
+    .finally(() => {
+      console.log("fairlead-agent-server: stopped");
+      process.exit(0);
+    });
+});

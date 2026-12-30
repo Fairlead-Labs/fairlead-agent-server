@@ -111,8 +111,10 @@ installation already knows.
    reads anything of the host's.
    A fourth view, `agent_server.host_next_work`, says when the server next
    has work (one row, `due_at`). On a platform that stops a server nobody
-   calls, the host calls it while that time is past, and only then, so a
-   run is not cut off and an idle server sleeps. What counts as work is
+   calls, the host calls it while that time is past, and only then, so an
+   idle server sleeps, a stopped one wakes, and a working one is seldom cut
+   off. A call a minute does not promise that: where a cut-off run may not
+   wait for the next call, the server is kept running all the time. What counts as work is
    the server's to say; the host compares a time.
 
 ## Rejected

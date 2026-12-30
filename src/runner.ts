@@ -115,6 +115,11 @@ const DEFAULT_BUDGET = 20_000;
 const POLL_FIRST_MS = 10_000;
 const POLL_MAX_MS = 15 * 60_000;
 const UNAVAILABLE_RETRY_MS = 60_000;
+/** A run that gets no answer is tried again after this long, doubling each time in a row, up to an hour. */
+const RETRY_FIRST_MS = 10_000;
+const RETRY_MAX_MS = 60 * 60_000;
+/** A run whose slices were cut off this often in a row fails: its own work may be what ends them. */
+export const MAX_LOST_SLICES = 5;
 
 const SUMMARY_INSTRUCTION =
   "Write where this work stands, for yourself, to continue from in a later run. Hold: what was asked, by whom; what is done; the decisions taken; " +
@@ -210,6 +215,8 @@ const sideQuestionText = (question: string) =>
   `A side question from the team's coordinator, answered from what you have read so far; your answer is not added to your work, and nothing else happens now. Answer briefly, in plain text:\n${envelope(question)}`;
 
 export function createRunner(deps: RunnerDependencies) {
+  /** The server is stopping: each run goes back to the queue after the step it is at. */
+  let draining = false;
   const now = deps.now ?? (() => new Date());
   const notifier = deps.notifier ?? noNotifier;
   const budget = deps.answerBudget ?? DEFAULT_BUDGET;
@@ -356,6 +363,7 @@ export function createRunner(deps: RunnerDependencies) {
     ) {}
 
     async go(): Promise<WorkOutcome> {
+      if (this.run.lostSlices >= MAX_LOST_SLICES) return this.end("failed", "cut-off");
       this.waitedOnCredit = this.run.waitingOn?.kind === "credit";
       const choice = await modelOf(this.teamId, this.agent);
       if (choice === "retired") return this.end("failed", "model-retired");
@@ -530,8 +538,8 @@ export function createRunner(deps: RunnerDependencies) {
 
     private async loop(): Promise<WorkOutcome> {
       for (;;) {
-        if (this.sliceUsed()) {
-          // The 15-minute slice (RN7): checkpointed, queued again, never ended.
+        if (draining || this.sliceUsed()) {
+          // The 15-minute slice (RN7), or the server stopping (RN21): checkpointed, queued again, never ended.
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
         }
@@ -580,6 +588,7 @@ export function createRunner(deps: RunnerDependencies) {
       await this.addStep("model", null, null, step);
       await bill(this.teamId, reserved.id, { agentId: this.agent.id, capUserId: this.capUser, calledAt }, this.session.startedByUserId, step);
       await this.save({
+        retries: 0,
         steps: this.run.steps + 1,
         inputTokens: this.run.inputTokens + turn.usage.input,
         outputTokens: this.run.outputTokens + turn.usage.output,
@@ -1389,6 +1398,8 @@ export function createRunner(deps: RunnerDependencies) {
         {
           injectionSuspected: this.run.injectionSuspected,
           readVersions: this.run.readVersions,
+          // A slice that ended by itself was not lost.
+          ...(changes.sliceStartedAt === null ? { lostSlices: 0 } : {}),
           ...changes,
           transcript,
         },
@@ -1404,9 +1415,10 @@ export function createRunner(deps: RunnerDependencies) {
       this.run = next;
     }
 
-    /** Back in the queue after `ms`, its slice given up (a provider's 429 or 5xx, a service that did not answer). */
+    /** Back in the queue, its slice given up (a provider's 429 or 5xx, a service that did not answer): after `ms` at least, and longer with each try in a row. */
     private async later(ms: number): Promise<WorkOutcome> {
-      await this.save({ state: "queued", queuedAt: new Date(now().getTime() + ms).toISOString(), sliceStartedAt: null });
+      const wait = Math.max(ms, Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** Math.min(this.run.retries, 20)));
+      await this.save({ state: "queued", retries: this.run.retries + 1, queuedAt: new Date(now().getTime() + wait).toISOString(), sliceStartedAt: null });
       return "queued";
     }
 
@@ -1608,7 +1620,15 @@ export function createRunner(deps: RunnerDependencies) {
     return textOf(turn.parts);
   }
 
-  return { work, summarize, noteCall };
+  return {
+    work,
+    summarize,
+    noteCall,
+    /** From now on no run takes another step (RN21). */
+    drain() {
+      draining = true;
+    },
+  };
 }
 
 /** What a run stops to wait for. */

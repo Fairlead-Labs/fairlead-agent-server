@@ -41,12 +41,12 @@ const VALID: Record<string, string> = {
 
 type Probe = (baseUrl: string, db: PGlite, server: PgliteServer, output: () => string) => Promise<void>;
 
-async function start(env: Record<string, string | undefined>, probe?: Probe): Promise<{ code: number | null; output: string; tables: string[] }> {
+async function start(env: Record<string, string | undefined>, probe?: Probe, end?: NodeJS.Signals): Promise<{ code: number | null; output: string; tables: string[] }> {
   const db = new PGlite();
   await db.waitReady;
   const server = await startPgliteServer(db);
   try {
-    const result = await run({ DATABASE_URL: server.url({ user: "agents", password: `pw-${CANARY}` }), ...env }, probe && ((url, output) => probe(url, db, server, output)));
+    const result = await run({ DATABASE_URL: server.url({ user: "agents", password: `pw-${CANARY}` }), ...env }, probe && ((url, output) => probe(url, db, server, output)), end);
     const { rows } = await db.query<{ name: string }>("SELECT table_schema || '.' || table_name AS name FROM information_schema.tables WHERE table_schema IN ('public', 'directory', 'agent_server') ORDER BY 1");
     return { ...result, tables: rows.map((row) => row.name) };
   } finally {
@@ -55,7 +55,7 @@ async function start(env: Record<string, string | undefined>, probe?: Probe): Pr
   }
 }
 
-function run(env: Record<string, string | undefined>, probe?: (baseUrl: string, output: () => string) => Promise<void>): Promise<{ code: number | null; output: string }> {
+function run(env: Record<string, string | undefined>, probe?: (baseUrl: string, output: () => string) => Promise<void>, end: NodeJS.Signals = "SIGKILL"): Promise<{ code: number | null; output: string }> {
   return new Promise((resolve, reject) => {
     const merged = Object.fromEntries(Object.entries({ ...VALID, ...env }).filter((entry): entry is [string, string] => entry[1] !== undefined));
     const child = spawn(process.execPath, ["--import", "tsx", "src/server/index.ts"], {
@@ -71,7 +71,7 @@ function run(env: Record<string, string | undefined>, probe?: (baseUrl: string, 
       if (port && !probing) {
         probing = true;
         void (probe ? probe(`http://127.0.0.1:${port}`, () => output) : Promise.resolve()).then(
-          () => child.kill("SIGKILL"),
+          () => child.kill(end),
           (error: unknown) => { child.kill("SIGKILL"); reject(error); },
         );
       }
@@ -142,6 +142,14 @@ describe("the entry point", () => {
     expect(output).toContain("fairlead-agent-server listening on port");
     expect(output).toContain("host triggers by tokens of https://accounts.example.test");
     expect(output).not.toContain(CANARY);
+  });
+
+  it("RN21: SIGTERM ends it by itself, exit 0, within a platform's 10 seconds", async () => {
+    const { code, output } = await start({}, async (url) => {
+      expect((await fetch(`${url}/health`)).status).toBe(200);
+    }, "SIGTERM");
+    expect(output).toContain("fairlead-agent-server: stopped");
+    expect(code).toBe(0);
   });
 
   it("starts with no host at all (requirement 0004: a host is optional)", async () => {
