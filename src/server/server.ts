@@ -7,7 +7,7 @@ import { createTeamSealer, PostgresTeamKeyStore, type KeyWrapper } from "../keys
 import { noNotifier, type Notifier } from "../notify.js";
 import { createRunner, type RunnerDependencies } from "../runner.js";
 import { createAccountDeletion, emptyGoneTeams } from "../deletion.js";
-import { createScheduler } from "../scheduler.js";
+import { createScheduler, recordHourlyPass } from "../scheduler.js";
 import { PostgresRunStore } from "../store.js";
 import { createToolHub } from "../tools.js";
 import { createWork } from "../work.js";
@@ -127,7 +127,7 @@ export function createServer(options: ServerOptions): AgentServer {
     ...(options.coordinatorParkedHours !== undefined ? { parkedHours: options.coordinatorParkedHours } : {}),
   });
   const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, ...(memoryService && notes ? { memoryService, notes } : {}), ...(subjects ? { subjects } : {}), now, ...(options.client ? { client: options.client } : {}) });
-  const scheduler = createScheduler({ store, agents, directory, runner, credit, ...(notes ? { notes } : {}), coordination, goneTeams: () => emptyGoneTeams(db, memoryService), ...(memoryService ? { dueFacts: memoryService.forgetDue } : {}), now });
+  const scheduler = createScheduler({ store, agents, directory, runner, credit, ...(notes ? { notes } : {}), coordination, goneTeams: () => emptyGoneTeams(db, memoryService), ...(memoryService ? { dueFacts: memoryService.forgetDue } : {}), hourlyDone: recordHourlyPass(db), now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
   const app = new Hono();

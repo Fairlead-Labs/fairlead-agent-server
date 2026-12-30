@@ -53,6 +53,8 @@ describe("migrations (requirement 0002)", () => {
     expect(await columns("host_agents")).toEqual(["id", "team_id", "coordinator"]);
     expect(await columns("host_credit")).toEqual(["team_id", "monthly_micros", "low_micros", "grant_max_micros", "prepaid_micros", "host_held", "manual_held"]);
 
+    expect(await columns("host_next_work")).toEqual(["due_at"]);
+
     const [teamA, teamB, agentA, agentB, coordinatorB, owner, session, run, idle, firstStep, lastStep] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const limits = JSON.stringify({ steps: 30, inputTokens: null, runsPerTrigger: 10 });
     await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 's', now())", [owner]);

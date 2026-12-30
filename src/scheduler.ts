@@ -6,6 +6,7 @@ import type { CreditStore } from "./credit.js";
 import { MemoryServiceError } from "./memory-service.js";
 import type { Notes } from "./notes.js";
 import type { Coordination } from "./coordinator.js";
+import type { SqlDatabase } from "./db/sql-database.js";
 
 /**
  * The server's own scheduler (requirement 0001, *Decided*; requirement
@@ -30,6 +31,10 @@ import type { Coordination } from "./coordinator.js";
  * a hand-over parked with an agent of the host whose handing run ended is
  * withdrawn, and one past its wait or parked with an agent removed
  * meanwhile goes back to the coordinator (requirement 0005, OA5, OA7).
+ *
+ * It runs only while the process does. When it next has something to do is in
+ * the view `host_next_work` (requirement 0002, HK17): a new reason to run at a
+ * later time, without a call to the server, belongs there too.
  */
 
 /** A team's retention when the directory names none. */
@@ -38,6 +43,10 @@ export const IDLE_SESSION_DAYS = 7;
 const DAY_MS = 86_400_000;
 /** A working run this long past its slice has no runner any more. */
 const LOST_AFTER_MS = RUN_SLICE_MS + 5 * 60_000;
+
+/** Keeps when the last hourly pass ended, for `host_next_work`. */
+export const recordHourlyPass = (db: SqlDatabase) => (at: Date) =>
+  db.query("INSERT INTO hourly_pass (at) VALUES ($1) ON CONFLICT (one) DO UPDATE SET at = GREATEST(hourly_pass.at, excluded.at)", [at.toISOString()]);
 
 export function createScheduler({
   store,
@@ -49,6 +58,7 @@ export function createScheduler({
   coordination,
   goneTeams,
   dueFacts,
+  hourlyDone,
   now = () => new Date(),
   concurrency = 4,
   onError = (error: unknown) => console.error("fairlead-agent-server: scheduler:", error instanceof Error ? error.name : "error"),
@@ -67,6 +77,8 @@ export function createScheduler({
   goneTeams?: () => Promise<unknown>;
   /** Hourly, has the memory service delete what a team's only admin asked it to some days ago (ME15). */
   dueFacts?: (teamId: string, only: string | null) => Promise<unknown>;
+  /** Told when an hourly pass over every team ended (`recordHourlyPass`). */
+  hourlyDone?: (at: Date) => Promise<unknown>;
   now?: () => Date;
   concurrency?: number;
   onError?: (error: unknown) => void;
@@ -166,6 +178,7 @@ export function createScheduler({
         onError(error);
       }
     }
+    if (due) await hourlyDone?.(now()).catch(onError);
     return started;
   }
 

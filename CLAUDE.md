@@ -22,7 +22,8 @@ mapped to tests) and decisions (`docs/adr/`) are the specification.
    `instance_model_prices`), which no team holds and only installation
    admins change (requirement 0006, ADR 0007); and the installation's
    session settings (`session_settings`), likewise (requirement 0004,
-   ADR 0008).
+   ADR 0008); and when its last hourly pass ended (`hourly_pass`,
+   requirement 0002).
 4. **No power of its own**: tools only over MCP, apart from the fixed
    list about the work (`hand_over`, the coordinator's own tools,
    `recall`; ADR 0001, ADR 0005), each with a

@@ -90,7 +90,7 @@ installation already knows.
 4. **A host is optional.** Without one the server runs on its own: people
    start sessions through the API, and teams configure their own
    connections.
-5. **A host on the same database reads three views, nothing else.** The
+5. **A host on the same database reads four views, nothing else.** The
    server's migrations add `agent_server.host_runs` (a run's id, team,
    agent, state, slice end and latest step: what admitting a call as the
    run takes; and its session, to address a trigger to it),
@@ -109,6 +109,11 @@ installation already knows.
    is called only for a change, so an installation that scales it to zero
    is not woken to be told what it holds already. The server never
    reads anything of the host's.
+   A fourth view, `agent_server.host_next_work`, says when the server next
+   has work (one row, `due_at`). On a platform that stops a server nobody
+   calls, the host calls it while that time is past, and only then, so a
+   run is not cut off and an idle server sleeps. What counts as work is
+   the server's to say; the host compares a time.
 
 ## Rejected
 
@@ -126,6 +131,12 @@ installation already knows.
 - **The server reading the host's own records** to learn a team's
   credit or hold: the server would depend on another product's tables.
   The host keeps them and pushes what changed.
+- **The host working out from `host_runs` when to call:** it would call for
+  runs that cannot go on (a held team's, a paused agent's, one without
+  credit) for as long as they wait, and miss a coordinator's.
+- **The server calling its own address while it works:** nothing would wake
+  it for a run whose process was stopped, or for what falls due while it
+  sleeps.
 - **Grants on the tables themselves:** the host would read transcripts,
   sealed or not, and every setting; row-level security cannot hide columns.
 - **A host that answers questions or acts as a person:** it would be a
