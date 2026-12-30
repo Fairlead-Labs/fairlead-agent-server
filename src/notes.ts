@@ -3,6 +3,7 @@ import type { SealedValue, TeamSealer } from "./keys.js";
 import { saveStatement, STATEMENT_SOURCES_MAX, type Learned, type MemoryService } from "./memory-service.js";
 import { ENTRY_TEXT_MAX, isHostSource, PROPOSAL_DAYS, sourcesOfSession, uniqueSources, type HostSource, type ProposalCall, type Source, type SourceCheck } from "./memory.js";
 import type { RunStore, Session } from "./store.js";
+import { holds, namesOnly, subjectsOf, type HostSubjects, type Subject } from "./subjects.js";
 
 /**
  * What a personal agent learned (requirement 0005, *A personal agent's
@@ -14,6 +15,8 @@ import type { RunStore, Session } from "./store.js";
  * long as the team keeps anything, goes to the service as
  * its owner's word (`person:<user>`), free of what was personal and of the
  * agent that read it, still under the team's own sources; then its row goes.
+ * Whom a note is about was settled when it was made (ADR 0013); the host is
+ * asked again who that is by now when the note is handed over.
  */
 
 const DAY_MS = 86_400_000;
@@ -35,13 +38,16 @@ interface Waiting {
 }
 type Row = Record<string, unknown>;
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
-/** As written: "Will" is no name in "it will wait". */
-const wordsOf = (text: string) => ` ${(text.normalize("NFC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).join(" ")} `;
-/** The note in its owner's words, with only the names those still hold, all of them if the words are the same: one edited out is not to be saved beside them. Its last day as they say, else its own. */
-const reworded = (note: Learned, text: string, until = note.until): Learned => ({ ...note, text, until, about: text === note.text ? note.about : note.about.filter((name) => wordsOf(text).includes(wordsOf(name))) });
+/** `unlisted`: shared before, and the service found that it names somebody it is not about. */
+interface Note extends Learned<Subject> {
+  unlisted?: true;
+}
+/** The note in its owner's words, without the names they took out of it: one edited out is not to be saved beside them. Its last day as they say, else its own. */
+const reworded = ({ unlisted: _unlisted, ...note }: Note, text: string, until = note.until): Note => ({ ...note, text, until, about: note.about.filter(({ name }) => holds(text, name) || !holds(note.text, name)) });
+const people = ({ about }: Note) => about.filter((one) => !one.topic);
 
 export function createNotes({
-  db, runs, sealer, service, check, now = () => new Date(), log = (line) => console.error(line),
+  db, runs, sealer, service, check, subjects, now = () => new Date(), log = (line) => console.error(line),
 }: {
   db: TransactionalSqlDatabase;
   runs: RunStore;
@@ -49,6 +55,8 @@ export function createNotes({
   service: MemoryService;
   /** The host's word on whose its objects are. */
   check: Pick<SourceCheck, "owners">;
+  /** The host's word on whom the notes are about; without it none about anybody is handed over. */
+  subjects?: HostSubjects;
   now?: () => Date;
   /** A content-free operator line. */
   log?: (line: string) => void;
@@ -66,6 +74,16 @@ export function createNotes({
     return (source) => of.get(JSON.stringify([source.feature, source.kind, source.id])) ?? null;
   }
 
+  const seal = (teamId: string, note: Note) => sealer.seal(teamId, "memory-proposal", JSON.stringify(note));
+  /** A note as it was made; one that names somebody without saying who that is does not open. */
+  async function opened(teamId: string, sealed: SealedValue): Promise<Note> {
+    const note = JSON.parse(await sealer.open(teamId, "memory-proposal", sealed)) as Note;
+    if (!subjectsOf(note.about)) throw new Error("Whom the note is about was never settled");
+    return note;
+  }
+  /** Whom a note is about as the host has them now, null for one not there; undefined when it did not say. */
+  const current = async (teamId: string, agentId: string, about: readonly Subject[]) => (about.length === 0 ? [] : await subjects?.lookup(teamId, agentId, about));
+
   const drop = (teamId: string, id: string) => tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND id = $2", [teamId, id]));
 
   /** One shared note to the service, its row gone once the service took it, or with the agent whose model would be asked. */
@@ -78,9 +96,18 @@ export function createNotes({
     const sources = row["sources"] as Source[];
     const owners = await ownersOf(teamId, agentId!, sources);
     if (!owners) return;
+    const { unlisted: _unlisted, ...note } = await opened(teamId, row["note"] as SealedValue);
+    const found = await current(teamId, agentId!, note.about);
+    if (!found) return;
+    if (found.includes(null)) {
+      // Nobody is there any more it could be about.
+      log("fairlead-agent-server: a shared note was not saved (it is about somebody the host no longer has); dropped");
+      return void (await drop(teamId, id!));
+    }
     const stays = (source: HostSource) => owners(source) !== "person";
     const statement = {
-      ...(JSON.parse(await sealer.open(teamId, "memory-proposal", row["note"] as SealedValue)) as Learned),
+      ...note,
+      about: note.about.map((one, i) => ({ ...one, id: found[i]!.id, same: found[i]!.same })),
       id: id!,
       sources: sources.filter((source) => isHostSource(source) && stays(source)),
       opened: (row["opened"] as HostSource[]).filter(stays),
@@ -95,8 +122,10 @@ export function createNotes({
       return answer || undefined;
     });
     if (why === undefined) return void (await drop(teamId, id!));
+    // Its owner decides anew: they alone can say whom it names.
+    if (why === "unlisted") await tx(teamId, async (t) => t.query("UPDATE memory_notes SET approved_by = NULL, approved_at = NULL, note = $3 WHERE team_id = $1 AND id = $2", [teamId, id, JSON.stringify(await seal(teamId, { ...note, unlisted: true }))]));
     if (paid) await tx(teamId, (t) => t.query("UPDATE memory_notes SET paid_tries = paid_tries + 1 WHERE team_id = $1 AND id = $2", [teamId, id]));
-    log(`fairlead-agent-server: a shared note was not saved (${why}); tried again later`);
+    log(`fairlead-agent-server: a shared note was not saved (${why}); ${why === "unlisted" ? "its owner is asked again" : "tried again later"}`);
   }
 
   return {
@@ -120,8 +149,8 @@ export function createNotes({
     },
 
     /** Kept for the owner; the same `id` again changes nothing. */
-    async keep(teamId: string, sessionId: string, { id, sources, opened, ...learned }: Learned & { id: string; sources: Source[]; opened: HostSource[] }): Promise<void> {
-      const note = await sealer.seal(teamId, "memory-proposal", JSON.stringify(learned));
+    async keep(teamId: string, sessionId: string, { id, sources, opened, text, about, kind, until }: Learned<Subject> & { id: string; sources: Source[]; opened: HostSource[] }): Promise<void> {
+      const note = await seal(teamId, { text, about: about.map(({ name, kind, id, topic }) => ({ name, kind, id, ...(topic ? { topic } : {}) })), kind, until });
       await tx(teamId, (t) =>
         t.query(
           `INSERT INTO memory_notes (id, team_id, session_id, n, note, sources, opened, created_at)
@@ -164,8 +193,8 @@ export function createNotes({
         try {
           const lines = await Promise.all(
             notes.map(async ({ id, n, note, sources }) => {
-              const { text, about, kind, until } = JSON.parse(await sealer.open(teamId, "memory-proposal", note)) as Learned;
-              return { id, n, op: "add" as const, text, about, kind, until, sources, origin };
+              const { text, about, kind, until, unlisted } = await opened(teamId, note);
+              return { id, n, op: "add" as const, text, about, kind, until, sources, origin, ...(unlisted ? { unlisted } : {}) };
             }),
           );
           const expiresAt = new Date(Date.parse(createdAt) + Math.min(PROPOSAL_DAYS, retentionDays) * DAY_MS).toISOString();
@@ -178,19 +207,37 @@ export function createNotes({
       return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
     },
 
-    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. */
-    async decide(teamId: string, sessionId: string, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string; until?: string | null }[], retentionDays: number): Promise<{ stale: number[] } | "closed" | "invalid"> {
+    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. Nothing changes when an edit names somebody its note is not about, or takes out everybody it was about, which would make it anybody's (`unlisted`, their numbers), or when the host does not say (`host`). */
+    async decide(teamId: string, { id: sessionId, agentId }: Pick<Session, "id" | "agentId">, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string; until?: string | null }[], retentionDays: number): Promise<{ stale: number[] } | { unlisted: number[] } | "closed" | "invalid" | "host"> {
       const text = (answer: (typeof answers)[number]) => answer.text?.trim() ?? "";
       if (answers.length === 0 || new Set(answers.map((a) => a.n)).size < answers.length || answers.some((a) => a.action === "edit" && (text(a).length < 1 || text(a).length > ENTRY_TEXT_MAX))) return "invalid";
+      const open = "team_id = $1 AND session_id = $2 AND id = $3 AND approved_at IS NULL AND created_at > $4";
+      const keyOf = (answer: (typeof answers)[number]) => [teamId, sessionId, answer.id, cutoff(retentionDays)];
+      const edited = new Map<string, Note>();
+      const unlisted: number[] = [];
+      for (const answer of answers) {
+        const { rows } = answer.action === "edit" ? await tx(teamId, (t) => t.query<{ note: SealedValue }>(`SELECT note FROM memory_notes WHERE ${open}`, keyOf(answer))) : { rows: [] };
+        if (!rows[0]) continue;
+        const note = await opened(teamId, rows[0].note);
+        const anew = reworded(note, text(answer), answer.until);
+        edited.set(answer.id, anew);
+        if (anew.text === note.text) continue;
+        const found = await current(teamId, agentId, anew.about);
+        const only = found && (!subjects || (await namesOnly(subjects, teamId, agentId, anew.text, found.filter((one) => one !== null))));
+        if (only === undefined) return "host";
+        if (!only || (people(note).length > 0 && people(anew).length === 0)) unlisted.push(answer.n);
+      }
+      if (unlisted.length > 0) return { unlisted };
       return tx(teamId, async (t) => {
-        const open = "team_id = $1 AND session_id = $2 AND id = $3 AND approved_at IS NULL AND created_at > $4";
         const stale: number[] = [];
         for (const answer of answers) {
-          const key = [teamId, sessionId, answer.id, cutoff(retentionDays)];
+          const key = keyOf(answer);
           const { rows } = await t.query<{ note: SealedValue }>(answer.action === "discard" ? `DELETE FROM memory_notes WHERE ${open} RETURNING note` : `SELECT note FROM memory_notes WHERE ${open} FOR UPDATE`, key);
-          if (!rows[0]) stale.push(answer.n);
+          const anew = edited.get(answer.id);
+          if (!rows[0] || (answer.action === "edit" && !anew)) stale.push(answer.n);
           else if (answer.action !== "discard") {
-            const note = answer.action === "edit" ? await sealer.seal(teamId, "memory-proposal", JSON.stringify(reworded(JSON.parse(await sealer.open(teamId, "memory-proposal", rows[0].note)) as Learned, text(answer), answer.until))) : rows[0].note;
+            // A waiting note's words never change, so what was checked above is what is kept.
+            const note = anew ? await seal(teamId, anew) : rows[0].note;
             await t.query(`UPDATE memory_notes SET approved_by = $5, approved_at = $6, note = $7 WHERE ${open}`, [...key, userId, now().toISOString(), JSON.stringify(note)]);
           }
         }

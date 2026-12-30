@@ -18,6 +18,7 @@ import { PostgresCreditStore } from "../credit.js";
 import { PostgresSessionSettingsStore } from "../session-settings.js";
 import { createHostSourceCheck, createMemory, noSourceCheck, PostgresMemoryStore } from "../memory.js";
 import { createMemoryService } from "../memory-service.js";
+import { createHostSubjects } from "../subjects.js";
 import { createNotes } from "../notes.js";
 import { createApiApp } from "./api.js";
 import { createDirectoryApp } from "./directory-api.js";
@@ -53,6 +54,8 @@ export interface ServerOptions {
   hostMcp?: { url: string; token: () => Promise<string> };
   /** The host's source check (requirement 0005, *The memory*): its address and the server's token there; without it no host source is readable. */
   hostSourceCheck?: { url: string; token: () => Promise<string> };
+  /** The host's word on whom its names stand for (ADR 0013): its address and the server's token there; without it nothing is saved about anybody. */
+  hostSubjects?: { url: string; token: () => Promise<string> };
   /** A memory service in place of the server's own memory, for every team (ADR 0012): its MCP address and the server's token there; the own memory by default. */
   memoryService?: { url: string; token: () => Promise<string> };
   /** Who may send triggers; nobody by default. */
@@ -113,17 +116,18 @@ export function createServer(options: ServerOptions): AgentServer {
   const instanceKeys = options.instanceModelKeys ?? new Map<string, string>();
   const credit = new PostgresCreditStore(db);
   const instance = { models: instanceModels, credit, keys: instanceKeys, ...(options.instanceIdentity ? { identity: options.instanceIdentity } : {}) };
-  const work = createWork({ store, agents, directory, sealer, notifier, now });
+  const subjects = options.hostSubjects ? createHostSubjects(options.hostSubjects) : undefined;
+  const work = createWork({ store, agents, directory, sealer, notifier, now, ...(subjects ? { subjects } : {}) });
   const sourceCheck = options.hostSourceCheck ? createHostSourceCheck(options.hostSourceCheck) : undefined;
   const memory = createMemory({ store: new PostgresMemoryStore(db), runs: store, connections, sealer, now, ...(sourceCheck ? { check: sourceCheck } : {}) });
   const memoryService = options.memoryService ? createMemoryService({ ...options.memoryService, connections }) : undefined;
-  const notes = memoryService ? createNotes({ db, runs: store, sealer, service: memoryService, check: sourceCheck ?? noSourceCheck, now }) : undefined;
+  const notes = memoryService ? createNotes({ db, runs: store, sealer, service: memoryService, check: sourceCheck ?? noSourceCheck, ...(subjects ? { subjects } : {}), now }) : undefined;
   const coordination = createCoordination({
     store: new PostgresCoordinationStore(db), runs: store, agents, directory, connections, sealer, work, notifier, now, ...(sourceCheck ? { sourceCheck } : {}),
     ...(options.coordinatorLoopHours !== undefined ? { loopHours: options.coordinatorLoopHours } : {}),
     ...(options.coordinatorParkedHours !== undefined ? { parkedHours: options.coordinatorParkedHours } : {}),
   });
-  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, ...(memoryService && notes ? { memoryService, notes } : {}), now, ...(options.client ? { client: options.client } : {}) });
+  const runner = createRunner({ store, agents, directory, sealer, tools, identity: options.identity ?? noIdentity, instance, notifier, coordination, memory, ...(memoryService && notes ? { memoryService, notes } : {}), ...(subjects ? { subjects } : {}), now, ...(options.client ? { client: options.client } : {}) });
   const scheduler = createScheduler({ store, agents, directory, runner, credit, memory, proposes: !memoryService, ...(notes ? { notes } : {}), coordination, goneTeams: () => emptyGoneTeams(db, memoryService), ...(memoryService ? { dueFacts: memoryService.forgetDue } : {}), now });
   const verify = createOidcVerifier({ rolesClaim: "groups", adminRole: "agent-server-admin", ...options.oidc });
 
@@ -132,7 +136,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, ...(memoryService && notes ? { memoryService, notes } : {}), sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, memory, ...(memoryService && notes ? { memoryService, notes } : {}), ...(subjects ? { subjects } : {}), sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       managed, notifier, publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),

@@ -36,7 +36,9 @@ import { hostIdentitySender, hostTokenSender, noSenders } from "./senders.js";
  *   HOST_WEBHOOK_AUDIENCE (a Google identity token); HOST_SOURCE_CHECK_URL,
  *   the host's source check for the memory, signed in to with
  *   HOST_SOURCE_CHECK_TOKEN or HOST_SOURCE_CHECK_AUDIENCE (a Google
- *   identity token).
+ *   identity token); HOST_SUBJECTS_URL, asked whom its names stand for
+ *   (ADR 0013), signed in to with HOST_SUBJECTS_TOKEN or
+ *   HOST_SUBJECTS_AUDIENCE (a Google identity token).
  * - The memory service (optional): MEMORY_URL, asked and told in place of
  *   the server's own memory, signed in to with MEMORY_TOKEN or
  *   MEMORY_AUDIENCE (a Google identity token).
@@ -115,6 +117,9 @@ if (hostWebhook && "google" in hostWebhook.way) secureUrl("HOST_WEBHOOK_AUDIENCE
 const hostSourceCheck = optionalOneOf("HOST_SOURCE_CHECK_URL", "HOST_SOURCE_CHECK_AUDIENCE", "HOST_SOURCE_CHECK_TOKEN");
 if (hostSourceCheck && "portable" in hostSourceCheck.way) sharedToken("HOST_SOURCE_CHECK_TOKEN", hostSourceCheck.way.portable);
 if (hostSourceCheck && "google" in hostSourceCheck.way) secureUrl("HOST_SOURCE_CHECK_AUDIENCE");
+const hostSubjects = optionalOneOf("HOST_SUBJECTS_URL", "HOST_SUBJECTS_AUDIENCE", "HOST_SUBJECTS_TOKEN");
+if (hostSubjects && "portable" in hostSubjects.way) sharedToken("HOST_SUBJECTS_TOKEN", hostSubjects.way.portable);
+if (hostSubjects && "google" in hostSubjects.way) secureUrl("HOST_SUBJECTS_AUDIENCE");
 const memoryService = optionalOneOf("MEMORY_URL", "MEMORY_AUDIENCE", "MEMORY_TOKEN");
 if (memoryService && "portable" in memoryService.way) sharedToken("MEMORY_TOKEN", memoryService.way.portable);
 if (memoryService && "google" in memoryService.way) secureUrl("MEMORY_AUDIENCE");
@@ -213,6 +218,7 @@ const { app, scheduler } = createServer({
   corsOrigins,
   ...(hostMcp ? { hostMcp: { url: hostMcp.url, token: tokenFor(hostMcp.way) } } : {}),
   ...(hostSourceCheck ? { hostSourceCheck: { url: hostSourceCheck.url, token: tokenFor(hostSourceCheck.way) } } : {}),
+  ...(hostSubjects ? { hostSubjects: { url: hostSubjects.url, token: tokenFor(hostSubjects.way) } } : {}),
   ...(memoryService ? { memoryService: { url: memoryService.url, token: tokenFor(memoryService.way) } } : {}),
   senders: hostToken !== undefined ? hostTokenSender(hostToken) : hostIssuer !== undefined ? hostIdentitySender({ issuer: hostIssuer, audience: word("HOST_AUDIENCE"), subject: word("HOST_SUBJECT") }) : noSenders,
   hostManages,
@@ -236,6 +242,7 @@ console.log(`fairlead-agent-server: users sign in at ${oidcIssuer}; teams are cr
 console.log(`fairlead-agent-server: host tools ${hostMcp ? `at ${hostMcp.url}` : "none"}; host triggers ${hostToken ? "by a bearer token" : hostIssuer ? `by tokens of ${hostIssuer}` : "none"}; host agent caller ${agentCallerToken ? "by a bearer token" : agentCallerSubject ? `by tokens of ${hostIssuer} naming ${agentCallerSubject}` : "none"}; host webhook ${hostWebhook ? hostWebhook.url : "none"}`);
 console.log(`fairlead-agent-server: the host manages ${hostManages.join(", ") || "nothing"}`);
 console.log(`fairlead-agent-server: host source check ${hostSourceCheck ? hostSourceCheck.url : "none (entries holding the host's sources are not recalled)"}`);
+console.log(`fairlead-agent-server: host subjects ${hostSubjects ? hostSubjects.url : "none (nothing is saved about anybody)"}`);
 console.log(`fairlead-agent-server: memory ${memoryService ? `at ${memoryService.url}` : "the server's own"}`);
 console.log(`fairlead-agent-server: deleted accounts ${deletion.length === 3 ? `told by tokens of ${env["ACCOUNT_DELETION_ISSUER"]}` : "not taken"}`);
 console.log(`fairlead-agent-server: browsers from ${corsOrigins.length} origins may call`);

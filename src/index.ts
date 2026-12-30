@@ -15,6 +15,7 @@ export * from "./prompt.js";
 export * from "./runner.js";
 export * from "./coordinator.js";
 export * from "./memory.js";
+export * from "./subjects.js";
 export * from "./memory-service.js";
 export * from "./notes.js";
 export * from "./work.js";

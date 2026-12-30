@@ -355,7 +355,7 @@ host's agent caller may.
 - **The host's `POST /triggers`** takes `{ teamId, agentId, event,
   reference, body?, sessionId?, ownerUserIds?, priority?, dueOn?, close?,
   actorUserId?, title?, projectId?, projectName?, taskId?, origin?,
-  sources?, instruction? }`
+  sources?, subjects?, instruction? }`
   (`origin`: what the work is about, for the coordinator's records,
   [requirement 0005](0005-coordinators-and-memory.md); opaque, 1 to 200
   printable characters without spaces, else `400` and nothing starts;
@@ -365,7 +365,10 @@ host's agent caller may.
   `_meta["fairlead/sources"]` (requirement 0005, *Sources per trigger*),
   else `400` and nothing starts; an empty list says the trigger carries
   from nothing, as an approval's decision, while leaving `sources` out
-  binds the session to the agent; `instruction`: above; `message`: a
+  binds the session to the agent; `subjects`: whom and what the trigger is
+  about, at most 500 `{ name, kind, id, topic?: true }` exactly as an
+  answer's `_meta["fairlead/subjects"]` (requirement 0005, *Subjects*), else
+  `400` and nothing starts; `instruction`: above; `message`: a
   person's first message, below)
   and answers `{ sessionId, triggerId, duplicate, queued }`: `202` for a
   new trigger, `200` for a reference sent before (`duplicate: true`).
@@ -374,7 +377,7 @@ host's agent caller may.
   trigger carrying `message: { userId, text }`, nothing else in it:
   `userId` a member of the team, `text` a string not blank after trimming
   (the body's size limit holds). The trigger starts a new session (no
-  `sessionId`) and carries no `body`, `sources`, `actorUserId` or
+  `sessionId`) and carries no `body`, `sources`, `subjects`, `actorUserId` or
   `instruction`. The text is sealed like any trigger's body. The session
   is the person's as if they had started it here: they are its starter
   and, unless the trigger names `ownerUserIds`, its first owner (a
@@ -384,7 +387,7 @@ host's agent caller may.
   same reference again is `200`, `duplicate: true`. Refused with `400` and nothing
   started: a user who is not a member of the team, an empty text or one
   that is no string, another field in `message`, `message` beside a body,
-  sources, an actor, a session or an instruction, and `message` at all
+  sources, subjects, an actor, a session or an instruction, and `message` at all
   while the host does not manage `sessions`. Messages in a session, its
   owners, its close and its runs' stop stay people's.
   `queued` is true while the session's run waits for a free session (the
@@ -461,7 +464,9 @@ is held while either is set.
   them beside its own items; `POST …/questions/:id/answer` answers as the
   caller. A question of kind `loop` comes from the coordinator's loop rule
   ([requirement 0005](0005-coordinators-and-memory.md)); its answer goes to
-  the session as the caller's message. The host webhook hears of each new question, each answer and
+  the session as the caller's message. One of kind `subject` asks whom a name
+  stands for (requirement 0005, *Subjects*): whoever may read the session is
+  shown it and answers it, a personal agent's owner alone. The host webhook hears of each new question, each answer and
   each run that ends or waits, of a team's manual hold set or lifted (*A team's hold*), and of a team's credit and its coordinator ([requirement
   0006](0006-instance-models-and-credit.md)), by ids and kinds only: never a question's
   text or answer, which people read through the API. A webhook per team

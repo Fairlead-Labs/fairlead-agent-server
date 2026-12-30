@@ -32,6 +32,8 @@ const VALID: Record<string, string> = {
   HOST_WEBHOOK_AUDIENCE: "https://host.example.test",
   HOST_SOURCE_CHECK_URL: "https://host.example.test/agent-server/source-check",
   HOST_SOURCE_CHECK_AUDIENCE: "https://host.example.test",
+  HOST_SUBJECTS_URL: "https://host.example.test/agent-server/subjects",
+  HOST_SUBJECTS_AUDIENCE: "https://host.example.test",
   MEMORY_URL: "https://memory.example.test/mcp",
   MEMORY_AUDIENCE: "https://memory.example.test",
   PORT: "0",
@@ -96,11 +98,13 @@ const PORTABLE: Record<string, string | undefined> = {
   HOST_SUBJECT: undefined,
   HOST_WEBHOOK_AUDIENCE: undefined,
   HOST_SOURCE_CHECK_AUDIENCE: undefined,
+  HOST_SUBJECTS_AUDIENCE: undefined,
   LOCAL_KEY: randomBytes(32).toString("base64"),
   HOST_MCP_TOKEN: `mcp-${CANARY}`,
   HOST_TOKEN: `host-${CANARY}`,
   HOST_WEBHOOK_SECRET: `whsec_${randomBytes(32).toString("base64")}`,
   HOST_SOURCE_CHECK_TOKEN: `check-${CANARY}`,
+  HOST_SUBJECTS_TOKEN: `subjects-${CANARY}`,
   MEMORY_AUDIENCE: undefined,
   MEMORY_TOKEN: `memory-${CANARY}`,
 };
@@ -113,6 +117,7 @@ describe("the entry point", () => {
     expect(output).toContain("fairlead-agent-server listening on port");
     for (const secret of [CANARY, PORTABLE["LOCAL_KEY"]!, PORTABLE["HOST_WEBHOOK_SECRET"]!]) expect(output).not.toContain(secret);
     expect(output).toContain("host source check https://host.example.test/agent-server/source-check");
+    expect(output).toContain("host subjects https://host.example.test/agent-server/subjects");
     expect(output).toContain("memory at https://memory.example.test/mcp");
     expect(tables).toEqual(expect.arrayContaining(["directory.teams", "agent_server.runs", "agent_server.schema_migrations"]));
   });
@@ -153,6 +158,7 @@ describe("the entry point", () => {
     ["HOST_WEBHOOK_AUDIENCE", "HOST_WEBHOOK_SECRET"],
     ["HOST_ISSUER", "HOST_TOKEN"],
     ["HOST_SOURCE_CHECK_AUDIENCE", "HOST_SOURCE_CHECK_TOKEN"],
+    ["HOST_SUBJECTS_AUDIENCE", "HOST_SUBJECTS_TOKEN"],
     ["MEMORY_AUDIENCE", "MEMORY_TOKEN"],
   ])("negative (HK6): %s and %s both set stops the start (one way, never a silent pick)", async (google, portable) => {
     const { code, output } = await start({ [portable]: PORTABLE[portable] });
@@ -169,6 +175,7 @@ describe("the entry point", () => {
     ["HOST_AGENT_CALLER_SUBJECT", "HOST_ISSUER"],
     ["HOST_AGENT_CALLER_TOKEN", "HOST_TOKEN"],
     ["HOST_SOURCE_CHECK_TOKEN", "HOST_SOURCE_CHECK_URL"],
+    ["HOST_SUBJECTS_TOKEN", "HOST_SUBJECTS_URL"],
     ["MEMORY_TOKEN", "MEMORY_URL"],
   ])("negative (HK6): %s without %s stops the start", async (given, needed) => {
     const { code, output } = await start({ ...PORTABLE, ...NO_HOST, ...NO_MEMORY, [given]: PORTABLE[given] ?? "host@example.test" });
@@ -265,6 +272,7 @@ describe("the entry point", () => {
     ["HOST_MCP_TOKEN", `with space ${CANARY}`],
     ["HOST_TOKEN", "short"],
     ["HOST_SOURCE_CHECK_TOKEN", "short"],
+    ["HOST_SUBJECTS_TOKEN", "short"],
     ["MEMORY_TOKEN", "short"],
     ["HOST_WEBHOOK_SECRET", `whsec_short${CANARY.slice(0, 4)}`],
     ["HOST_WEBHOOK_SECRET", randomBytes(32).toString("base64")],
@@ -295,6 +303,8 @@ describe("the entry point", () => {
     ["HOST_WEBHOOK_URL", `http://host.example.test/${CANARY}`],
     ["HOST_SOURCE_CHECK_URL", `http://host.example.test/${CANARY}`],
     ["HOST_SOURCE_CHECK_AUDIENCE", `not a url ${CANARY}`],
+    ["HOST_SUBJECTS_URL", `http://host.example.test/${CANARY}`],
+    ["HOST_SUBJECTS_AUDIENCE", `not a url ${CANARY}`],
     ["MEMORY_URL", `http://memory.example.test/${CANARY}`],
     ["MEMORY_AUDIENCE", `not a url ${CANARY}`],
     ["OIDC_ISSUER", `http://id.example.test/${CANARY}`],

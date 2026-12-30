@@ -41,6 +41,8 @@ export interface ToolResult {
   structured?: unknown;
   /** The answer's `_meta["fairlead/sources"]` as it came, unchecked (the host's objects it read; requirement 0005, *The memory*). */
   sources?: unknown;
+  /** The answer's `_meta["fairlead/subjects"]` as it came, unchecked (whom it is about; requirement 0005, *Subjects*). */
+  subjects?: unknown;
 }
 
 export type CallOutcome = { kind: "result"; result: ToolResult } | { kind: "task"; task: McpTask };
@@ -129,13 +131,14 @@ function messageOf(body: string, contentType: string, id: number): Record<string
 }
 
 const resultOf = (raw: Record<string, unknown>): ToolResult => {
-  const meta = raw["_meta"];
+  const meta = (raw["_meta"] ?? {}) as Record<string, unknown>;
   const content = (raw["content"] as { type?: string; text?: string }[] | undefined) ?? [];
   return {
     text: content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n"),
     isError: raw["isError"] === true,
     ...(raw["structuredContent"] !== undefined ? { structured: raw["structuredContent"] } : {}),
-    ...(meta !== null && typeof meta === "object" && "fairlead/sources" in meta ? { sources: (meta as Record<string, unknown>)["fairlead/sources"] } : {}),
+    ...(meta["fairlead/sources"] !== undefined ? { sources: meta["fairlead/sources"] } : {}),
+    ...(meta["fairlead/subjects"] !== undefined ? { subjects: meta["fairlead/subjects"] } : {}),
   };
 };
 

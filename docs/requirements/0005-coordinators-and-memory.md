@@ -6,12 +6,14 @@
   questions and summaries read (SQ1–SQ2), agents of the host (OA1–OA10),
   summaries and progress
   ([requirement 0001](0001-runs.md)), the server's own memory
-  (ME1–ME4) and a memory service in its place (ME5–ME9). Not built: waking
+  (ME1–ME4), a memory service in its place (ME5–ME15) and whom it is
+  about (SU1–SU18). Not built: waking
   the coordinator at a session's end and for a daily review, closing and
   purging records, and hand-overs from and to personal agents.
 - Architecture: [ADR 0005](../adr/0005-coordinators-summaries-memory.md);
   [ADR 0009](../adr/0009-agents-in-the-directory.md) for agents of the host;
-  [ADR 0012](../adr/0012-a-memory-service.md) for a memory service.
+  [ADR 0012](../adr/0012-a-memory-service.md) for a memory service;
+  [ADR 0013](../adr/0013-whom-the-memory-is-about.md) for whom it is about.
 - Builds on [requirement 0001](0001-runs.md) (runs and summaries) and
   [requirement 0004](0004-agents-sessions-connections.md) (spaces,
   sessions, work intake, connections).
@@ -338,15 +340,16 @@ that gives no answer to use `503 Memory unavailable`:
 
 | Route | Who | What |
 |----|----|----|
-| `GET /teams/{team}/memory` | members | `{ service: true, facts, documents, mayDecide, mayDelete, approvesFrom? }`, all the space has, for a member without the facts an admin asked to delete. A fact is `{ id, kind, state: "current" \| "held" \| "replaced" \| "rejected" \| "wrong", until, reason: "replaces" \| "injection" \| "payment" \| "access" \| "deleted" \| "decided" \| null, replaces, replacedBy, decision, decidedBy, wrongBy, reported: { by, at } \| null, deletion: { by, at, until, alone, from? } \| null, createdAt, endedAt, statements: [{ id, text, about, sources, origin, agent, learnedAt }] }`, a document `{ collection, source, name, path, where, version, passages, indexedAt }`. A held fact with the reason `replaces` and `replaces` null contradicts something no longer current: it can be added or rejected only. `reported`: a person said that it is wrong and no admin has decided. `deletion`: an admin asked to delete it; its `from`, for the reader: the day they can approve it from, once both they and whoever asked have been an admin for 7 days, null when whoever asked is none any more, absent when they can now. `mayDecide` is true for admins; `mayDelete` names the facts only the reader's own agents saved, theirs to delete at once; `approvesFrom` is there for an admin of less than 7 days: when they may first answer another one's request to delete |
-| `GET /teams/{team}/memory/history?before={seq}` | admins; a member 403 `Team admin required` | `{ events: [{ seq, at, action: "saved" \| "source_added" \| "held" \| "replace" \| "add" \| "reject" \| "reported" \| "kept" \| "wrong" \| "taken_back" \| "deletion_requested" \| "deletion_declined" \| "deleted", agent, person, fact, other, kind, reason, sources, origin }] }`, newest first and without any text; `before` the last `seq` of the page before, not a positive whole number 400 |
+| `GET /teams/{team}/memory` | members | `{ service: true, facts, documents, mayDecide, mayDelete, approvesFrom? }`, all the space has, for a member without the facts an admin asked to delete. With `?about=` and up to 100 subjects' ids, comma-separated, only the facts with a statement about one of them, topics included, and no `documents`; anything else there 400. A fact is `{ id, kind, state: "current" \| "held" \| "replaced" \| "rejected" \| "wrong", until, reason: "replaces" \| "injection" \| "payment" \| "access" \| "deleted" \| "decided" \| null, replaces, replacedBy, decision, decidedBy, wrongBy, reported: { by, at } \| null, deletion: { by, at, until, alone, from? } \| null, createdAt, endedAt, statements: [{ id, text, about: [{ name, kind, id, topic? }], sources, origin, agent, learnedAt }] }`, a document `{ collection, source, name, path, where, version, passages, indexedAt }`. A held fact with the reason `replaces` and `replaces` null contradicts something no longer current: it can be added or rejected only. `reported`: a person said that it is wrong and no admin has decided. `deletion`: an admin asked to delete it; its `from`, for the reader: the day they can approve it from, once both they and whoever asked have been an admin for 7 days, null when whoever asked is none any more, absent when they can now. `mayDecide` is true for admins; `mayDelete` names the facts only the reader's own agents saved, theirs to delete at once; `approvesFrom` is there for an admin of less than 7 days: when they may first answer another one's request to delete |
+| `GET /teams/{team}/memory/history?before={seq}` | admins; a member 403 `Team admin required` | `{ events: [{ seq, at, action, agent, person, fact, other, kind, reason, sources, origin }] }`, newest first and without any text, `action` the service's word for what happened (`saved`, `held`, `wrong` …); `before` the last `seq` of the page before, not a positive whole number 400 |
 | `POST /teams/{team}/memory/facts/{fact}/decision` | admins; a member 403 | `{ decision: "replace" \| "add" \| "reject", replaces, statements }`, all three given and nothing else: `replaces` the old fact the person was shown or null (never with `replace`), `statements` the ids of the held fact's statements they were shown, 1 to 1,000; else 400. `{ outcome: "done" \| "waits" \| "stale" }`, `stale` when the fact is not held any more as it was shown, `waits` when replacing would take out more than 20 facts in 24 hours: it stays held, for another admin |
 | `POST /teams/{team}/memory/facts/{fact}/verdict` | members `report`; admins the others too, a member 403 | `{ verdict: "report" \| "wrong" \| "keep" \| "take_back", statements }`, `statements` as above. `{ outcome: "done" \| "waits" \| "stale" }`: `waits` when the admin took out 20 facts in 24 hours, so that this one stays in use, reported, until another admin marks it |
+| `POST /teams/{team}/memory/facts/{fact}/subject` | admins; a member 403 | `{ statements, from, to: { kind, id } }` and nothing else, `statements` as above: what is filed under the id `from` is about `to`, which is looked up at the host (not there 409 `Subject not found`, no answer 503 `Host unavailable`). `{ outcome: "done" \| "stale" }`; the name as written stays |
 | `POST /teams/{team}/memory/facts/{fact}/deletion` | admins; a member 403 | `{ statements }`. `{ outcome: "deleted" \| "requested" \| "waits" \| "stale", until?, waits? }`: `deleted` at once when the fact was learned in the last 7 days or waits for a decision, within the 20; else `requested`, the fact out of use (with `waits: true` still in use, being beyond the 20) and answered by another admin before `until`, or, where there is no other admin, carried out then; `waits` alone: there is none and it is beyond the 20, so it is only reported |
 | `POST /teams/{team}/memory/facts/{fact}/deletion/decision` | admins; a member 403 | `{ approve, statements }`. `{ outcome: "done" \| "stale" }`. Approving one's own request 403 `Another admin approves it`; an admin of less than 7 days 403 `{ error: "Team admin for less than 7 days", from }`, but whoever asked takes it back with `approve: false`. Approving what an admin of less than 7 days asked for 403 `{ error: "Asked by a team admin of less than 7 days", from }`, and what somebody asked for who is no admin any more 403 `Whoever asked is no team admin any more`; both can be declined. `from` is the later one of both days. A request somebody else made meanwhile is not answered: `stale` |
 | `DELETE /teams/{team}/memory/facts/{fact}` | whoever's own agents alone saved it, an admin too; anyone else 403 `Not only your own agents saved it`, a member 403 `Marked as wrong by an admin` once it is | 204, the fact gone with every statement; it holds for the statements it was checked on: 409 `Changed meanwhile` when another was added since, or, for a member, an admin marked it as wrong |
-| `GET /teams/{team}/memory/proposals` | members | the notes of the reader's own personal agents that wait for them, a list per session in the shape above, newest first: `id` the session's id, each line an `add` with the note's `id`, `about`, `kind` and `until` besides, `mayApply` and `personal` true |
-| `POST /teams/{team}/memory/proposals/{session}/apply` | the agent's owner; anyone else 404 | as above, each line with the note's `id` too (else 400), an edit also with `until?`, the last day or `null` for none; absent, the note's own stays; `stale` the numbers whose note, by its `id`, no longer waits |
+| `GET /teams/{team}/memory/proposals` | members | the notes of the reader's own personal agents that wait for them, a list per session in the shape above, newest first: `id` the session's id, each line an `add` with the note's `id`, `about` (subjects as in a fact), `kind` and `until` besides, and `unlisted: true` when it was shared before and names somebody it is not about; `mayApply` and `personal` true |
+| `POST /teams/{team}/memory/proposals/{session}/apply` | the agent's owner; anyone else 404 | as above, each line with the note's `id` too (else 400), an edit also with `until?`, the last day or `null` for none; absent, the note's own stays; `stale` the numbers whose note, by its `id`, no longer waits. An edit that names somebody its note is not about, or takes out everybody it was about: 409 `{ error: "Does not name whom the note is about", lines: [n] }`; the host does not say: 503 `Host unavailable`; either way nothing of the call counts |
 
 Without a service the history and the facts are 404.
 
@@ -397,7 +400,7 @@ another team's) is `404`.
 | `GET /teams/{team}/outside-agents/{agent}/hand-overs` | `{ handOvers: [delivery] }`, those waiting for it, in the order they came; a delivery is `{ id, need, inHand, references, origin, createdAt, until }`, `need` the server's `in hand` text when `inHand` |
 | `POST /teams/{team}/outside-agents/{agent}/hand-overs/{handOver}/take` | `200` the delivery, the hand-over `started` by the agent; one not waiting for it (another's, taken, answered, withdrawn, past its wait, its handing run ended, unknown) `404` |
 | `POST /teams/{team}/outside-agents/{agent}/hand-overs/{handOver}/decline` | `204`, back to the coordinator; one not waiting for it `404` |
-| `POST /teams/{team}/outside-agents/{agent}/recall` | `{ query }` (1–2,000 characters, nothing else, else `400`): `{ entries: [{ id, text, sources, moreSources?, origin }] }`, at most 8, each text at 2,000 characters and its sources at 2,000 (the rest counted); with a memory service an entry something newer contradicts is marked `underReview: true`, and `documents: [{ name, path, where, opening, source }]` comes beside `entries` |
+| `POST /teams/{team}/outside-agents/{agent}/recall` | `{ query }` (1–2,000 characters, nothing else, else `400`): `{ entries: [{ id, text, sources, moreSources?, origin }] }`, at most 8, each text at 2,000 characters and its sources at 2,000 (the rest counted). With a memory service `{ query, about: [{ kind, id }] }`, at most 100, required, empty for nobody, each looked up at the host (not there `409` `Subject not found`, no answer `503` `Host unavailable`); an entry then has `about: [{ name, kind, id, topic? }]`, whose ids are for the host and not for its agent, and `underReview: true` when something newer contradicts it; beside `entries` come `documents: [{ name, path, where, opening, source, unsettled? }]` and, of nobody known, `unassigned`, of the same shape |
 
 ## The memory
 
@@ -431,16 +434,22 @@ another team's) is `404`.
 
 - **Recall** asks it, at a run's start and by `recall`, as the agent and
   with the ids of the team connections the agent holds an active
-  credential at. The agent reads facts (id, text, a note on one that
-  something newer contradicts) and documents (name, path, `where`,
-  `opening`), enveloped and within the answer's budget, and is told that
-  an opening is only a pointer and the original is read with its own
-  tool for it. The step keeps the sources of everything that came back.
+  credential at and of whom it is about (*Subjects*). The agent reads facts
+  (id, the names it is about, text, a note on one that something newer
+  contradicts) and documents (name, path, `where`, `opening`, a note on one
+  that has somebody who is not settled), enveloped and within the answer's
+  budget, and is told that an opening is only a pointer and the original is
+  read with its own tool for it. Documents of which nobody says whom they
+  are about come in a list of their own, called *not assigned to anyone*,
+  with the word that nothing from them is to be saved before that is
+  settled. The step keeps the sources of everything that came back.
 - **`remember { text, about, kind, until? }`** is offered to a space's
   agents, a personal one's notes under the rules below (*A personal agent's
   notes*): not to the coordinator, and to none in a space whose retention
-  is 0 days. `text` 1 to 2,000 characters, `about` at most 20
-  full names of at most 200 characters, `kind` one of `practice`,
+  is 0 days. `text` 1 to 2,000 characters, `about` the at most 20
+  people and companies it names or is about, by their names of at most 200
+  characters, none of them settled by the name alone, and empty when there
+  is none (*Subjects*), `kind` one of `practice`,
   `decision`, `fact`, `lesson`, `preference`, `until` a day. Anything else
   in the call counts for nothing.
 - **Sources** are everything the session has read and recalled so far, by
@@ -490,6 +499,75 @@ another team's) is `404`.
 - A failure is logged as its kind alone, never what the service or the
   model said.
 
+### Subjects
+
+With a memory service. A name can stand for two people, an id cannot:
+nothing is read or saved about somebody before it is settled who that is.
+
+- **A subject** is `{ name, kind, id, topic?: true }`: `name` as written, 1
+  to 200 characters; `kind` a word (`[a-z][a-z0-9.-]{0,63}`) this server
+  neither checks nor knows; `id` opaque (`[A-Za-z0-9_-]{1,200}`). `topic`
+  marks something a fact can be about beside people, a project say; nobody
+  is asked about one. Names are compared by NFKC, runs of white space as
+  one, trimmed, in lower case.
+- **The host names them** in `_meta["fairlead/subjects"]` of its tools'
+  answers and in a trigger's `subjects`: at most 500, checked as data, all
+  or none. Of any other connection's answer it counts for nothing.
+- **Per session** the server keeps which name was settled as which subject,
+  by whom and when. A name with one subject is settled. One with none is
+  asked about, and the answer holds for the session, never for another. One
+  with two, or with one beside a person's *not known*, is not clear: it is
+  asked about at each call, and the answer holds for that call alone.
+- **The host is asked again** before every call which of the ids still
+  stand for somebody there, and for whom now (`HOST_SUBJECTS_URL`,
+  [configuration](../configuration.md)): two that were joined count as one,
+  and a name whose subject is gone is asked about again, unless a person
+  answered since.
+- **The question** is the server's, of the kind `subject`; no tool raises
+  or answers one. The run waits as for `ask_person`, one question after
+  another when there are several names, and the same call is made again
+  after the answer. `remember` about somebody a person said is not known is
+  refused in plain words; `recall` goes on without them and says so. A topic
+  among the names is refused too: the agent is told to leave it out.
+- **`recall { query, about }`** asks the service about everybody named, by
+  every id that means them and those the host counts with them (a person's
+  company), 1,000 at most, and finds facts about them and about nobody.
+  A run's start does so about the subjects of the triggers it takes, by
+  their ids: one that is gone is left out and nobody is asked; while the
+  host gives no answer the run starts without the memory.
+- **`remember`** tells the service each subject with the name as written and
+  every id that means it. The topics the host gave in this session whose
+  name stands in the statement in whole words are added, one of a name, 20
+  subjects in all.
+- **Nobody unlisted.** The host is asked which names it knows of people and
+  companies stand in the text (`{ teamId, agentId, text }`), each with the
+  ids of all it may be; one of whom none is listed refuses the statement,
+  and so does the service's `unlisted`. The agent is told that it names
+  somebody `about` does not list, never whom.
+- **The agent** names people as its text does and never sees an id. An id or
+  an address it writes is a name like any other and settles nothing.
+- **Fails closed.** While the host gives no answer, `recall` about somebody
+  and any `remember` is an error answer and nobody is asked. Without
+  `HOST_SUBJECTS_URL` both take an empty `about` only, and say so, and a
+  run's start recalls about nobody.
+- **Table.** `session_subjects`, a row per trigger, answer or person that
+  settled names, the names and ids sealed with the team's key, `team_id`
+  and row-level security (migration `0026-session-subjects`). Rows are only
+  ever added, so two that settle at once lose nothing. A session's rows go
+  with it, and all together by the team's retention once its last run and
+  its last settled name are older than that: a part of them would make a
+  name look clear that is not.
+
+A question of this kind is read as any other, its `text` a plain English
+sentence, with `subject: { name, tool, text, given: [{ kind, id }] }`
+besides: the call's tool and its text, and what the name stands for in the
+session already. In a session's history `subject` also has `answer`, the
+subject or null, and the item's own `answer` is null.
+
+| Route | Who | What |
+|----|----|----|
+| `POST /teams/{team}/questions/{question}/answer` | whoever may read the session; a personal agent's owner alone, else 403 | for a question of kind `subject` `{ subject: { kind, id } }`, or `{ subject: null }` for not known, nothing else; `answer` for this kind, and `subject` for another, 400. The first answer counts, a later one 409 `Closed`. The id is looked up at the host: not there 409 `Subject not found`, no answer 503 `Host unavailable`, the question still open |
+
 ### A personal agent's notes
 
 With a memory service. A personal agent works for one person: what it
@@ -502,7 +580,8 @@ space reads its whole memory, so its owner says first what may go there.
   nothing the space could not. The note's origin is the session's own (the
   task, the thread), not the session, which its owner alone may read.
 - **Everything else waits for the owner.** A message of a person, the one
-  that started the session too; an answered question; an object of a
+  that started the session too; an answered question (but not one of kind
+  `subject`, whose answer the agent never hears); an object of a
   person's; one the host cannot say whose it is, or did not answer for; a
   tool's answer or a trigger that named no source; a team connection's
   answer. Whatever is not known to be the space's counts as personal. An
@@ -523,17 +602,22 @@ space reads its whole memory, so its owner says first what may go there.
   that was removed.
 - **The owner sees all that would be saved:** the text, the names it is
   about, its kind and its last day. They share each note, edit its text and
-  its last day and share it, or discard it. An edit keeps only the names the
-  new text still holds, as whole words written the same way; one that
-  leaves the text as it was, a new last day say, keeps them all. An answer names the note by its own id, not its number in
+  its last day and share it, or discard it. Whom it is about was settled in
+  the run (*Subjects*), asked of them when the host had not said. An edit
+  takes out the names it takes out of the text, as whole words written the
+  same way. It may name nobody the note is not about, by the host's word on
+  the new text, nor take out everybody it was about: what was learned about
+  one would then be told of anybody. Such an edit is refused, and so is any
+  while the host does not answer; nothing of the call counts then. An answer names the note by its own id, not its number in
   the list, so an old list never decides a note made since.
 - **A shared note is its owner's word.** Its origin is `person:<user>`, not
   what it was read in. What was personal no longer decides who recalls it,
   and neither does the agent that read it, so every agent of the space may;
   objects of the space's the work also read stay its sources, and so does
   any the host cannot say whose they are.
-- **Then as any statement:** the scheduler's next pass asks whether it is
-  known, through the agent's own model, charged as the session's work, and
+- **Then as any statement:** the scheduler's next pass asks the host who its
+  subjects are by now (one that nobody stands for any more: the note is
+  dropped) and whether it is known, through the agent's own model, charged as the session's work, and
   what contradicts a fact or comes from a suspected injection waits for the
   admins. While the service, the model or the host's source check gives no
   answer, or the model's account refuses the call, it is tried again after
@@ -546,7 +630,8 @@ space reads its whole memory, so its owner says first what may go there.
   it is saved, so it is kept as long as the space's retention, not 7 days:
   a pause, a hold or used-up credit may last longer. Known limit: past the
   retention it is dropped, and its owner is not told. With its agent
-  removed there is no model to ask, and it is dropped.
+  removed there is no model to ask, and it is dropped. A note the service finds to name somebody it is not
+  about goes back to its owner, marked so, for the rest of its 7 days.
 - **Table.** `memory_notes`, a row per note, its text sealed with the
   team's key, `team_id` and row-level security (migration
   `0025-memory-notes`); a row goes when it is discarded, dropped or handed
@@ -733,3 +818,21 @@ space reads its whole memory, so its owner says first what may go there.
 | ME13 | The admin who takes the tenth fact out within 24 hours, marked, deleted or replaced, is announced (`memory.many_removed`) with ids and the number alone, and again with each one after. Negative: not before, not for a report or what waits for another admin | `test/server/memory-service.test.ts` |
 | ME14 | An admin's request to delete a fact is announced (`memory.deletion_requested`), once however often it is sent, and another admin answers it; until then only admins read the fact. Negative: a member's request or answer 403; nobody approves their own; an admin of less than 7 days, a promoted member too, neither approves nor declines but takes their own request back; what such an admin asks for, or somebody who is none any more, nobody approves, whether there was one admin before or several and within the 20 or beyond, but it is declined at once; an answer counts only for the request it was checked for; a member's list leaves the fact out, one of their own agents' too | `test/server/memory-service.test.ts` |
 | ME15 | Where nobody else stands as an admin in the space the service is told so, and the hourly pass has it delete what is due, saying who the only admin is by then. Negative: once there is another, or somebody else is the only one, nothing is carried out without a yes; a service that cannot be reached is asked once, costs one line and holds up no run; a team it refuses, or fails for, holds up no other team; it is asked again with the next pass | `test/server/memory-service.test.ts` |
+| SU1 | A list of subjects is read as data, a name as written, a repeated one once. Negative: an entry that is none (another field, a kind or an id of other characters, a name empty or over 200, `topic: false`) makes the whole list none, and so do more than 500 | `test/subjects.test.ts` |
+| SU2 | Names compare by NFKC, white space and case alone. Negative: two that only look or sound alike never do | `test/subjects.test.ts` |
+| SU3 | A name with one subject is settled as the one that stands for it now, two joined at the host counting as one; what a person said after the old one was gone counts. Negative: none, two, one beside *not known* and one of two the other of which is gone are not | `test/subjects.test.ts` |
+| SU4 | The host is asked in calls of at most 100 under one deadline, and for the names in a text. Negative: a failure, another shape, another number of answers, another kind or none within the time settles nothing at all | `test/subjects.test.ts` |
+| SU5 | A name the host gave with one id, in a trigger or a tool's answer, is saved about without asking anybody; the names are sealed. Negative: another connection's subjects, or a list with one entry that is none, count for nothing; a trigger's malformed `subjects`, or any beside a person's first message, 400; no id is ever sent to a model, no name logged | `test/server/subjects.test.ts` |
+| SU6 | A name that is not settled is a question of the kind `subject`, one after another, the run waiting; answered, the same call is made again. An answer holds for the session where the name stood for none. Negative: never for another session, nor beyond its call where it stood for two; *not known* is refused, and is not clear beside a subject named later; one gone at the host since is asked about again; an id or address the model writes settles nothing; nobody is asked about a topic | `test/server/subjects.test.ts` |
+| SU7 | Whoever may read the session is shown the question and answers it, the first answer counting; the history shows it, until it is purged. Negative: an outsider 404; a personal agent's by anyone but its owner 404 or 403, and never listed to them; a malformed answer, a text, or a subject for another kind 400; one not at the host for this team 409; a host that does not answer 503, the question still open | `test/server/subjects.test.ts` |
+| SU8 | Without the host's word what is about nobody is saved. Negative: while the host does not answer, or without its address, nothing about anybody is, and nobody is asked | `test/server/subjects.test.ts`, `test/server/startup-config.test.ts` |
+| SU9 | Two that settle names at once lose none. Negative: another team reads and writes none of them, through the store or the table | `test/server/subjects.test.ts` |
+| SU10 | The settled names go with the team's retention. Negative: never a part of a session's, nor while its run is open | `test/server/subjects.test.ts` |
+| SU11 | `recall` asks for whom it is about by every id that means them and those that count with them; a name that is not settled is asked about and the same call made again; one that is not known is left out, and the agent told. Negative: without `about`, or with one that is no list of names, nothing is looked up, nor while the host does not answer; without its word only about nobody | `test/server/subjects.test.ts` |
+| SU12 | A run's start recalls about the subjects of the triggers it takes, by id, asking nobody. Negative: not about one that is gone, nor what an earlier trigger named; not at all while the host does not answer, the trigger kept | `test/server/subjects.test.ts` |
+| SU13 | The agent reads whom each fact is about by the names as written, a note on a document that has somebody who is not settled, and the documents of nobody known in a list of their own, from which nothing is to be saved. Negative: no id of a subject | `test/server/subjects.test.ts` |
+| SU14 | The service is told each subject as written, once, with every id that means it; the session's topics that stand in the statement are added. Negative: not one that is only part of a word, one of two of a name, or one that is gone | `test/server/subjects.test.ts` |
+| SU15 | Negative: a statement that names somebody `about` does not list, by the host's word or the service's, is refused, the agent hearing no name; so is one the host does not check, and one without a list of names | `test/server/subjects.test.ts` |
+| SU16 | Whom a personal agent's note is about is settled in the run, by its owner, read by them, and looked up again when it is handed over; one the service finds to name somebody else waits for them again and says so. Negative: held back while the host does not answer, dropped when nobody stands for one any more; an edit that names somebody the note is not about, or takes out everybody it was about, 409, and 503 while the host does not answer, nothing of the call counting | `test/server/subjects.test.ts` |
+| SU17 | An agent of the host recalls about whom the host names; documents of nobody known come apart. Negative: without `about`, or with one that is none, 400; one that is not there 409; a host that does not answer 503; nothing recalled | `test/server/subjects.test.ts` |
+| SU18 | People read whom each fact is about, and the facts about some alone; an admin files a fact under another subject the host has. Negative: a member 403, an outsider 404, a malformed call 400, one that is not there 409, no answer 503, a fact not filed like that any more `stale`; a word for an event this server does not know hides no history | `test/server/subjects.test.ts` |

@@ -21,6 +21,8 @@ export interface FakeToolAnswer {
   fault?: boolean;
   /** Sent as `_meta["fairlead/sources"]`, as the host names the objects an answer read. */
   sources?: unknown;
+  /** Sent as `_meta["fairlead/subjects"]`, as the host names whom an answer is about. */
+  subjects?: unknown;
 }
 /** A held call: a task the test settles with `settle`. */
 export interface FakeTask {
@@ -289,5 +291,7 @@ const resultOf = (answer: FakeToolAnswer) => ({
   content: [{ type: "text", text: answer.text }],
   ...(answer.isError ? { isError: true } : {}),
   ...(answer.structured !== undefined ? { structuredContent: answer.structured } : {}),
-  ...(answer.sources !== undefined ? { _meta: { "fairlead/sources": answer.sources } } : {}),
+  ...(answer.sources !== undefined || answer.subjects !== undefined
+    ? { _meta: { ...(answer.sources !== undefined ? { "fairlead/sources": answer.sources } : {}), ...(answer.subjects !== undefined ? { "fairlead/subjects": answer.subjects } : {}) } }
+    : {}),
 });

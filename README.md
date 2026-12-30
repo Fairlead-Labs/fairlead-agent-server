@@ -39,6 +39,7 @@ people decide what replaces a fact. Usage limits are next
 | `src/instance-models.ts`, `src/credit.ts` | The installation's own models and their prices, the cost of a call; a team's credit, reserved before each call and charged after |
 | `src/coordinator.ts` | A space's coordinator: its setting, records per origin, `hand_over` and the coordinator's own tools, the loop window and the run cap, what its run's end declines; the host's own agents (derived from the directory), the hand-overs parked with them, given back or withdrawn |
 | `src/memory.ts` | A space's memory: entries and proposals sealed, sources per step, the proposal at a session's end, recall checked against every source (the host's source check), people applying proposals and deleting entries |
+| `src/subjects.ts` | Whom the memory is about: what the host names, what a session settled, and the host's word on it |
 | `src/memory-service.ts` | The client of a memory service in place of `src/memory.ts`'s entries: recall, the agents' `remember`, what people list, decide and delete there |
 | `src/notes.ts` | A personal agent's notes, with a memory service: which its owner decides on, their list, and the hand-over of what they share |
 | `src/notify.ts` | What the server announces; the host webhook |
@@ -49,7 +50,7 @@ people decide what replaces a fact. Usage limits are next
 | `src/migrations.ts`, `src/db/` | The tables with row-level security on `team_id`, applied at every start, and the three read-only views for a host on the same database (its runs, agents, and each team's credit and holds); the SQL port, transactions, team scoping |
 | `src/google.ts` | Google Cloud over `fetch`: Cloud KMS, the metadata server's tokens |
 | `src/server/` | The HTTP entry point, the only place that reads the environment; `server.ts`, the server wired from options (the package export `./server`, for a host's tests); sign-in by an OIDC provider's token, the directory's API, the API for agents, sessions and connections, the host's triggers, its naming of agents, its agents' routes and a team's hold; `managed.ts`, every changing route's kind and the guard on what the host manages |
-| `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC and source-check servers (real HTTP on loopback) |
+| `src/testing/` | Fake Anthropic, OpenAI, MCP, identity, federation, KMS, OIDC, source-check and subjects servers (real HTTP on loopback) |
 | `Dockerfile`, `docs/configuration.md` | The container and everything it is configured with |
 
 ## Commands
@@ -101,6 +102,7 @@ Decisions:
 - [ADR 0010 What a host manages, people no longer change here](docs/adr/0010-what-a-host-manages.md) (proposed)
 - [ADR 0011 Model profiles are the organization's](docs/adr/0011-organization-profiles.md) (proposed)
 - [ADR 0012 A memory service in place of the server's own memory](docs/adr/0012-a-memory-service.md) (proposed)
+- [ADR 0013 Whom the memory is about](docs/adr/0013-whom-the-memory-is-about.md)
 
 Also: [configuration](docs/configuration.md) and the
 [behaviour evaluation](docs/eval.md).

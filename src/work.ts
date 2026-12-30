@@ -5,6 +5,7 @@ import type { TeamSealer } from "./keys.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { agentHold } from "./runner.js";
 import type { Source } from "./memory.js";
+import { hostNames, openQuestion, sealedNames, type CurrentSubject, type HostSubjects, type Subject, type SubjectRef } from "./subjects.js";
 import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, type Run, type RunStore, type Session, type SessionLabels, type TeamRunStore, type Trigger } from "./store.js";
 
 /**
@@ -17,11 +18,22 @@ import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, typ
  */
 
 export class WorkError extends Error {
-  /** `fixed`: a personal agent's session keeps its agent's owner as its one owner. */
-  constructor(readonly code: "not-found" | "invalid" | "closed" | "forbidden" | "conflict" | "fixed") {
+  /** `fixed`: a personal agent's session keeps its agent's owner as its one owner; `no-subject`: the host has none of that id; `host`: it did not say. */
+  constructor(readonly code: "not-found" | "invalid" | "closed" | "forbidden" | "conflict" | "fixed" | "no-subject" | "host") {
     super(`Work: ${code}`);
     this.name = "WorkError";
   }
+}
+
+/** These subjects as the host has them now, for a person's or the host's own call: refused when one is not there, or when the host does not say. */
+export async function currentSubjects(host: HostSubjects | undefined, teamId: string, agentId: string, subjects: readonly SubjectRef[]): Promise<CurrentSubject[]> {
+  if (subjects.length === 0) return [];
+  const found = await host?.lookup(teamId, agentId, subjects);
+  if (!found) throw new WorkError("host");
+  return found.map((one) => {
+    if (!one) throw new WorkError("no-subject");
+    return one;
+  });
 }
 
 export interface TriggerInput {
@@ -51,6 +63,8 @@ export interface TriggerInput {
   origin?: string;
   /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects (checked as `hostSourcesOf` checks them), a hand-over's record's. */
   sources?: Source[];
+  /** Whom and what the host says the trigger is about (requirement 0005, *Subjects*), checked as `subjectsOf` checks them. */
+  subjects?: Subject[];
   /** The host's instruction for this work, written by a person of the team: 1–4,000 characters, not blank, no control character but line breaks. */
   instruction?: string;
 }
@@ -88,6 +102,7 @@ export function createWork({
   directory,
   sealer,
   notifier = noNotifier,
+  subjects,
   now = () => new Date(),
 }: {
   store: RunStore;
@@ -95,6 +110,8 @@ export function createWork({
   directory: Pick<Directory, "roleOf" | "standingIn">;
   sealer: TeamSealer;
   notifier?: Notifier;
+  /** The host's word on subjects; without it no question of kind `subject` is answered with one. */
+  subjects?: HostSubjects;
   now?: () => Date;
 }) {
   const at = () => now().toISOString();
@@ -157,6 +174,15 @@ export function createWork({
 
   async function withdrawQuestions(runs: TeamRunStore, runId: string) {
     for (const question of await runs.listQuestions({ state: "open" })) if (question.runId === runId) await runs.updateQuestion(question.id, question.version, { state: "withdrawn" });
+  }
+
+  /** An answer to a question of kind `subject`: the subject as the host has it now, and what that settles for the session when the name stood for none there. */
+  async function subjectAnswer(question: Question, session: Session, userId: string, given: SubjectRef | null) {
+    const { subject: asked } = await openQuestion(sealer, question);
+    const [now] = await currentSubjects(subjects, question.teamId, session.agentId, given ? [given] : []);
+    const subject = now ? { kind: now.kind, id: now.id } : null;
+    const names = asked!.given.length > 0 ? undefined : await sealedNames(sealer, question.teamId, [{ name: asked!.name, subject }], { sessionId: session.id, triggerId: null, settledBy: userId, settledAt: at() });
+    return { text: JSON.stringify(subject), names };
   }
 
   return {
@@ -243,7 +269,8 @@ export function createWork({
         sources: input.sources ?? null,
         instruction: input.instruction === undefined ? null : await sealer.seal(input.teamId, "instruction", input.instruction),
       };
-      const stored = await runs.insertTrigger(trigger);
+      const settled = input.subjects?.length ? await sealedNames(sealer, input.teamId, hostNames(input.subjects), { sessionId: session.id, triggerId: trigger.id, settledBy: null, settledAt: trigger.receivedAt }) : undefined;
+      const stored = await runs.insertTrigger(trigger, settled);
       if (stored.stored === "exists")
         return { sessionId: stored.trigger.sessionId, triggerId: stored.trigger.id, duplicate: true, queued: await waitsForCap(runs, agent!, stored.trigger.sessionId) };
       await runs.touchSession(session.id, trigger.receivedAt);
@@ -268,17 +295,21 @@ export function createWork({
     /**
      * An answer to a question by one of its session's owners (any member while the session has none): the run that waits on it goes on, or, for a runner question answered `stop`, ends.
      * A `loop` question's run was stopped by the coordinator's loop rule (requirement 0005): its answer goes to the session as the person's message.
+     * A `subject` question is answered with a subject the host has, or null for not known, by whoever may read the session, which is the caller's to judge, a personal agent's by its owner alone; where the name stood for none, the answer holds for the session.
      */
-    async answer(teamId: string, questionId: string, userId: string, answer: string): Promise<Question> {
+    async answer(teamId: string, questionId: string, userId: string, answer: string | { subject: SubjectRef | null }): Promise<Question> {
       const runs = store.forTeam(teamId);
       const question = await runs.findQuestion(questionId);
       if (!question) throw new WorkError("not-found");
       const session = await runs.findSession(question.sessionId);
-      if (!session || (session.ownerUserIds.length > 0 && !session.ownerUserIds.includes(userId))) throw new WorkError("forbidden");
+      const agent = session && question.kind === "subject" ? await agents.forTeam(teamId).findAgent(session.agentId) : undefined;
+      const may = question.kind === "subject" ? agent && (agent.ownerUserId ?? userId) === userId : session && (session.ownerUserIds.length === 0 || session.ownerUserIds.includes(userId));
+      if (!session || !may) throw new WorkError("forbidden");
       if (question.state !== "open") throw new WorkError("closed");
-      const text = answer.trim();
+      if ((question.kind === "subject") === (typeof answer === "string")) throw new WorkError("invalid");
+      const { text, names } = typeof answer === "string" ? { text: answer.trim(), names: undefined } : await subjectAnswer(question, session, userId, answer.subject);
       if (question.kind === "runner" ? text !== "continue" && text !== "stop" : text.length < 1 || text.length > 4000) throw new WorkError("invalid");
-      const answered = await runs.updateQuestion(question.id, question.version, { state: "answered", answer: await sealer.seal(teamId, "answer", text), answeredBy: userId, answeredAt: at() });
+      const answered = await runs.updateQuestion(question.id, question.version, { state: "answered", answer: await sealer.seal(teamId, "answer", text), answeredBy: userId, answeredAt: at() }, names);
       if (!answered) throw new WorkError("conflict");
       notifier.notify({ type: "question.answered", teamId, agentId: session.agentId, sessionId: session.id, runId: question.runId, questionId: question.id, kind: question.kind });
       const stop = question.kind === "runner" && text === "stop";
