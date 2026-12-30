@@ -1,9 +1,9 @@
 import { inTeam, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { SealedValue, TeamSealer } from "./keys.js";
-import { ENTRY_TEXT_MAX, saveStatement, STATEMENT_SOURCES_MAX, type Learned, type MemoryService } from "./memory-service.js";
+import { ENTRY_TEXT_MAX, pronounIn, saveStatement, STATEMENT_SOURCES_MAX, type Learned, type MemoryService } from "./memory-service.js";
 import { isHostSource, sourcesOfSession, uniqueSources, type HostSource, type Source, type SourceCheck } from "./sources.js";
 import type { RunStore, Session } from "./store.js";
-import { holds, namesOnly, subjectsOf, type HostSubjects, type Subject } from "./subjects.js";
+import { heldOf, holds, lookedAt, nameKey, namesOnly, settlementsOf, standsAmong, subjectsOf, type HostSubjects, type Settlement, type Subject, type SubjectRef } from "./subjects.js";
 
 /**
  * What a personal agent learned (requirement 0005, *A personal agent's
@@ -87,14 +87,21 @@ export function createNotes({
   }
 
   const seal = (teamId: string, note: Note) => sealer.seal(teamId, "memory-proposal", JSON.stringify(note));
-  /** A note as it was made; one that names somebody without saying who that is does not open. */
-  async function opened(teamId: string, sealed: SealedValue): Promise<Note> {
+  /** A note as it was made; undefined for one that names somebody without saying who that is, as an earlier version kept them: nobody can share it. */
+  async function opened(teamId: string, sealed: SealedValue): Promise<Note | undefined> {
     const note = JSON.parse(await sealer.open(teamId, "memory-proposal", sealed)) as Note;
-    if (!subjectsOf(note.about)) throw new Error("Whom the note is about was never settled");
-    return note;
+    return subjectsOf(note.about) ? note : undefined;
   }
   /** Whom a note is about as the host has them now, null for one not there; undefined when it did not say. */
-  const current = async (teamId: string, agentId: string, about: readonly Subject[]) => (about.length === 0 ? [] : await subjects?.lookup(teamId, agentId, about));
+  const current = async (teamId: string, agentId: string | undefined, about: readonly Subject[]) => (about.length === 0 ? [] : await subjects?.lookup(teamId, agentId, about));
+
+  /** Whether a note names nobody else of its session, by what was settled there; undefined when the host did not say who they are by now. */
+  async function namesNobodyElse(teamId: string, agentId: string | undefined, { text, about }: Note, settlements: readonly Settlement[], people: readonly SubjectRef[]): Promise<boolean | undefined> {
+    const held = heldOf(text, settlements, about.filter((one) => !one.topic).map(({ name }) => name));
+    const refs = lookedAt(held, settlements);
+    const found = subjects ? await subjects.lookup(teamId, agentId, refs) : [];
+    return found && held.every((name) => standsAmong(name, settlements, (ref) => found[refs.findIndex((one) => one.kind === ref.kind && one.id === ref.id)] ?? null, people));
+  }
 
   const drop = (teamId: string, id: string) => tx(teamId, (t) => t.query("DELETE FROM memory_notes WHERE team_id = $1 AND id = $2", [teamId, id]));
 
@@ -108,7 +115,12 @@ export function createNotes({
     const sources = row["sources"] as Source[];
     const owners = await ownersOf(teamId, agentId!, sources);
     if (!owners) return;
-    const { unlisted: _unlisted, ...note } = await opened(teamId, row["note"] as SealedValue);
+    const kept = await opened(teamId, row["note"] as SealedValue);
+    if (!kept) {
+      log("fairlead-agent-server: a shared note was not saved (whom it is about was never settled); dropped");
+      return void (await drop(teamId, id!));
+    }
+    const { unlisted: _unlisted, ...note } = kept;
     const found = await current(teamId, agentId!, note.about);
     if (!found) return;
     if (found.includes(null)) {
@@ -203,12 +215,14 @@ export function createNotes({
       for (const [sessionId, notes] of lists) {
         const { agentId, origin, createdAt } = notes[0]!;
         try {
-          const lines = await Promise.all(
+          const opening = await Promise.all(
             notes.map(async ({ id, n, note, sources }) => {
-              const { text, about, kind, until, unlisted } = await opened(teamId, note);
-              return { id, n, op: "add" as const, text, about, kind, until, sources, origin, ...(unlisted ? { unlisted } : {}) };
+              const one = await opened(teamId, note);
+              return one && { id, n, op: "add" as const, text: one.text, about: one.about, kind: one.kind, until: one.until, sources, origin, ...(one.unlisted ? { unlisted: one.unlisted } : {}) };
             }),
           );
+          const lines = opening.filter((line) => line !== undefined);
+          if (lines.length === 0) continue;
           const expiresAt = new Date(Date.parse(createdAt) + Math.min(NOTE_DAYS, retentionDays) * DAY_MS).toISOString();
           out.push({ id: sessionId, sessionId, agentId, origin, ownerUserIds: [userId], lines, createdAt, expiresAt, mayApply: true, personal: true });
         } catch {
@@ -219,39 +233,42 @@ export function createNotes({
       return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
     },
 
-    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. Nothing changes when an edit names somebody its note is not about, or takes out everybody it was about, which would make it anybody's (`unlisted`, their numbers), or when the host does not say (`host`). */
-    async decide(teamId: string, { id: sessionId, agentId }: Pick<Session, "id" | "agentId">, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string; until?: string | null }[], retentionDays: number): Promise<{ stale: number[] } | { unlisted: number[] } | "closed" | "invalid" | "host"> {
+    /** The owner's answers, checked by the caller as theirs to give: a discarded note goes, a shared one waits for its hand-over; the numbers whose note, the one named by `id`, is no longer waiting, or `closed` when none was. Nothing changes when an edit names somebody its note is not about, or takes out everybody it was about, which would make it anybody's (`unlisted`, their numbers), when one speaks of somebody by a pronoun and is about nobody (`nameless`), or when the host, asked for `agentId`, does not say (`host`). */
+    async decide(teamId: string, sessionId: string, agentId: string | undefined, userId: string, answers: readonly { id: string; n: number; action: "save" | "edit" | "discard"; text?: string; until?: string | null }[], retentionDays: number): Promise<{ stale: number[] } | { unlisted: number[] } | { nameless: number[] } | "closed" | "invalid" | "host"> {
       const text = (answer: (typeof answers)[number]) => answer.text?.trim() ?? "";
       if (answers.length === 0 || new Set(answers.map((a) => a.n)).size < answers.length || answers.some((a) => a.action === "edit" && (text(a).length < 1 || text(a).length > ENTRY_TEXT_MAX))) return "invalid";
       const open = "team_id = $1 AND session_id = $2 AND id = $3 AND approved_at IS NULL AND created_at > $4";
       const keyOf = (answer: (typeof answers)[number]) => [teamId, sessionId, answer.id, cutoff(retentionDays)];
-      const edited = new Map<string, Note>();
+      const shared = new Map<string, Note>();
       const unlisted: number[] = [];
+      const nameless: number[] = [];
       for (const answer of answers) {
-        const { rows } = answer.action === "edit" ? await tx(teamId, (t) => t.query<{ note: SealedValue }>(`SELECT note FROM memory_notes WHERE ${open}`, keyOf(answer))) : { rows: [] };
-        if (!rows[0]) continue;
-        const note = await opened(teamId, rows[0].note);
-        const anew = reworded(note, text(answer), answer.until);
-        edited.set(answer.id, anew);
+        const { rows } = answer.action === "discard" ? { rows: [] } : await tx(teamId, (t) => t.query<{ note: SealedValue }>(`SELECT note FROM memory_notes WHERE ${open}`, keyOf(answer)));
+        const note = rows[0] && (await opened(teamId, rows[0].note));
+        if (!note) continue;
+        const anew = answer.action === "save" ? note : reworded(note, text(answer), answer.until);
+        shared.set(answer.id, anew);
         if (anew.text === note.text) continue;
         const found = await current(teamId, agentId, anew.about);
-        const only = found && (!subjects || (await namesOnly(subjects, teamId, agentId, anew.text, found.filter((one) => one !== null))));
-        if (only === undefined) return "host";
-        if (!only || (people(note).length > 0 && people(anew).length === 0)) unlisted.push(answer.n);
+        const named = subjects ? await subjects.named(teamId, agentId, anew.text) : [];
+        if (!found || !named) return "host";
+        const those = (topic: boolean) => found.flatMap((one, i) => (one && !!anew.about[i]!.topic === topic ? [one] : []));
+        const alone = await namesNobodyElse(teamId, agentId, anew, await settlementsOf(runs.forTeam(teamId), sealer, teamId, sessionId), those(false));
+        if (alone === undefined) return "host";
+        if (!alone || !namesOnly(named, those(false), those(true)) || (people(note).length > 0 && people(anew).length === 0)) unlisted.push(answer.n);
+        else if (people(anew).length === 0 && pronounIn(anew.text) !== undefined) nameless.push(answer.n);
       }
       if (unlisted.length > 0) return { unlisted };
+      if (nameless.length > 0) return { nameless };
       return tx(teamId, async (t) => {
         const stale: number[] = [];
         for (const answer of answers) {
           const key = keyOf(answer);
           const { rows } = await t.query<{ note: SealedValue }>(answer.action === "discard" ? `DELETE FROM memory_notes WHERE ${open} RETURNING note` : `SELECT note FROM memory_notes WHERE ${open} FOR UPDATE`, key);
-          const anew = edited.get(answer.id);
-          if (!rows[0] || (answer.action === "edit" && !anew)) stale.push(answer.n);
-          else if (answer.action !== "discard") {
-            // A waiting note's words never change, so what was checked above is what is kept.
-            const note = anew ? await seal(teamId, anew) : rows[0].note;
-            await t.query(`UPDATE memory_notes SET approved_by = $5, approved_at = $6, note = $7 WHERE ${open}`, [...key, userId, now().toISOString(), JSON.stringify(note)]);
-          }
+          const anew = shared.get(answer.id);
+          if (!rows[0] || (answer.action !== "discard" && !anew)) stale.push(answer.n);
+          // A waiting note's words never change, so what was checked above is what is kept.
+          else if (anew) await t.query(`UPDATE memory_notes SET approved_by = $5, approved_at = $6, note = $7 WHERE ${open}`, [...key, userId, now().toISOString(), JSON.stringify(await seal(teamId, anew))]);
         }
         return stale.length === answers.length ? "closed" : { stale };
       });

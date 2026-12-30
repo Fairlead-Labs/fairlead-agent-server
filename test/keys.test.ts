@@ -91,6 +91,13 @@ describe("the team keys (HK7)", () => {
     expect(await sealer.open("team-a", "transcript", await sealer.seal("team-a", "transcript", "x"))).toBe("x");
   });
 
+  it("a memory service built on this package seals what it keeps under a purpose of its own", async () => {
+    const sealer = createTeamSealer({ store: new InMemoryTeamKeyStore(), wrapper });
+    const sealed = await sealer.seal("team-a", "memory", "a statement");
+    expect(await sealer.open("team-a", "memory", sealed)).toBe("a statement");
+    await expect(sealer.open("team-a", "transcript", sealed)).rejects.toThrow();
+  });
+
   it("two first seals at once: one key stored, both seal under it", async () => {
     const store = new InMemoryTeamKeyStore();
     const [one, two] = await Promise.all([createTeamSealer({ store, wrapper }).seal("team-a", "transcript", "1"), createTeamSealer({ store, wrapper }).seal("team-a", "transcript", "2")]);

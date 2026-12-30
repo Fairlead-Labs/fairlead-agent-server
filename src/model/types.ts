@@ -52,6 +52,8 @@ export interface ToolResultPart {
   readonly callId: string;
   readonly content: string;
   readonly isError?: boolean;
+  /** The runner's own mark, sent to no model: the call was not made, since one before it in its turn waited. */
+  readonly notRun?: true;
 }
 
 export type UserPart = { readonly type: "text"; readonly text: string } | ToolResultPart;

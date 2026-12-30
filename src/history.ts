@@ -147,7 +147,10 @@ export async function sessionHistory(
     // A purged question's body is a mark, no longer a sealed value.
     if (!("sealed" in question.body)) return { ...facts, text: null, answer: null, purged: true };
     const { text, subject } = await openQuestion(sealer, question);
-    if (subject) return { ...facts, text, answer: null, subject: { ...subject, answer: question.answer ? await subjectAnswerOf(sealer, question) : null } };
+    if (subject) {
+      const answer = question.answer ? await subjectAnswerOf(sealer, question) : null;
+      return { ...facts, text, answer: null, subject: { ...subject, ...(answer === undefined ? {} : { answer }) } };
+    }
     return { ...facts, text, answer: question.answer ? await sealer.open(teamId, "answer", question.answer) : null };
   }
 

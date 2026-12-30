@@ -5,7 +5,7 @@ import type { TeamSealer } from "./keys.js";
 import { noNotifier, type Notifier } from "./notify.js";
 import { agentHold } from "./runner.js";
 import type { Source } from "./sources.js";
-import { hostNames, openQuestion, sealedNames, type CurrentSubject, type HostSubjects, type Subject, type SubjectRef } from "./subjects.js";
+import { hostNames, sealedNames, subjectAskedIn, type CurrentSubject, type HostNames, type HostSubjects, type SubjectRef } from "./subjects.js";
 import { dueRuns, newRun, OPEN_RUN_STATES, type ActivityKind, type Question, type Run, type RunStore, type Session, type SessionLabels, type TeamRunStore, type Trigger } from "./store.js";
 
 /**
@@ -25,8 +25,11 @@ export class WorkError extends Error {
   }
 }
 
+/** The agent a person's look-up at the host is made for: none once it was removed, or the host, which no longer has it, would not answer. */
+export const askingAgent = (agent: Agent) => (agent.removedAt === null ? agent.id : undefined);
+
 /** These subjects as the host has them now, for a person's or the host's own call: refused when one is not there, or when the host does not say. */
-export async function currentSubjects(host: HostSubjects | undefined, teamId: string, agentId: string, subjects: readonly SubjectRef[]): Promise<CurrentSubject[]> {
+export async function currentSubjects(host: HostSubjects | undefined, teamId: string, agentId: string | undefined, subjects: readonly SubjectRef[]): Promise<CurrentSubject[]> {
   if (subjects.length === 0) return [];
   const found = await host?.lookup(teamId, agentId, subjects);
   if (!found) throw new WorkError("host");
@@ -63,8 +66,8 @@ export interface TriggerInput {
   origin?: string;
   /** What the trigger carries from, for the memory (requirement 0005, *Sources per trigger*): the host's objects (checked as `hostSourcesOf` checks them), a hand-over's record's. */
   sources?: Source[];
-  /** Whom and what the host says the trigger is about (requirement 0005, *Subjects*), checked as `subjectsOf` checks them. */
-  subjects?: Subject[];
+  /** Whom and what the host says the trigger is about (requirement 0005, *Subjects*), checked as `subjectsOf` checks them; an empty list says nobody, none that it did not say. */
+  subjects?: HostNames;
   /** The host's instruction for this work, written by a person of the team: 1–4,000 characters, not blank, no control character but line breaks. */
   instruction?: string;
 }
@@ -176,12 +179,12 @@ export function createWork({
     for (const question of await runs.listQuestions({ state: "open" })) if (question.runId === runId) await runs.updateQuestion(question.id, question.version, { state: "withdrawn" });
   }
 
-  /** An answer to a question of kind `subject`: the subject as the host has it now, and what that settles for the session when the name stood for none there. */
-  async function subjectAnswer(question: Question, session: Session, userId: string, given: SubjectRef | null) {
-    const { subject: asked } = await openQuestion(sealer, question);
-    const [now] = await currentSubjects(subjects, question.teamId, session.agentId, given ? [given] : []);
+  /** An answer to a question of kind `subject`: the subject as the host has it now, and what is kept of it for the session: where it covers nothing it settles nothing there, but the name may be theirs. */
+  async function subjectAnswer(question: Question, agent: Agent, userId: string, given: SubjectRef | null) {
+    const { name, covers } = await subjectAskedIn(sealer, question);
+    const [now] = await currentSubjects(subjects, question.teamId, askingAgent(agent), given ? [given] : []);
     const subject = now ? { kind: now.kind, id: now.id } : null;
-    const names = asked!.given.length > 0 ? undefined : await sealedNames(sealer, question.teamId, [{ name: asked!.name, subject }], { sessionId: session.id, triggerId: null, settledBy: userId, settledAt: at() });
+    const names = await sealedNames(sealer, question.teamId, [{ name, subject, covers: covers ?? [] }], { sessionId: question.sessionId, triggerId: null, settledBy: userId, settledAt: at() });
     return { text: JSON.stringify(subject), names };
   }
 
@@ -269,7 +272,7 @@ export function createWork({
         sources: input.sources ?? null,
         instruction: input.instruction === undefined ? null : await sealer.seal(input.teamId, "instruction", input.instruction),
       };
-      const settled = input.subjects?.length ? await sealedNames(sealer, input.teamId, hostNames(input.subjects), { sessionId: session.id, triggerId: trigger.id, settledBy: null, settledAt: trigger.receivedAt }) : undefined;
+      const settled = input.subjects ? await sealedNames(sealer, input.teamId, hostNames(input.subjects), { sessionId: session.id, triggerId: trigger.id, settledBy: null, settledAt: trigger.receivedAt }) : undefined;
       const stored = await runs.insertTrigger(trigger, settled);
       if (stored.stored === "exists")
         return { sessionId: stored.trigger.sessionId, triggerId: stored.trigger.id, duplicate: true, queued: await waitsForCap(runs, agent!, stored.trigger.sessionId) };
@@ -307,7 +310,7 @@ export function createWork({
       if (!session || !may) throw new WorkError("forbidden");
       if (question.state !== "open") throw new WorkError("closed");
       if ((question.kind === "subject") === (typeof answer === "string")) throw new WorkError("invalid");
-      const { text, names } = typeof answer === "string" ? { text: answer.trim(), names: undefined } : await subjectAnswer(question, session, userId, answer.subject);
+      const { text, names } = typeof answer === "string" ? { text: answer.trim(), names: undefined } : await subjectAnswer(question, agent!, userId, answer.subject);
       if (question.kind === "runner" ? text !== "continue" && text !== "stop" : text.length < 1 || text.length > 4000) throw new WorkError("invalid");
       const answered = await runs.updateQuestion(question.id, question.version, { state: "answered", answer: await sealer.seal(teamId, "answer", text), answeredBy: userId, answeredAt: at() }, names);
       if (!answered) throw new WorkError("conflict");

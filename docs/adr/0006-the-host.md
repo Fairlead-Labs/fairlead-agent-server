@@ -5,7 +5,8 @@
   [0004](../requirements/0004-agents-sessions-connections.md),
   [0006](../requirements/0006-instance-models-and-credit.md).
 - Amends [ADR 0002](0002-one-container.md) §6.
-- Amended by [ADR 0009](0009-agents-in-the-directory.md) and
+- Amended by [ADR 0013](0013-whom-the-memory-is-about.md) (what the host is
+  asked and sent), [ADR 0009](0009-agents-in-the-directory.md) and
   [ADR 0010](0010-what-a-host-manages.md) (both proposed): the host names
   every agent of its teams, holds a team (its own hold, beside an
   installation admin's manual one), starts a person's session with
@@ -41,6 +42,20 @@ installation already knows.
      only, signed or carrying an identity token. A question's text and its
      answer never leave through it: the people who may read them do so
      through the API with their own sign-in;
+   - **saying whom the memory is about**, where the installation has a
+     memory service and names the host's address for it
+     ([ADR 0013](0013-whom-the-memory-is-about.md)). It is asked which ids
+     still stand for somebody, and which names it knows stand in a text.
+     For that it is sent what an agent is about to read that comes without
+     whom it names: persons' messages and their answers to an agent, a
+     personal agent's session included, the coordinator's words, the names
+     and openings of the documents a recall found, and the host's own
+     errors, answers and triggers that leave it out; and the statement an
+     agent is about to save, or its owner's edit of one. Only the host knows
+     whether a name in them may be two of its people, and a name taken for
+     the wrong one files what is learned under somebody else. A team
+     connection's answers and errors are not sent, and the coordinator's
+     words only where they draw on the host's own objects alone;
    - **a team's credit** for instance models: its monthly budget and
      prepaid grants ([ADR 0007](0007-instance-models-and-credit.md)),
      never an override or a correction, which are an installation
@@ -139,6 +154,9 @@ installation already knows.
   The host's own credential then stays with the part that sends triggers
   and names agents; a leaked agent caller reads what the host's agents
   could read but starts no work and names no agent.
+- With a memory service the host reads what people write to agents, a
+  personal agent's owner included. An installation that does not want that
+  leaves its address for subjects out, and its memory is then about nobody.
 - The host webhook learns that a team's question was asked or answered,
   and by which agent in which session, never what was asked: a host shows
   the questions to people by reading the API as them, so only the

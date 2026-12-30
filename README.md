@@ -66,6 +66,68 @@ dependency with a known vulnerability of moderate severity or above, and
 Dependabot proposes updates weekly, all in one pull request per kind (`.github/dependabot.yml`). To run it: `docs/configuration.md`. It needs a container
 runtime and Postgres, no particular cloud.
 
+## What a host sends for the memory
+
+With a memory service, whom the memory is about goes by what the host says:
+nothing is read or saved about anybody before it is settled who that is. A
+host tells this server in three places, and without them people are asked,
+or nothing about anybody is kept
+([requirement 0005](docs/requirements/0005-coordinators-and-memory.md),
+*Subjects*, has the shapes and rules):
+
+- **Beside a tool's answer**, in `_meta["fairlead/subjects"]` of the result:
+  the people and companies it names, each `{ name, kind, id }`, topics (a
+  project, say) as `{ name, kind, id, topic: true }`, and those it cannot
+  tell, `{ name, unclear }`; an empty list when it names nobody. A name in
+  the answer's own free text, however it is written there ("Mrs Weber",
+  "A. Weber"), is one it cannot tell, with the ids of all it may be, one or
+  several: `{ name, unclear, among: [id] }`. `unclear` is of these ids and
+  the record: all texts of a mail are one, but each of a task or its
+  comments, which can change, has its own. This server does not ask about
+  the text of an answer that comes with a list: a name in it that the list
+  leaves out, a last name alone say, is asked about at every statement, or
+  taken for whom the same name stands for in another text.
+  A name it cannot tell costs questions: where the name was settled before,
+  or the agent read of others it cannot tell, people are asked at each
+  statement about it from then on. `among` keeps those apart that share
+  nobody, and texts whose `among` is one person alone are one question
+  together, also beside a mailbox or an author it cannot tell, unless their
+  names end in the same word. `"unknown"` in place of the list costs most: no
+  answer is about such a text, which need not hold the name, so every name of the session is
+  asked about at every statement and look-up from then on. So it is after
+  words of the space's coordinator that draw on anything but the host's
+  objects, however well the host names its own.
+- **With a trigger**, in `subjects` of `POST /triggers`, the same list.
+- **When asked**, at `HOST_SUBJECTS_URL`
+  ([configuration](docs/configuration.md)): who stands for an id now, and
+  which names it knows stand in a text. With `read: true` somebody else
+  wrote the text and the agent reads it: name every word that may be
+  somebody, a short name and a name beside a longer one of the same person
+  too, since nobody is asked about one it leaves out.
+  Without it the text is a statement: name whom it names, for short too where
+  the word is clearly a name. Whoever the answer leaves out, the statement may
+  be saved without, as anybody's or as about those listed only. The host
+  accepts the field, or ignores it and answers both alike, before this server
+  is updated: one that refuses it counts as silent, and every name is asked
+  about.
+
+For the last of these the host is sent texts it may not have seen before:
+what people write to an agent and answer it, a personal agent's session
+included, the words of the space's coordinator, the names and openings of
+documents the memory found, and each statement an agent is about to save.
+Only the host can say whether a name in them may be two of its people, and
+without that what is learned about one would be saved about the other. What
+a team's own connection answers is not sent, nor are the coordinator's words
+where they may draw on one ([ADR 0006](docs/adr/0006-the-host.md)).
+
+`settleNames` and `settleStatement` (`src/subjects.ts`) are the rules by
+which a statement is then saved, refused or asked about, without a database
+or a run, so that a host can test its own naming together with them.
+`lookedAt` and `lookedAtIn` say whom they have to be told of; SU34's test in
+`test/subjects.test.ts` shows how the names of a session are put together.
+Not in them: the refusal of a pronoun, the limits on a call, and what the
+memory service checks itself.
+
 ## Not built yet
 
 - **The rest of the coordinators** ([requirement 0005](docs/requirements/0005-coordinators-and-memory.md)):
@@ -80,6 +142,12 @@ runtime and Postgres, no particular cloud.
 
 What an installation has to know that comes from an earlier version:
 
+- **Stop the old version before the new one starts.** While both run, the
+  old one goes on saving by names alone, and keeps nothing of whom its
+  answers named. An installation that replaces its instances one after
+  another has to stop them all first for this release. What a host sends
+  meanwhile is not received and has to be sent again; work that was cut off
+  goes on by itself within about 20 minutes.
 - **The server's own memory is gone.** Without `MEMORY_URL` there is no
   memory: no `recall`, no `remember`, no proposal at a session's end, and
   its routes are `404`. Its entries are not carried over. They stay in the
@@ -87,7 +155,15 @@ What an installation has to know that comes from an earlier version:
 - **The memory goes by whom it is about.** Set `HOST_SUBJECTS_URL`
   ([configuration](docs/configuration.md)): without it nothing is read or
   saved about any person or company. `recall`, `remember` and the recall of
-  the host's own agents need `about`.
+  the host's own agents need `about`. The host has to name its subjects too
+  (*What a host sends for the memory*).
+- **Facts a memory service saved before** are listed for people as about
+  nobody known, are found by no recall, and can be deleted.
+- **Sessions open at the upgrade** do not know whom their earlier answers
+  named, so each name in them is asked about, at every statement. One that
+  an earlier build with subjects left open, and that had recalled a fact,
+  goes on taking the names of that fact as settled: close it if two people
+  may share one.
 - **Notes of personal agents that were waiting** for their owner or for the
   service named people by name alone: those lapse, and nothing of them is
   saved.

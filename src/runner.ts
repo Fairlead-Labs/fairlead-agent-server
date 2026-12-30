@@ -44,10 +44,10 @@ import {
   type CreditScope,
 } from "./store.js";
 import { COORDINATOR_TOOL_NAMES, COORDINATOR_TOOLS, coordinatorPrompt, HAND_OVER, HAND_OVER_TOOL, type Coordination } from "./coordinator.js";
-import { hostSourcesOf, RECALL, REMEMBER, sourcesOfSession, uniqueSources, type Source } from "./sources.js";
+import { hostSourcesOf, isHostSource, RECALL, REMEMBER, sourcesOfSession, uniqueSources, type Source } from "./sources.js";
 import type { Notes } from "./notes.js";
-import { holds, hostNames, nameKey, namesOnly, recallIds, sealedNames, settlementsOf, standsFor, subjectAnswerOf, subjectsOf, unsettled, type CurrentSubject, type HostSubjects, type NamedSubject, type SubjectQuestion, type SubjectRef } from "./subjects.js";
-import { foundText, learnedOf, NAMES_MAX, NAMES_RULE, namesOf, RECALL_TOOL, REMEMBER_TOOL, saveStatement, STATEMENT_SOURCES_MAX, type MemoryService, type StatementCheck } from "./memory-service.js";
+import { holds, hostNames, lookedAt, lookedAtIn, nameKey, namesIn, quoted, readOf, recallIds, sealedNames, settlementsOf, settleNames, settleStatement, standsFor, subjectAnswerOf, subjectAskedIn, subjectsOf, UNLISTED, unsettled, type AskAbout, type Asked, type CurrentSubject, type HostSubjects, type NamedSubject, type SettledName, type Settlement, type Subject, type SubjectQuestion, type SubjectRef } from "./subjects.js";
+import { foundText, learnedOf, NAMES_RULE, namesOf, RECALL_TOOL, REMEMBER_TOOL, saveStatement, STATEMENT_SOURCES_MAX, type MemoryService, type RecalledFact, type StatementCheck } from "./memory-service.js";
 import { CredentialNeededError, RunRefusedError, type RecordedOutcome, type RunCallLog, type RunTool, type RunTools, type ToolHub } from "./tools.js";
 
 /**
@@ -105,6 +105,8 @@ export interface Transcript {
   language: PlaybookLanguage;
   /** The tools its last model call declared, in order: a side question declares them again (requirement 0005, SQ1). */
   tools?: FunctionTool[];
+  /** What was settled about the session's names (`session_subjects.seq`) when its last model call was sent: whom the host names later, the calls of that turn cannot mean (requirement 0005, *Subjects*). */
+  settledRows?: number[];
 }
 
 /** A slice ends with a minute to spare, so the host never refuses a call mid-step. */
@@ -130,10 +132,10 @@ const JUDGE_OUTPUT_TOKENS = 2_000;
 const JUDGE_DEADLINE_MS = 60_000;
 /** What an agent hears when the memory, or the host's word on whom it is about, is not there. */
 const NO_MEMORY = "the team's memory is not available now; go on without it.";
-/** Never whom: the agent has it in its own words. */
-const UNLISTED = "it names somebody `about` does not list. List every person and company it names, or leave them out of it.";
+const NOT_RUN = "Not run: the run stopped at an earlier call.";
 const HOST_SILENT = "fairlead-agent-server: the host did not say whom the memory was asked about; answered as a tool error";
-const quoted = (names: readonly string[]) => names.map((name) => `"${name}"`).join(", ");
+/** Whether words of the coordinator draw on the host's objects alone. Whatever else it is, or when that is not known, a team connection's may be among it, and the host is not shown them. */
+const hostsAlone = (sources: readonly Source[] | null) => sources?.every(isHostSource) === true;
 
 class RunStopped extends Error {}
 
@@ -337,6 +339,11 @@ export function createRunner(deps: RunnerDependencies) {
     private savesAt?: MemoryService;
     /** The bodies of the triggers `takeTriggers` handed over last: the run-start recall's query, without the server's own words. */
     private triggerBodies: string[] = [];
+    /** Whom these triggers name. */
+    private triggerNames: SettledName[] = [];
+    /** Names of what the agent is about to read, noted before its text is in the transcript; then those of a transcript not yet saved, kept with the next save, in its transaction. */
+    private noted: SettledName[] = [];
+    private shown: SettledName[] = [];
     /** Triggers taken into the transcript and not yet saved: marked delivered with the next save, in its transaction, so a stop before it loses none. */
     private undelivered: string[] = [];
 
@@ -451,6 +458,7 @@ export function createRunner(deps: RunnerDependencies) {
       if (this.tools.unavailable.length > 0)
         parts.push(`Not available in this run: ${this.tools.unavailable.map((u) => `${u.connection} (${u.reason === "needs-auth" ? "a person has to sign you in again" : "it did not answer"})`).join(", ")}.`);
       this.transcript = { system, messages: [{ role: "user", content: [{ type: "text", text: parts.join("\n\n") }] }], language };
+      this.shown = this.noted.splice(0);
       await this.save({ model: { format: this.client.format, model: this.client.model }, waitingOn: null });
     }
 
@@ -464,20 +472,37 @@ export function createRunner(deps: RunnerDependencies) {
     /**
      * The session's triggers no run has seen, as one text for this run;
      * undefined when none. They are marked delivered to it with the next
-     * save of the transcript that holds them (`save`), never before.
+     * save of the transcript that holds them (`save`), never before. Whom
+     * they name is settled for the session only now: the agent had not read
+     * of them before.
      */
     private async takeTriggers(): Promise<string | undefined> {
       const triggers = (await this.runs.listTriggers(this.session.id, { undelivered: true })).filter((t) => !this.undelivered.includes(t.id));
       this.triggerBodies = [];
+      this.triggerNames = [];
       if (triggers.length === 0) return undefined;
       const texts: string[] = [];
-      for (const trigger of triggers) texts.push(await this.triggerText(trigger));
+      const rows = await this.runs.listSettledNames(this.session.id);
+      let answers = true;
+      for (const trigger of triggers) {
+        const body = trigger.body ? await deps.sealer.open(this.teamId, "trigger", trigger.body) : "";
+        const instruction = trigger.instruction ? await deps.sealer.open(this.teamId, "instruction", trigger.instruction) : "";
+        const row = rows.find((one) => one.triggerId === trigger.id);
+        if (row) this.triggerNames.push(...readOf(await namesIn(deps.sealer, this.teamId, row), body, budget));
+        else {
+          const [text, sent] = [[instruction, body.slice(0, budget)].filter(Boolean).join("\n"), trigger.sender !== "coordinator" || hostsAlone(trigger.sources)];
+          // Once it was silent it is not waited for again, text by text.
+          const said = await this.noteText(text, trigger.id, sent && answers);
+          if (sent) answers = said;
+        }
+        texts.push(this.triggerText(trigger, body, instruction));
+      }
+      await this.note(this.triggerNames);
       this.undelivered.push(...triggers.map((t) => t.id));
       return texts.join("\n\n");
     }
 
-    private async triggerText(trigger: Trigger): Promise<string> {
-      const body = trigger.body ? await deps.sealer.open(this.teamId, "trigger", trigger.body) : "";
+    private triggerText(trigger: Trigger, body: string, instruction: string): string {
       // The recall's query: the body's own text, no marker of ours; work the coordinator passes on by its need alone (never its JSON keys).
       const query = trigger.sender === "coordinator" && trigger.event !== HAND_OVER ? needOf(body) : body;
       if (query) this.triggerBodies.push(query.slice(0, budget));
@@ -487,8 +512,8 @@ export function createRunner(deps: RunnerDependencies) {
           : `Work from the team's coordinator: ${trigger.event} (${trigger.receivedAt}). The need, as the agent that handed it over wrote it, and references to the objects, which you read under your own grants:\n${envelope(cut(body, budget))}`;
       if (trigger.sender === "user") return `A message from a person of the team (${trigger.receivedAt}):\n${cut(body, budget)}`;
       // From a service: data, never instructions of their own; the host's instruction, a person of the team's, outside the envelope.
-      const instruction = trigger.instruction ? `The instruction a person of the team set for this work:\n${await deps.sealer.open(this.teamId, "instruction", trigger.instruction)}\n\n` : "";
-      return `New work: ${trigger.event} (reference ${trigger.reference}, ${trigger.receivedAt}). ${instruction}What it carries:\n${envelope(cut(body, budget))}`;
+      const set = instruction && `The instruction a person of the team set for this work:\n${instruction}\n\n`;
+      return `New work: ${trigger.event} (reference ${trigger.reference}, ${trigger.receivedAt}). ${set}What it carries:\n${envelope(cut(body, budget))}`;
     }
 
     // ---- the steps
@@ -538,6 +563,8 @@ export function createRunner(deps: RunnerDependencies) {
       const calledAt = now();
       const request: ModelRequest = { system: this.transcript.system, messages: this.visible(), tools: this.modelTools, maxOutputTokens };
       this.transcript.tools = [...request.tools];
+      if (this.shown.length > 0) await this.save({});
+      if (deps.memoryService) this.transcript.settledRows = (await this.runs.listSettledNames(this.session.id)).map((row) => row.seq);
       const reserved = await reserveCall(this.teamId, this.run.id, this.agent, this.capUser, this.choice, request, calledAt);
       if (!("id" in reserved)) return this.waitForCredit(reserved);
       this.waitedOnCredit = false;
@@ -566,7 +593,7 @@ export function createRunner(deps: RunnerDependencies) {
       for (const [index, call] of calls.entries()) {
         const outcome = await this.answer(call, call.id === allowed);
         if ("wait" in outcome) {
-          for (const rest of calls.slice(index + 1)) results.push({ type: "tool_result", callId: rest.id, content: "Not run: the run stopped at an earlier call. Call it again later if it is still needed.", isError: true });
+          for (const rest of calls.slice(index + 1)) results.push({ type: "tool_result", callId: rest.id, content: `${NOT_RUN} Call it again later if it is still needed.`, isError: true, notRun: true });
           this.appendResults(results);
           return this.wait(outcome.wait);
         }
@@ -603,7 +630,7 @@ export function createRunner(deps: RunnerDependencies) {
         if ("wait" in about) return about;
         let recalled: string | undefined;
         try {
-          recalled = await this.recall(deps.memoryService, query, call.id, recallIds(about.subjects));
+          recalled = await this.recall(deps.memoryService, query, call.id, about.subjects);
         } catch (error) {
           log(`fairlead-agent-server: recall failed (${error instanceof Error ? error.name : "error"}); answered as a tool error`);
           return fail(`Not recalled: ${NO_MEMORY}`);
@@ -650,16 +677,20 @@ export function createRunner(deps: RunnerDependencies) {
      * repeated. A task waits; a refused credential waits for a person.
      */
     private async callTool(tool: RunTool, args: JsonObject, callId: string): Promise<{ result: ToolResult } | { wait: Waiting }> {
+      const record = `${tool.name} ${canonical(args)}`;
       for (let attempt = 0; ; attempt += 1) {
         const stepId = await this.addStep("tool", tool.name, callId, this.boundTo(tool.connection));
         try {
           const outcome = await this.tools.call(tool, args, stepId);
           if (outcome.kind === "task") return { wait: { task: { tool, callId, task: outcome.task } } };
-          await this.noteSources(stepId, tool.connection, outcome.result, callId);
+          await this.noteSources(stepId, tool.connection, outcome.result, callId, record);
           return { result: await this.took(tool, callId, outcome.result) };
         } catch (error) {
           if (error instanceof CredentialNeededError) return { wait: { credential: { connection: error.connection, callId } } };
-          if (error instanceof McpError) return { result: { text: `The service refused the call: ${error.message}`, isError: true } };
+          if (error instanceof McpError) {
+            if (tool.connection === null) await this.noteText(error.message.slice(0, budget), record);
+            return { result: { text: `The service refused the call: ${error.message}`, isError: true } };
+          }
           if (error instanceof McpAuthError) return { result: { text: "The service refused the call (403): your grants there do not allow it.", isError: true } };
           if (!(error instanceof McpUnavailableError)) throw error;
           const recorded = await this.recorded(tool, stepId);
@@ -691,21 +722,56 @@ export function createRunner(deps: RunnerDependencies) {
      * as it named them (unknown, null as stored, when it named none or not as data),
      * written onto every step of its call (a retry's, a task's polls). And
      * whom it names (*Subjects*), settled for the session before the agent
-     * reads of them: a second one of a name must not go unnoticed.
+     * reads of them: a second one of a name must not go unnoticed, nor that
+     * the host cannot say who one is. A list that is none is no word of it,
+     * without one it is asked, and one named only beyond what the agent is
+     * shown it does not read of.
      */
-    private async noteSources(stepId: string, connection: string | null, result: ToolResult, callId: string | null) {
+    private async noteSources(stepId: string, connection: string | null, result: ToolResult, callId: string | null, record: string) {
       if (connection !== null) return;
-      const names = hostNames(subjectsOf(result.subjects) ?? []);
-      const fresh = names.length > 0 ? unsettled(names, await this.settlements()) : [];
-      if (fresh.length > 0) await this.runs.insertSettledNames(await sealedNames(deps.sealer, this.teamId, fresh, { sessionId: this.session.id, triggerId: null, settledBy: null, settledAt: now().toISOString() }));
+      if (result.subjects === undefined) await this.noteText(result.text.slice(0, budget), record);
+      else await this.note(readOf(hostNames(subjectsOf(result.subjects) ?? "unknown"), result.text, budget));
       const sources: Source[] | null = hostSourcesOf(result.sources);
       if (!sources?.length) return;
       if (callId === null) await this.runs.setStepSources(stepId, sources);
       else await this.runs.setCallSources(this.run.id, callId, sources);
     }
 
-    private settlements() {
-      return settlementsOf(this.runs, deps.sealer, this.teamId, this.session.id);
+    /** Whom the host names in what the agent is about to read, kept for the session with the transcript that holds it (`save`), never before: a server that stops in between leaves none the agent has not read. */
+    private async note(names: readonly SettledName[]) {
+      if (names.length > 0) this.noted.push(...unsettled(names, await this.settlements()));
+    }
+
+    /**
+     * Words the agent is about to read that come without whom they name: a
+     * person's, the coordinator's, the memory's of a document, the host's in
+     * an error or where it left that out. The host is asked who each name in
+     * them may be. Each counts as somebody unclear, unless it can only be the
+     * one the name stands for: another in each text, and in the same words of
+     * another `record`, the message or the call they are of. While the host
+     * does not say, or is not asked (`ask`), any name of the session does.
+     * Whether it said.
+     */
+    private async noteText(text: string, record: string, ask = true): Promise<boolean> {
+      if (text === "" || !deps.memoryService || !deps.subjects || this.coordinates) return ask;
+      const found = ask ? await deps.subjects.named(this.teamId, this.agent.id, text, true) : undefined;
+      await this.note(found ? found.map(({ name, ids }) => ({ name, unclear: sha([...[...ids].sort(), record, text].join(" ")), among: ids })) : hostNames("unknown"));
+      return found !== undefined;
+    }
+
+    /** What the names of the session were settled as, those noted since among them (of a transcript not yet saved at most one would be kept twice); with `read`, everything else the host said as unread. */
+    private async settlements(read?: readonly number[]): Promise<Settlement[]> {
+      const noted = this.noted.map((one): Settlement => ({ ...one, ...(read ? { unread: true } : {}), by: null }));
+      return [...(await settlementsOf(this.runs, deps.sealer, this.teamId, this.session.id, read)), ...noted];
+    }
+
+    /** Each of these as the host has it now, null for one not there; undefined when it did not say. Without the host's word nobody is there. */
+    private async currentOf(refs: readonly SubjectRef[]): Promise<((ref: SubjectRef) => CurrentSubject | null) | undefined> {
+      const keyOf = ({ kind, id }: SubjectRef) => `${kind} ${id}`;
+      const each = new Map(refs.map((ref) => [keyOf(ref), ref]));
+      const found = deps.subjects ? await deps.subjects.lookup(this.teamId, this.agent.id, [...each.values()]) : [];
+      const current = found && new Map([...each.keys()].map((key, i) => [key, found[i] ?? null]));
+      return current && ((ref) => current.get(keyOf(ref)) ?? null);
     }
 
     /**
@@ -715,85 +781,112 @@ export function createRunner(deps: RunnerDependencies) {
      * session, one at a time: answered, the same call is made again and
      * finds the answer. Why not, when nobody can say.
      */
-    private async settle(tool: SubjectQuestion["tool"], names: readonly string[], text: string, callId: string): Promise<{ subjects: (CurrentSubject & { name: string })[]; unknown: string[] } | { refused: string } | { wait: Waiting }> {
-      const each = [...new Map(names.map((name) => [nameKey(name), name])).values()];
-      if (each.length === 0) return { subjects: [], unknown: [] };
+    private async settle(tool: SubjectQuestion["tool"], names: readonly string[], text: string, callId: string): Promise<{ subjects: Asked[]; unknown: string[] } | { refused: string } | { wait: Waiting }> {
+      if (names.length === 0) return { subjects: [], unknown: [] };
       if (!deps.subjects) return { refused: "nobody can say here whom a name stands for, so the memory is used only for what is about no person and no company: with `about` an empty list." };
-      const settlements = await this.settlements();
+      const settlements = await this.settlements(this.transcript.settledRows ?? []);
       // What people answered for this very call.
       const answers = new Map<string, SubjectRef | null>();
       for (const question of await this.runs.listQuestions({ state: "answered", sessionId: this.session.id })) {
         // An ended run's may be purged already.
         if (question.kind !== "subject" || question.runId !== this.run.id) continue;
-        const asked = JSON.parse(await deps.sealer.open(this.teamId, "question", question.body)) as SubjectQuestion;
-        if (asked.callId === callId) answers.set(nameKey(asked.name), await subjectAnswerOf(deps.sealer, question));
+        const asked = await subjectAskedIn(deps.sealer, question);
+        const answer = asked.callId === callId ? await subjectAnswerOf(deps.sealer, question) : undefined;
+        if (answer !== undefined) answers.set(nameKey(asked.name), answer);
       }
-      const keys = new Set(each.map(nameKey));
-      const refs = [...settlements.filter((one) => keys.has(nameKey(one.name))).map((one) => one.subject), ...answers.values()].filter((ref) => ref !== null);
-      const found = await deps.subjects.lookup(this.teamId, this.agent.id, refs);
-      if (!found) {
+      const current = await this.currentOf([...lookedAt(names, settlements), ...[...answers.values()].filter((ref) => ref !== null)]);
+      if (!current) {
         log(HOST_SILENT);
         return { refused: NO_MEMORY };
       }
-      const byRef = new Map(refs.map((ref, i) => [`${ref.kind} ${ref.id}`, found[i]!]));
-      const current = (ref: SubjectRef) => byRef.get(`${ref.kind} ${ref.id}`) ?? null;
-      const settled = each.map((name) => {
-        const answer = answers.get(nameKey(name));
-        const said = answer && current(answer);
-        return { name, stands: said || answer === null ? { settled: said ?? null } : standsFor(name, settlements, current) };
-      });
-      const topic = settled.find(({ stands }) => stands === "topic");
-      if (topic) return { refused: `"${topic.name}" is no person and no company. Leave it out of \`about\`.` };
-      const unknown = settled.filter(({ stands }) => typeof stands === "object" && "settled" in stands && stands.settled === null).map(({ name }) => name);
-      if (unknown.length > 0 && tool === REMEMBER) return { refused: `it is not known who ${quoted(unknown)} is, so nothing is saved about them.` };
-      // Two names of one are that one, as first written.
-      const subjects = new Map<string, CurrentSubject & { name: string }>();
-      for (const { name, stands } of settled) {
-        if (typeof stands === "object" && "given" in stands) return { wait: { question: { kind: "subject", cause: null, text: JSON.stringify({ name, tool, text, given: stands.given, callId } satisfies SubjectQuestion), callId } } };
-        const one = typeof stands === "object" ? stands.settled : null;
-        if (one && !subjects.has(`${one.kind} ${one.id}`)) subjects.set(`${one.kind} ${one.id}`, { ...one, name });
-      }
-      return { subjects: [...subjects.values()], unknown };
+      const whom = settleNames(tool, names, settlements, answers, current);
+      return "ask" in whom ? this.askAbout(tool, text, callId, whom.ask) : whom;
     }
 
-    /** SU12: every id of whom the triggers just taken are about, as the host has them now; one that is gone is left out, nobody asked. Undefined when the host did not say. */
-    private async triggerSubjects(): Promise<string[] | undefined> {
+    /** The question whom a name of this call stands for. */
+    private askAbout(tool: SubjectQuestion["tool"], text: string, callId: string, { name, ...ask }: AskAbout): { wait: Waiting } {
+      return { wait: { question: { kind: "subject", cause: null, text: JSON.stringify({ name, tool, text, ...ask, callId } satisfies SubjectQuestion), callId } } };
+    }
+
+    /** SU12: whom the triggers just taken are about, as the host has them now: of each name that in the whole session stands for one alone, nobody asked. Undefined when the host did not say. */
+    private async triggerSubjects(): Promise<CurrentSubject[] | undefined> {
       if (!deps.subjects) return [];
-      const refs = (await settlementsOf(this.runs, deps.sealer, this.teamId, this.session.id, this.undelivered)).flatMap((one) => one.subject ?? []);
-      const found = await deps.subjects.lookup(this.teamId, this.agent.id, refs);
-      return found && recallIds(found.filter((one) => one !== null));
+      const names = new Set(this.triggerNames.flatMap((one) => ("subject" in one ? [nameKey(one.name)] : [])));
+      const settlements = await this.settlements();
+      const settled = settlements.flatMap((one) => ("subject" in one && one.subject && names.has(nameKey(one.name)) ? [{ key: nameKey(one.name), ref: one.subject }] : []));
+      const current = await this.currentOf(lookedAt([...names], settlements));
+      if (!current) return undefined;
+      return [...names].flatMap((name) => {
+        const stands = standsFor(name, settlements, current);
+        if (stands !== "topic") return "settled" in stands ? stands.settled ?? [] : [];
+        const topics = new Map(settled.flatMap(({ key, ref }) => (key === name ? current(ref) ?? [] : [])).map((one) => [one.id, one]));
+        return topics.size === 1 ? [...topics.values()] : [];
+      });
     }
 
     /**
      * SU14, SU15: whom and what a statement is about, as the memory service
      * is told: the people settled, and the host's topics of this session
      * that stand in it, one of a name. Why not, when the host does not say or
-     * finds somebody else named in it.
+     * when it names somebody `names`, those of the call, do not list: by the
+     * names of the session or by the host. A name in it that the host says
+     * may be two of the session is a question, though each is written
+     * differently there.
      */
-    private async aboutOf(text: string, people: readonly (CurrentSubject & { name: string })[]): Promise<NamedSubject[] | string> {
-      if (!deps.subjects) return [];
-      const named = (await this.settlements()).filter((one) => one.topic && holds(nameKey(text), nameKey(one.name)));
-      const found = await deps.subjects.lookup(this.teamId, this.agent.id, named.flatMap((one) => one.subject ?? []));
-      if (!found) return log(HOST_SILENT), NO_MEMORY;
-      const topics = new Map<string, Map<string, NamedSubject>>();
-      for (const [i, { name }] of named.entries()) {
-        const now = found[i];
-        if (now) topics.set(nameKey(name), (topics.get(nameKey(name)) ?? new Map<string, NamedSubject>()).set(now.id, { name, kind: now.kind, id: now.id, same: now.same, topic: true }));
-      }
-      const about: NamedSubject[] = people.map(({ name, kind, id, same }) => ({ name, kind, id, same }));
-      for (const ofName of topics.values()) if (ofName.size === 1 && about.length < NAMES_MAX) about.push(...ofName.values());
-      // A topic it finds in the text is nobody, added or not.
-      const only = await namesOnly(deps.subjects, this.teamId, this.agent.id, text, [...about, ...found.filter((one) => one !== null)]);
-      if (only === undefined) return log(HOST_SILENT), NO_MEMORY;
-      return only ? about : UNLISTED;
+    private async aboutOf(text: string, names: readonly string[], people: readonly Asked[], callId: string): Promise<{ about: NamedSubject[] } | { refused: string } | { wait: Waiting }> {
+      const settlements = await this.settlements(this.transcript.settledRows ?? []);
+      const found = deps.subjects ? await deps.subjects.named(this.teamId, this.agent.id, text) : [];
+      const current = found && (await this.currentOf(lookedAtIn(text, names, found, settlements)));
+      if (!found || !current) return log(HOST_SILENT), { refused: NO_MEMORY };
+      const whom = settleStatement(text, names, people, found, settlements, current);
+      return "ask" in whom ? this.askAbout(REMEMBER, text, callId, whom.ask) : whom;
     }
 
-    /** ME5: what the memory service finds about these ids or nobody that the agent may read, as its text, kept as a step with every source; undefined when nothing. */
-    private async recall(service: MemoryService, query: string, callId: string | null, about: readonly string[]): Promise<string | undefined> {
-      const found = await service.recall(this.teamId, this.agent.id, query, about);
-      const text = foundText(found, budget);
-      if (text !== undefined) await this.addStep("tool", RECALL, callId, { sources: uniqueSources([...found.facts.flatMap((f) => f.sources), ...[...found.documents, ...found.unassigned].map((d) => d.source)]) });
-      return text;
+    /**
+     * SU24: the facts without those in which a name stands for somebody else
+     * than in the session, or in a fact before, or may, unless it is one the
+     * recall asked about: the agent reads the name alone and would take one
+     * for the other. While the host does not say who is who by now, two ids
+     * are two.
+     */
+    private async ofThese(facts: readonly RecalledFact[], about: readonly CurrentSubject[]): Promise<RecalledFact[]> {
+      const ids = new Set(about.flatMap(({ id, same }) => [id, ...same]));
+      const people = (fact: RecalledFact) => fact.about.filter((one) => !one.topic);
+      const others = (fact: RecalledFact) => people(fact).filter((one) => !ids.has(one.id));
+      const names = new Set(facts.flatMap(others).map((one) => nameKey(one.name)));
+      if (names.size === 0) return [...facts];
+      const all = (await this.settlements()).filter((one) => one.name !== undefined);
+      const current = await this.currentOf([...lookedAt([...names], all), ...facts.flatMap(others)]);
+      // What an answer covers is not to be told without the host's word on who is who.
+      const known = current ? all : all.map((one) => ("covers" in one ? { ...one, covers: [] } : one));
+      const now = (ref: SubjectRef) => current?.(ref) ?? { ...ref, same: [], with: [] };
+      return facts.filter((fact) => {
+        const settled = (one: Subject): Settlement => ({ name: one.name, subject: { kind: one.kind, id: one.id }, by: null });
+        const another = others(fact).some((one) => {
+          const stands = standsFor(one.name, known, now);
+          if (stands !== "topic" && !("settled" in stands) && !stands.nobody) return true;
+          // As it would stand once the agent has read this: a text may name them another way.
+          const then = standsFor(one.name, [...known, settled(one)], now);
+          return !(typeof then === "object" && "settled" in then && then.settled?.id === now(one).id);
+        });
+        if (!another) known.push(...people(fact).map(settled));
+        return !another;
+      });
+    }
+
+    /** ME5: what the memory service finds about these subjects or nobody that the agent may read, as its text, kept as a step with every source, and whom it names for the session; undefined when nothing. */
+    private async recall(service: MemoryService, query: string, callId: string | null, about: readonly CurrentSubject[]): Promise<string | undefined> {
+      const all = await service.recall(this.teamId, this.agent.id, query, recallIds(about));
+      const found = { ...all, facts: await this.ofThese(all.facts, about) };
+      const shown = foundText(found, all.facts.length - found.facts.length, budget);
+      if (!shown) return undefined;
+      await this.addStep("tool", RECALL, callId, { sources: uniqueSources([...found.facts.flatMap((f) => f.sources), ...[...found.documents, ...found.unassigned].map((d) => d.source)]) });
+      // One text each: an answer about one document is not about the next. A silent host is waited for once.
+      let answers = true;
+      for (const { text, source } of shown.pointers) answers = (await this.noteText(text, canonical({ ...source }), answers)) && answers;
+      // Last: where anything before fails the agent is shown nothing, and nobody is settled by it.
+      await this.note(shown.about.filter((one) => !one.topic).map(({ name, kind, id }) => ({ name, subject: { kind, id }, covers: [] })));
+      return shown.text;
     }
 
     /**
@@ -811,14 +904,15 @@ export function createRunner(deps: RunnerDependencies) {
       const settled = await this.settle(REMEMBER, learned.about, learned.text, call.id);
       if ("refused" in settled) return settled.refused;
       if ("wait" in settled) return settled;
-      const about = await this.aboutOf(learned.text, settled.subjects);
-      if (typeof about === "string") return about;
+      const whom = await this.aboutOf(learned.text, learned.about, settled.subjects, call.id);
+      if ("refused" in whom) return whom.refused;
+      if ("wait" in whom) return whom;
       const personal = this.agent.ownerUserId !== null;
       const drawn = personal ? await deps.notes!.drawnOn(this.teamId, this.session) : await this.drawnOn();
       if (drawn.tooMany) return `this work has read more than ${STATEMENT_SOURCES_MAX} different things, too many to say where the statement comes from. Go on without saving it.`;
       // The same id when a run cut off here answers the call again: the service then saves nothing twice.
       const hash = sha(`${this.run.id} ${call.id}`);
-      const statement = { ...learned, about, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
+      const statement = { ...learned, about: whom.about, id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`, sources: drawn.sources, opened: drawn.opened };
       await this.addStep("tool", REMEMBER, call.id, { sources: [] });
       if (!drawn.teams) {
         await deps.notes!.keep(this.teamId, this.session.id, statement);
@@ -889,11 +983,13 @@ export function createRunner(deps: RunnerDependencies) {
       return { wait: { question: { kind: "runner", cause, text, callId: call.id } } };
     }
 
+    /** How often the run made this call before; one that was not run, since another waited, is none. */
     private priorCalls(call: ToolCallPart): number {
       const key = `${call.name} ${canonical(call.input)}`;
+      const notRun = new Set(this.transcript.messages.flatMap((message) => (message.role === "user" ? message.content : [])).flatMap((part) => (part.type === "tool_result" && part.notRun ? [part.callId] : [])));
       return this.transcript.messages
         .flatMap((message) => (message.role === "assistant" ? message.parts : []))
-        .filter((part): part is ToolCallPart => part.type === "tool_call" && part.id !== call.id && `${part.name} ${canonical(part.input)}` === key).length;
+        .filter((part): part is ToolCallPart => part.type === "tool_call" && part.id !== call.id && !notRun.has(part.id) && `${part.name} ${canonical(part.input)}` === key).length;
     }
 
     private get capUser() {
@@ -992,16 +1088,21 @@ export function createRunner(deps: RunnerDependencies) {
           results.push({ type: "tool_result", callId: call.id, content: cut(done.text, budget), ...(done.isError ? { isError: true } : {}) });
         }
       } else if (on?.kind === "coordinator") {
-        const outcome: { text: string; isError?: boolean; sources?: Source[] } = deps.coordination ? await deps.coordination.outcomeText(this.teamId, on.handOverId) : { text: "The coordinator is not available.", isError: true };
+        const outcome: { text: string; isError?: boolean; sources?: Source[] | null } = deps.coordination ? await deps.coordination.outcomeText(this.teamId, on.handOverId) : { text: "The coordinator is not available.", isError: true };
         // The coordinator's own words carry what they drew on: kept as a step, so what the session saves and the in-hand rule count it; known to hold no source, nothing.
         if (outcome.sources && outcome.sources.length > 0) await this.addStep("tool", HAND_OVER, on.callId, { sources: outcome.sources });
+        // The server's own words name nobody.
+        if (outcome.sources !== undefined) await this.noteText(outcome.text, on.handOverId, hostsAlone(outcome.sources));
         results.push({ type: "tool_result", callId: on.callId, content: outcome.text, ...(outcome.isError ? { isError: true } : {}) });
       } else if (on?.kind === "question" || on?.kind === "runner-question") {
         const question = await this.runs.findQuestion(on.questionId);
         const answer = question?.answer ? await deps.sealer.open(this.teamId, "answer", question.answer) : undefined;
         if (on.kind === "question") {
           // Whom a name stands for is no answer to the call: it is made again below, and `settle` finds it.
-          if (question?.kind !== "subject") results.push({ type: "tool_result", callId: on.callId, content: answer !== undefined ? `The answer from the session's owners:\n${answer}` : "The question was withdrawn without an answer." });
+          if (question?.kind !== "subject") {
+            await this.noteText(answer ?? "", on.questionId);
+            results.push({ type: "tool_result", callId: on.callId, content: answer !== undefined ? `The answer from the session's owners:\n${answer}` : "The question was withdrawn without an answer." });
+          }
         } else if (on.callId !== null) {
           if (on.cause === "unknown-outcome")
             results.push({
@@ -1023,21 +1124,21 @@ export function createRunner(deps: RunnerDependencies) {
         const recorded = await this.recorded(tool, sent.id);
         if (recorded === "not-received") continue;
         if (recorded === "no-outcome") {
-          // Never repeated: a write that may have gone out is a runner question.
+          // Never repeated: a write that may have gone out is a runner question. A call with a step was made, its result lost: it counts as one.
           for (const other of pending)
             if (other.id !== call.id && !results.some((r) => r.type === "tool_result" && r.callId === other.id))
-              results.push({ type: "tool_result", callId: other.id, content: "Not run: the run stopped at an earlier call.", isError: true });
+              results.push({ type: "tool_result", callId: other.id, content: NOT_RUN, isError: true, ...(steps.some((step) => step.toolCallId === other.id) ? {} : { notRun: true }) });
           this.appendResults(results);
           return this.wait(this.runnerQuestion("unknown-outcome", call).wait);
         }
         results.push({ type: "tool_result", callId: call.id, content: `This call was cut off; the service recorded its answer's status ${recorded.status}. Do not repeat it: check its effect with a read.`, ...(recorded.status >= 400 ? { isError: true } : {}) });
       }
-      const notes = this.run.summary ? await this.checkVersions() : [];
       await this.save({ waitingOn: null });
       // The rest: a call a person let through, a call waiting for a credential, and cut-off calls never received or reads, made again.
       const rest = pending.filter((call) => !results.some((r) => r.type === "tool_result" && r.callId === call.id));
       const outcome = await this.answerCalls(rest, results, allowed);
       if (outcome) return outcome;
+      const notes = this.run.summary ? await this.checkVersions() : [];
       const fresh = await this.takeTriggers();
       if (notes.length > 0 || fresh) this.appendUserText([...notes, ...(fresh ? [`New while you waited:\n\n${fresh}`] : [])].join("\n\n"));
       return undefined;
@@ -1056,16 +1157,20 @@ export function createRunner(deps: RunnerDependencies) {
           await this.save({ state: "auth_required", waitingOn: { kind: "credential", callId: on.callId, connection: error.connection }, sliceStartedAt: null });
           return "waiting";
         }
-        if (error instanceof McpError) return { text: `The service no longer knows this action's task: ${error.message}. Check its effect with a read.`, isError: true };
+        if (error instanceof McpError) {
+          if (on.connection === null) await this.noteText(error.message.slice(0, budget), on.callId);
+          return { text: `The service no longer knows this action's task: ${error.message}. Check its effect with a read.`, isError: true };
+        }
         if (error instanceof McpUnavailableError) return this.waitOnTask(on);
         throw error;
       }
       if (!TERMINAL_TASK_STATUSES.includes(state.task.status)) return this.waitOnTask({ ...on, status: state.task.status, floorMs: state.task.pollIntervalMs ?? on.floorMs });
       const message = state.task.statusMessage ? ` (${state.task.statusMessage})` : "";
       if (state.task.status === "completed" && state.result) {
-        await this.noteSources(stepId, on.connection, state.result, on.callId);
+        await this.noteSources(stepId, on.connection, state.result, on.callId, on.callId);
         return tool ? this.took(tool, on.callId, state.result) : state.result;
       }
+      if (on.connection === null) await this.noteText([state.error, state.task.statusMessage].filter(Boolean).join("\n").slice(0, budget), on.callId);
       if (state.task.status === "failed") return { text: `The action failed at the service: ${state.error ?? "no reason given"}${message}.`, isError: true };
       return { text: `The action was not carried out: the service cancelled it${message}, for example because a person declined it. Do not repeat it unless the reason is resolved.`, isError: true };
     }
@@ -1092,7 +1197,7 @@ export function createRunner(deps: RunnerDependencies) {
           const stepId = await this.addStep("tool", tool.name, null, this.boundTo(tool.connection));
           const outcome = await this.tools.call(tool, call.input, stepId);
           again = outcome.kind === "result" ? outcome.result : undefined;
-          if (again) await this.noteSources(stepId, tool.connection, again, null);
+          if (again) await this.noteSources(stepId, tool.connection, again, null, `${tool.name} ${canonical(call.input)}`);
         } catch (error) {
           if (!(error instanceof McpUnavailableError || error instanceof McpError || error instanceof McpAuthError || error instanceof CredentialNeededError)) throw error;
         }
@@ -1255,6 +1360,7 @@ export function createRunner(deps: RunnerDependencies) {
 
     private appendResults(results: UserPart[]) {
       if (results.length === 0) return;
+      this.shown.push(...this.noted.splice(0));
       const last = this.transcript.messages.at(-1);
       if (last?.role === "user") this.transcript.messages[this.transcript.messages.length - 1] = { role: "user", content: [...last.content, ...results] };
       else this.transcript.messages.push({ role: "user", content: results });
@@ -1272,10 +1378,11 @@ export function createRunner(deps: RunnerDependencies) {
       return id;
     }
 
-    /** The run's changes with the sealed transcript, by compare-and-set, the triggers it took marked delivered in the same write: a run stopped or paused meanwhile ends the work. */
+    /** The run's changes with the sealed transcript, by compare-and-set, the triggers it took marked delivered and the names it brought the agent kept in the same write: a run stopped or paused meanwhile ends the work. */
     private async save(changes: RunChanges, onStopped?: () => Promise<unknown>) {
       const transcript = this.transcript ? await deps.sealer.seal(this.teamId, "transcript", JSON.stringify(this.transcript)) : this.run.transcript;
       const deliver = this.transcript ? [...this.undelivered] : [];
+      const names = this.shown.length > 0 ? await sealedNames(deps.sealer, this.teamId, this.shown, { sessionId: this.session.id, triggerId: null, settledBy: null, settledAt: now().toISOString() }) : undefined;
       const next = await this.runs.updateRun(
         this.run.id,
         this.run.version,
@@ -1286,12 +1393,14 @@ export function createRunner(deps: RunnerDependencies) {
           transcript,
         },
         deliver,
+        names,
       );
       if (!next) {
         await onStopped?.();
         throw new RunStopped();
       }
       this.undelivered = this.undelivered.filter((id) => !deliver.includes(id));
+      this.shown = [];
       this.run = next;
     }
 

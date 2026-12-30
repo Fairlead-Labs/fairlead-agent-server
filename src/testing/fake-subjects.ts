@@ -1,15 +1,16 @@
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
-import { holds, nameKey } from "../subjects.js";
+import { holds, textKey } from "../subjects.js";
 
 /**
  * The host's word on subjects over loopback HTTP, for tests (requirement
  * 0005, *Subjects*): `POST` with the configured bearer, `{ teamId, agentId,
  * subjects }` of at most 100, answered `{ subjects }` in order from the
  * test's `subjects` (an id of its `same` too, null for one not there), or
- * `{ teamId, agentId, text }`, answered `{ named }`, those whose name stands
- * in the text in whole words. `mode` makes it fail (500), answer malformed,
- * or hang (never answer).
+ * `{ teamId, agentId, text, read? }`, answered `{ named }`, those whose name
+ * stands in the text in whole words, `read` or not. `agentId` is absent where no agent asks; one of
+ * the test's `removed` is refused (404). `mode` makes it fail (500), answer
+ * malformed, or hang (never answer).
  */
 export interface FakeSubject {
   name: string;
@@ -28,6 +29,10 @@ export interface FakeSubjects {
   readonly calls: { authorization: string; body: Record<string, unknown> }[];
   /** Whom the host knows. */
   readonly subjects: FakeSubject[];
+  /** The ids of agents the host no longer has. */
+  readonly removed: string[];
+  /** Names it finds in a text and answers in a form of its own, by the name in the text. */
+  forms: Record<string, string>;
   mode: "ok" | "fail" | "malformed" | "hang";
   close(): Promise<void>;
 }
@@ -41,7 +46,7 @@ const read = (request: IncomingMessage) =>
   });
 
 export async function startFakeSubjects({ token = "subjects-token-of-the-host-00000001" }: { token?: string } = {}): Promise<FakeSubjects> {
-  const fake = { token, calls: [], subjects: [], mode: "ok" } as unknown as FakeSubjects & { url: string };
+  const fake = { token, calls: [], subjects: [], removed: [], forms: {}, mode: "ok" } as unknown as FakeSubjects & { url: string };
   const server = createServer((incoming, outgoing) => {
     void read(incoming).then((raw) => {
       const send = (status: number, payload: unknown) => {
@@ -57,8 +62,9 @@ export async function startFakeSubjects({ token = "subjects-token-of-the-host-00
         return send(400, { error: "Invalid request" });
       }
       const { teamId, agentId, subjects: asked, text } = body ?? {};
-      if (typeof teamId !== "string" || typeof agentId !== "string" || !(typeof text === "string" ? asked === undefined && text.length <= 50_000 : Array.isArray(asked) && asked.length <= 100)) return send(400, { error: "Invalid request" });
+      if (typeof teamId !== "string" || (agentId !== undefined && typeof agentId !== "string") || !(typeof text === "string" ? asked === undefined && text.length <= 50_000 : Array.isArray(asked) && asked.length <= 100)) return send(400, { error: "Invalid request" });
       fake.calls.push({ authorization, body });
+      if (typeof agentId === "string" && fake.removed.includes(agentId)) return send(404, { error: "Agent not found" });
       if (fake.mode === "hang") return;
       if (fake.mode === "fail") return send(500, { error: "failed" });
       if (fake.mode === "malformed") return send(200, { subjects: "all", named: "none" });
@@ -66,8 +72,8 @@ export async function startFakeSubjects({ token = "subjects-token-of-the-host-00
       if (typeof text === "string") {
         // One entry a name, with everybody it may be.
         const named = new Map<string, string[]>();
-        for (const { name, id, same = [] } of there) if (holds(nameKey(text), nameKey(name))) named.set(name, [...(named.get(name) ?? []), id, ...same]);
-        return send(200, { named: [...named].map(([name, ids]) => ({ name, ids })) });
+        for (const { name, id, same = [] } of there) if (holds(textKey(text), textKey(name))) named.set(name, [...(named.get(name) ?? []), id, ...same]);
+        return send(200, { named: [...named].map(([name, ids]) => ({ name: fake.forms[name] ?? name, ids })) });
       }
       return send(200, {
         subjects: (asked as { kind: string; id: string }[]).map((ref) => {

@@ -21,7 +21,7 @@ import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profil
 import { parseHistoryCursor, sessionHistory } from "../history.js";
 import { isSessionSettingValue, SESSION_SETTING_NAMES, teamMayStore, type EffectiveSessionSettings, type InstallationSessionSettings, type PostgresSessionSettingsStore, type TeamSessionSettingChanges } from "../session-settings.js";
 import { OPEN_RUN_STATES, SESSION_STATUSES, sessionStatus, type HoldKind, type Question, type Run, type RunStore, type Session, type SessionPageQuery, type SessionStatus, type TeamHolds } from "../store.js";
-import { currentSubjects, WorkError, type Work } from "../work.js";
+import { askingAgent, currentSubjects, WorkError, type Work } from "../work.js";
 import { noNotifier, type Notifier } from "../notify.js";
 import { SignInUnavailableError, type Caller } from "./oidc.js";
 import type { DeleteUser } from "../deletion.js";
@@ -1465,7 +1465,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(answer);
   });
 
-  // SU18: filed under somebody else than it is about; whom it belongs to is looked up as the agent that saved it would have it.
+  // SU18: filed under somebody else than it is about. Both are looked up for no agent, none asks and the one that saved it may be gone: the old one goes with every id that means it, or a joined one would be moved by half.
   app.post("/teams/:teamId/memory/facts/:factId/subject", async (c) => {
     const admin = await adminService(c);
     if ("response" in admin) return admin.response;
@@ -1476,10 +1476,11 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const to = subjectRefOf(given["to"]);
     if (!only(given, ["statements", "from", "to"]) || !isSubjectId(from) || !to) throw new Invalid();
     const statements = shownOf(given["statements"]);
-    const agent = (await admin.service.facts(teamOf(c), [from])).find((one) => one.id === fact)?.statements.find((one) => statements.includes(one.id))?.agent;
-    if (agent === undefined) return c.json({ outcome: "stale" });
-    const [now] = await currentSubjects(deps.subjects, teamOf(c), agent, [to]);
-    return c.json(await admin.service.reassign(teamOf(c), { fact, statements, from, to: { kind: now!.kind, id: now!.id }, by: me(c) }));
+    const shown = (await admin.service.facts(teamOf(c), [from])).find((one) => one.id === fact)?.statements.filter((one) => statements.includes(one.id)) ?? [];
+    const filed = shown.flatMap(({ about }) => about).find(({ id }) => id === from);
+    if (!filed) return c.json({ outcome: "stale" });
+    const [old, now] = await currentSubjects(deps.subjects, teamOf(c), undefined, [{ kind: filed.kind, id: from }, to]);
+    return c.json(await admin.service.reassign(teamOf(c), { fact, statements, from: [...new Set([from, old!.id, ...old!.same])], to: { kind: now!.kind, id: now!.id }, by: me(c) }));
   });
 
   // ME14, ME15: gone at once while it is new, else with another admin's yes, or after some days when there is no other.
@@ -1548,7 +1549,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.notes || !(await roleIn(c))) return notFound(c, "Team not found");
     // A list is a session's notes, and its agent's owner alone decides on them (ME10).
     const session = await store.forTeam(teamOf(c)).findSession(c.req.param("proposalId"));
-    if (!session || (await agents.forTeam(teamOf(c)).findAgent(session.agentId))?.ownerUserId !== me(c)) return notFound(c, "Proposal not found");
+    const agent = session && (await agents.forTeam(teamOf(c)).findAgent(session.agentId));
+    if (!agent || agent.ownerUserId !== me(c)) return notFound(c, "Proposal not found");
     const given = await body(c);
     check(only(given, ["lines"]) && Array.isArray(given["lines"]) && (given["lines"] as unknown[]).length <= 100);
     // A note's answer names it by its own id: its number may be a later note's by now. An edit may say its last day too.
@@ -1560,11 +1562,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
       return { id: line["id"] as string, n: line["n"] as number, action: line["action"] as "save" | "edit" | "discard", ...(typeof line["text"] === "string" ? { text: line["text"] } : {}), ...(until === undefined ? {} : { until }) };
     });
     const days = (await directory.retentionDays(teamOf(c))) ?? TRANSCRIPT_DAYS;
-    const outcome = await deps.notes.decide(teamOf(c), session, me(c), answers, days);
+    const outcome = await deps.notes.decide(teamOf(c), session.id, askingAgent(agent), me(c), answers, days);
     if (outcome === "invalid") return c.json({ error: "Invalid request" }, 400);
     if (outcome === "closed") return c.json({ error: "Closed" }, 409);
     if (outcome === "host") return c.json({ error: "Host unavailable" }, 503);
     if ("unlisted" in outcome) return c.json({ error: "Does not name whom the note is about", lines: outcome.unlisted }, 409);
+    if ("nameless" in outcome) return c.json({ error: "Speaks of somebody without a name", lines: outcome.nameless }, 409);
     return c.json({ applied: true, stale: outcome.stale });
   });
 

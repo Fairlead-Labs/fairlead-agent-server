@@ -256,6 +256,28 @@ describe("migrations (requirement 0002)", () => {
     await db.close();
   });
 
+  it("negative (SU22): a session open before the server kept names is marked as one of which nobody says whom its answers named; one that is closed, or made later, is not", async () => {
+    const db = new PGlite();
+    await migrateDirectory(db);
+    await migrate(db, MIGRATIONS.filter((m) => m.name < "0026"), SERVER_SCHEMA);
+    const [team, agent] = [randomUUID(), randomUUID()];
+    const s = SERVER_SCHEMA;
+    await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'A', now())", [team]);
+    await db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'Clerk', now(), now())", [agent, team]);
+    await db.query(`INSERT INTO ${s}.agents (id, team_id, limits, created_at, updated_at, version) VALUES ($1, $2, '{}', now(), now(), 1)`, [agent, team]);
+    const session = async (state: string) => {
+      const id = randomUUID();
+      await db.query(`INSERT INTO ${s}.sessions (id, team_id, agent_id, state, owner_user_ids, origin, created_at, updated_at, last_activity_at, closed_at, close_reason, version) VALUES ($1, $2, $3, $4, '{}', $5, now(), now(), now(), $6, $7, 1)`, [id, team, agent, state, id, ...(state === "closed" ? [new Date(), "idle"] : [null, null])]);
+      return id;
+    };
+    const open = await session("open");
+    await session("closed");
+    await migrate(db, MIGRATIONS, SERVER_SCHEMA);
+    await session("open");
+    expect((await db.query(`SELECT team_id, session_id, trigger_id, names, settled_by FROM ${s}.session_subjects`)).rows).toEqual([{ team_id: team, session_id: open, trigger_id: null, names: "unknown", settled_by: null }]);
+    await db.close();
+  });
+
   it("DA1: agents move to the directory: both kinds copied (a long description shortened, an owner the directory does not know leaving it removed), their own columns gone, a row of a team the directory lacks deleted with its session; `host_agents` keeps its grant", async () => {
     const db = new PGlite();
     await migrateDirectory(db);
