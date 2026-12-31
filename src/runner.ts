@@ -107,6 +107,8 @@ export interface Transcript {
   tools?: FunctionTool[];
   /** What was settled about the session's names (`session_subjects.seq`) when its last model call was sent: whom the host names later, the calls of that turn cannot mean (requirement 0005, *Subjects*). */
   settledRows?: number[];
+  /** Why its last model answer ended: a run stopped after it is ended by it. */
+  stop?: ModelTurn["stop"];
 }
 
 /** A slice ends with a minute to spare, so the host never refuses a call mid-step. */
@@ -363,7 +365,7 @@ export function createRunner(deps: RunnerDependencies) {
     ) {}
 
     async go(): Promise<WorkOutcome> {
-      if (this.run.lostSlices >= MAX_LOST_SLICES) return this.end("failed", "cut-off");
+      if (this.run.lostSlices >= MAX_LOST_SLICES) return this.end("failed", "slices-lost");
       this.waitedOnCredit = this.run.waitingOn?.kind === "credit";
       const choice = await modelOf(this.teamId, this.agent);
       if (choice === "retired") return this.end("failed", "model-retired");
@@ -400,7 +402,8 @@ export function createRunner(deps: RunnerDependencies) {
       if (this.run.transcript) {
         this.transcript = JSON.parse(await deps.sealer.open(this.teamId, "transcript", this.run.transcript)) as Transcript;
         if (this.run.summary) this.summaryText = await deps.sealer.open(this.teamId, "summary", this.run.summary);
-        const waited = await this.resume();
+        // Answered already, and cut off before it was ended (RN21): the loop ends it.
+        const waited = this.answered() ? undefined : await this.resume();
         if (waited) return waited;
       } else {
         await this.begin();
@@ -549,6 +552,8 @@ export function createRunner(deps: RunnerDependencies) {
           await this.save({ state: "queued", queuedAt: now().toISOString(), sliceStartedAt: null });
           return "queued";
         }
+        const answered = this.answered();
+        if (answered) return this.finish(answered);
         const over = this.limitReached();
         if (over) return this.atLimit(over);
         if (this.run.steps > 0) {
@@ -563,6 +568,13 @@ export function createRunner(deps: RunnerDependencies) {
         const waited = await this.answerCalls(calls, []);
         if (waited) return waited;
       }
+    }
+
+    /** The final answer the transcript ends with, if it does: never sent to the model again, which takes no conversation ending in its own words. */
+    private answered(): Pick<ModelTurn, "parts" | "stop"> | undefined {
+      const last = this.transcript.messages.at(-1);
+      if (last?.role !== "assistant" || last.parts.some((part) => part.type === "tool_call")) return undefined;
+      return { parts: last.parts, stop: this.transcript.stop ?? "end" };
     }
 
     /** One model call, stored before anything it asks for is done; the run's outcome when it cannot go on. */
@@ -584,6 +596,7 @@ export function createRunner(deps: RunnerDependencies) {
         return this.end("failed", error instanceof ModelHttpError ? `model-${error.status}` : "model-error");
       }
       this.transcript.messages.push({ role: "assistant", parts: turn.parts });
+      this.transcript.stop = turn.stop;
       const step = await metered(this.choice, turn.usage, calledAt);
       await this.addStep("model", null, null, step);
       await bill(this.teamId, reserved.id, { agentId: this.agent.id, capUserId: this.capUser, calledAt }, this.session.startedByUserId, step);
@@ -1276,7 +1289,7 @@ export function createRunner(deps: RunnerDependencies) {
 
     // ---- the end: a result, a summary for the next run, and the next run where work is left
 
-    private async finish(turn: ModelTurn): Promise<WorkOutcome> {
+    private async finish(turn: Pick<ModelTurn, "parts" | "stop">): Promise<WorkOutcome> {
       const reason = turn.stop === "refusal" ? "refusal" : turn.stop === "cut_off" ? "cut-off" : "final";
       const result = await deps.sealer.seal(this.teamId, "result", textOf(turn.parts));
       // The coordinator starts each run fresh from its records: no summary.

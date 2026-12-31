@@ -44,6 +44,20 @@ describe("the host webhook (requirement 0004)", () => {
     receiver.reset();
   });
 
+  it("AS12: `delivered` waits for every event under way, its further attempts and one announced meanwhile included; with none, not at all", async () => {
+    receiver.requests.splice(0);
+    const notifier = createWebhookNotifier({ url: `${receiver.url}/hooks`, token: async () => "id-token", delays: [50] });
+    await notifier.delivered();
+    receiver.script({ status: 500, body: {} }, { status: 500, body: {} }, { status: 200, body: {} }, { status: 500, body: {} });
+    notifier.notify(event);
+    const delivered = notifier.delivered();
+    await settled(1);
+    notifier.notify(event);
+    await delivered;
+    expect(receiver.requests, "one taken, one left after its last attempt").toHaveLength(4);
+    receiver.reset();
+  });
+
   it("AS12: with an identity, each delivery carries a fresh token instead of a signature", async () => {
     receiver.requests.splice(0);
     const notifier = createWebhookNotifier({ url: `${receiver.url}/hooks`, token: async () => "id-token", delays: [] });

@@ -559,7 +559,8 @@ review.
 - Owners correcting a session's summary (they read it today).
 - Trigger senders with a credential for one team, and a webhook per team.
 - Delivering webhook events through an outbox: today an event is tried
-  three times and then left, so a server stopped meanwhile loses it.
+  three times and then left. A server that is stopped still delivers what
+  it can in its last seconds; one that crashes loses what was under way.
 
 ## Acceptance criteria
 
