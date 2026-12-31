@@ -207,6 +207,9 @@ pool.on("connect", (client) => {
 });
 const db = poolDatabase(pool);
 const tokenFor = (way: { google: string } | { portable: string }) => ("portable" in way ? async () => way.portable : metadataIdentityToken(way.google, metadata));
+const notifier = hostWebhook
+  ? createWebhookNotifier({ url: hostWebhook.url, ...("portable" in hostWebhook.way ? { secret: hostWebhook.way.portable } : { token: tokenFor(hostWebhook.way) }) })
+  : undefined;
 const { app, scheduler } = createServer({
   db,
   keyWrapper: localKey
@@ -227,9 +230,7 @@ const { app, scheduler } = createServer({
   ...(deletion.length === 3
     ? { accountDeletionCallers: hostIdentitySender({ issuer: secureUrl("ACCOUNT_DELETION_ISSUER"), audience: word("ACCOUNT_DELETION_AUDIENCE"), subject: word("ACCOUNT_DELETION_SUBJECT") }) }
     : {}),
-  ...(hostWebhook
-    ? { notifier: createWebhookNotifier({ url: hostWebhook.url, ...("portable" in hostWebhook.way ? { secret: hostWebhook.way.portable } : { token: tokenFor(hostWebhook.way) }) }) }
-    : {}),
+  ...(notifier ? { notifier } : {}),
   instanceModelKeys: instanceKeys,
   coordinatorLoopHours,
   coordinatorParkedHours,
@@ -251,6 +252,8 @@ console.log(`fairlead-agent-server: instance model keys: ${instanceKeys.size ===
 console.log(`fairlead-agent-server: coordinator loop window ${coordinatorLoopHours} hours; a hand-over parked with an agent of the host waits ${coordinatorParkedHours} hours`);
 scheduler.start();
 const server = serve({ fetch: app.fetch, port }, (info) => console.log(`fairlead-agent-server listening on port ${info.port}`));
+/** All a stop takes, within the 10 seconds platforms commonly give. */
+const STOP_MS = 9_000;
 // A platform that stops or replaces the server says so first: its runs go back to the queue, not lost until the scheduler misses them.
 process.once("SIGTERM", () => {
   // Requests under way are answered too, for as long as the runs get.
@@ -258,8 +261,11 @@ process.once("SIGTERM", () => {
     server.close(() => resolve());
     setTimeout(resolve, DRAIN_MS).unref();
   });
+  const last = new Promise<void>((resolve) => setTimeout(resolve, STOP_MS).unref());
   void Promise.all([scheduler.shutdown(), answered])
     .catch((error: unknown) => console.error("fairlead-agent-server: stopping:", error instanceof Error ? error.name : "error"))
+    // The events announced until now, in the seconds that are left.
+    .then(() => Promise.race([notifier?.delivered(), last]))
     .finally(() => {
       console.log("fairlead-agent-server: stopped");
       process.exit(0);

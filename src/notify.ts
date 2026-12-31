@@ -75,9 +75,9 @@ export function createWebhookNotifier({
   fetch?: typeof fetch;
   now?: () => Date;
   delays?: number[];
-}): Notifier {
+}): Notifier & { delivered(): Promise<void> } {
   const key = secret ? Buffer.from(secret.slice("whsec_".length), "base64") : undefined;
-  // ponytail: in-process retries, no outbox; an event is lost when the process stops meanwhile or the host stays down.
+  // ponytail: in-process retries, no outbox; an event is lost when the process stops before `delivered` or the host stays down.
   async function deliver(event: WorkEvent) {
     const id = `msg_${randomUUID()}`;
     const body = JSON.stringify({ at: now().toISOString(), ...event });
@@ -101,5 +101,15 @@ export function createWebhookNotifier({
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
-  return { notify: (event) => void deliver(event) };
+  const underWay = new Set<Promise<void>>();
+  return {
+    notify(event) {
+      const delivery = deliver(event).finally(() => underWay.delete(delivery));
+      underWay.add(delivery);
+    },
+    /** Once no event is under way any more: taken, or left after its last attempt. */
+    async delivered() {
+      while (underWay.size > 0) await Promise.all(underWay);
+    },
+  };
 }

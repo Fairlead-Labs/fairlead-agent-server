@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { PGlite, protocol } from "@electric-sql/pglite";
 import { describe, expect, it, vi } from "vitest";
+import { startFakeHttp } from "../../src/testing/index.js";
 import { startPgliteServer, type PgliteServer } from "../support/pglite-server.js";
 
 /**
@@ -109,6 +110,8 @@ const PORTABLE: Record<string, string | undefined> = {
   MEMORY_TOKEN: `memory-${CANARY}`,
 };
 const NO_HOST: Record<string, undefined> = Object.fromEntries([...Object.keys(VALID), ...Object.keys(PORTABLE)].filter((name) => name.startsWith("HOST_")).map((name) => [name, undefined]));
+/** Windows has no SIGTERM: `kill` ends the process at once. */
+const noSignals = process.platform === "win32";
 const NO_MEMORY = { MEMORY_URL: undefined, MEMORY_AUDIENCE: undefined, MEMORY_TOKEN: undefined };
 
 describe("the entry point", () => {
@@ -144,12 +147,37 @@ describe("the entry point", () => {
     expect(output).not.toContain(CANARY);
   });
 
-  it("RN21: SIGTERM ends it by itself, exit 0, within a platform's 10 seconds", async () => {
+  it.skipIf(noSignals)("RN21: SIGTERM ends it by itself, exit 0, within a platform's 10 seconds", async () => {
     const { code, output } = await start({}, async (url) => {
       expect((await fetch(`${url}/health`)).status).toBe(200);
     }, "SIGTERM");
     expect(output).toContain("fairlead-agent-server: stopped");
     expect(code).toBe(0);
+  });
+
+  it.skipIf(noSignals)("RN21: SIGTERM waits for the events under way: one whose first delivery failed still arrives", async () => {
+    const receiver = await startFakeHttp(() => "webhook", (_request, next) => next());
+    try {
+      receiver.script({ status: 500, body: {} }, { status: 200, body: {} });
+      const { code } = await start({ ...PORTABLE, HOST_WEBHOOK_URL: `${receiver.url}/hooks` }, async (baseUrl, db) => {
+        const [teamId, agentId] = [randomUUID(), randomUUID()];
+        await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'Ops', now())", [teamId]);
+        // No model profile: its run ends at once, which is announced.
+        await db.query("INSERT INTO directory.agents (id, team_id, name, created_at, updated_at) VALUES ($1, $2, 'Clerk', now(), now())", [agentId, teamId]);
+        await db.query("INSERT INTO agent_server.agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $2, 'agent', '{}', now(), now(), 1)", [agentId, teamId]);
+        const answer = await fetch(`${baseUrl}/triggers`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PORTABLE["HOST_TOKEN"]}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ teamId, agentId, event: "task.assigned", reference: "t-1" }),
+        });
+        expect(answer.status).toBeLessThan(300);
+        await vi.waitFor(() => expect(receiver.requests).toHaveLength(1), { timeout: 10_000 });
+      }, "SIGTERM");
+      expect(code).toBe(0);
+      expect(receiver.requests.map((r) => r.body.type)).toEqual(["run.ended", "run.ended"]);
+    } finally {
+      await receiver.close();
+    }
   });
 
   it("starts with no host at all (requirement 0004: a host is optional)", async () => {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createModelClient, createRunner, createScheduler, createToolHub, inTeam, RUN_ID_HEADER, RUN_STEP_HEADER, type Run } from "../src/index.js";
 import { emptyGoneTeams } from "../src/deletion.js";
+import { sessionHistory } from "../src/history.js";
 import { newAgent, newProfile } from "./support/db.js";
 import { call, HOST_TOKEN, MODEL, say, noIdentity, sentTo, startWorld, type World } from "./support/world.js";
 
@@ -215,13 +216,30 @@ describe("runs that get nowhere, and a server that stops (requirement 0001, RN6,
     const calls = w.anthropic.requests.length;
     await lose(5);
     await w.tick();
-    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "cut-off" });
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "slices-lost" });
     expect(w.anthropic.requests).toHaveLength(calls);
     expect(w.events.filter((e) => e.type === "run.ended")).toHaveLength(1);
   });
 
-  /** A server of its own beside the world's, over the same stores; its first model answer is kept back until `answer`. */
-  const another = () => {
+  it("RN22: the history of a run that failed so shows its last text: it has no result to show it", async () => {
+    w.hostTools.push(lookup);
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const calling = call("read_invoice", { id: "1" });
+    w.anthropic.script({ ...calling, content: [{ type: "text", text: "I read the invoice first." }, ...calling.content] }, outage);
+    await w.tick();
+    const runs = w.store.forTeam(teamId);
+    const run = await lastRun(teamId, sessionId);
+    expect(await runs.updateRun(run.id, run.version, { lostSlices: 5 })).toBeTruthy();
+    w.advance(MINUTE);
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "failed", stopReason: "slices-lost" });
+    const { items } = await sessionHistory({ store: w.store, sealer: w.sealer }, teamId, (await runs.findSession(sessionId))!, { limit: 50, details: false });
+    expect(items).toContainEqual(expect.objectContaining({ kind: "text", text: "I read the invoice first." }));
+  });
+
+  /** A server of its own beside the world's, over the same stores; its first model answer (or its `nth`) is kept back until `answer`. */
+  const another = (nth = 1) => {
     let [asked, answer]: (() => void)[] = [];
     const reached = new Promise<void>((resolve) => (asked = resolve));
     const held = new Promise<void>((resolve) => (answer = resolve));
@@ -236,8 +254,11 @@ describe("runs that get nowhere, and a server that stops (requirement 0001, RN6,
           model: client.model,
           complete: async (request) => {
             const turn = await client.complete(request);
-            asked!();
-            await held;
+            nth -= 1;
+            if (nth === 0) {
+              asked!();
+              await held;
+            }
             return turn;
           },
         };
@@ -285,6 +306,58 @@ describe("runs that get nowhere, and a server that stops (requirement 0001, RN6,
     w.anthropic.script(say("Done."), say("Summary."));
     await w.tick();
     expect(await lastRun(teamId, sessionId)).toMatchObject({ id: run.id, state: "completed" });
+  });
+
+  it.each([
+    ["", say("All booked."), "final"],
+    [", one cut at the length limit still told apart", { ...say("All booked."), stop_reason: "max_tokens" }, "cut-off"],
+  ])("RN21: a run stopped during the summary after its answer keeps it%s: the next server only ends it, and what came meanwhile gets a run of its own", async (_which, last, stopReason) => {
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const { server: stopping, reached, answer } = another(2);
+    w.anthropic.script(last, say("Never stored."));
+    const started = await stopping.tick();
+    await reached;
+    await stopping.shutdown(20);
+    answer();
+    await Promise.all(started);
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued", steps: 1, summary: null });
+    await hostTrigger(teamId, agent.id, { task: "B" }, randomUUID(), sessionId, "task.changed");
+    w.advance(10_000);
+    w.anthropic.script(say("Summary."), say("Done B."), say("Summary with B."));
+    await w.tick();
+    const [first, second] = await runsOf(teamId, sessionId);
+    expect(first).toMatchObject({ state: "completed", stopReason, steps: 1 });
+    expect(await open(teamId, "result", first!.result!)).toBe("All booked.");
+    expect(await open(teamId, "summary", first!.summary!)).toBe("Summary.");
+    expect(second, "the trigger's own run").toMatchObject({ cause: "trigger" });
+    expect(w.anthropic.requests.filter((r) => r.problem)).toEqual([]);
+  });
+
+  it("RN21: an answered run of an agent paused meanwhile waits; it is ended, without another answer, once the agent works again", async () => {
+    const { teamId, agent } = await w.team();
+    const { sessionId } = await hostTrigger(teamId, agent.id);
+    const { server: stopping, reached, answer } = another(2);
+    w.anthropic.script(say("All booked."), say("Never stored."));
+    const started = await stopping.tick();
+    await reached;
+    await stopping.shutdown(20);
+    answer();
+    await Promise.all(started);
+    w.advance(10_000);
+    const pause = async (paused: boolean) => {
+      const agents = w.agents.forTeam(teamId);
+      await agents.updateAgent(agent.id, (await agents.findAgent(agent.id))!.version, { paused });
+    };
+    await pause(true);
+    const calls = w.anthropic.requests.length;
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "queued" });
+    expect(w.anthropic.requests).toHaveLength(calls);
+    await pause(false);
+    w.anthropic.script(say("Summary."));
+    await w.tick();
+    expect(await lastRun(teamId, sessionId)).toMatchObject({ state: "completed", stopReason: "final", steps: 1 });
   });
 });
 

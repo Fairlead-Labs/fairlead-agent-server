@@ -75,6 +75,7 @@ export async function startFakeAnthropic({ apiKey = "sk-ant-fake-key", metadataT
     countBreakpoints(tools);
     const messages: any[] = body.messages;
     if (!Array.isArray(messages) || messages.length === 0 || messages[0].role !== "user") return "messages must start with a user message";
+    if (messages.at(-1).role === "assistant") return "This model does not support assistant message prefill. The conversation must end with a user message.";
     const used = new Set<string>();
     for (const [index, message] of messages.entries()) {
       const content: any[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
