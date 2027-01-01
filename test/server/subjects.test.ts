@@ -443,7 +443,7 @@ describe("who answers (requirement 0005, SU7)", () => {
 /** As the memory service is told of one, as written, with every id that means it. */
 const told = (subject: Subject, same: string[] = [], name = subject.name) => ({ ...subject, name, same });
 const lookFor = (about: unknown, query = "How do they pay?") => call(RECALL, { query, about });
-const fact = (text: string, about: Subject[], more: object = {}) => ({ fact: randomUUID(), text, about, kind: "fact", sources: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
+const fact = (text: string, about: Subject[], more: object = {}) => ({ fact: randomUUID(), text, about, kind: "fact", sources: [], documents: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
 const document = (name: string, more: object = {}) => ({ name, path: `/${name}`, where: "{}", opening: "Payment is due", source: { feature: "files", kind: "item", id: "ZmlsZQ" }, why: { meaning: true }, ...more });
 
 describe("somebody of whom the host cannot say who (requirement 0005, SU19)", () => {
@@ -904,7 +904,13 @@ describe("names that come from elsewhere than the answers of the host (requireme
     subjects.subjects.splice(0, Infinity, OTHER, BO);
     expect((await read({ documents: [document("Contract.pdf", { opening: `${VOGT.name} signs` })] })).saved, "the host knows one of the name").toHaveLength(1);
 
+    // The names and folders of what a fact comes from are read as well.
     subjects.subjects.splice(0, Infinity, VOGT, OTHER, BO);
+    const { opening: _opening, why: _why, ...contract } = document(`${VOGT.name}.pdf`);
+    const from = await read({ facts: [fact("Pays by transfer", [], { documents: [contract] })] });
+    expect([from.saved, from.questions[0]?.subject], "a fact's document").toMatchObject([[], { name: VOGT.name, given: [ref(OTHER)] }]);
+    expect((await read({ facts: [fact("Pays by transfer", [], { documents: [{ ...contract, name: "Contract.pdf", path: "/Contract.pdf" }] })] })).saved, "nobody in its name").toHaveLength(1);
+
     answers["recall"] = () => ((subjects.mode = "fail"), { ...FOUND, documents: [document("Contract.pdf")] });
     const t = await team();
     service.requests.splice(0);
@@ -1464,6 +1470,19 @@ describe("what an answer about a name does not hold for (requirement 0005, SU27)
       expect(await answered(t, [VOGT], OTHER, ...END)).toBe("From the second");
       expect(saved()).toEqual([["From the first", [VOGT.id]], ["From the second", [OTHER.id]]]);
     }
+
+    // One that is found and that a fact comes from as well is one text.
+    subjects.subjects.splice(0, Infinity, VOGT, OTHER);
+    const { opening: _opening, why: _why, ...known } = letter("b25l");
+    answers["recall"] = () => ({ ...FOUND, facts: [fact("Opens at nine", [], { documents: [{ ...known, name: `${VOGT.name}.pdf` }] }), fact("Closes at five", [], { documents: [{ ...known, name: `${VOGT.name}.pdf` }] })], documents: [{ ...letter("b25l"), name: `${VOGT.name}.pdf` }] });
+    const once = await team();
+    anthropic.reset();
+    service.requests.splice(0);
+    await trigger(once);
+    anthropic.script(learn([VOGT.name], "From the first"));
+    await tick();
+    await answered(once, [], VOGT, learn([VOGT.name], "From it as well"), ...END);
+    expect(saved()).toEqual([["From the first", [VOGT.id]], ["From it as well", [VOGT.id]]]);
 
     subjects.subjects.splice(0, Infinity, VOGT);
     answers["recall"] = () => ({ ...FOUND, documents: [letter("b25l")] });

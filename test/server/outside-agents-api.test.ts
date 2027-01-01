@@ -367,7 +367,7 @@ describe("recall as an agent of the host (requirement 0005, OA6)", () => {
   it("OA6: recall asks the memory service as that agent, and answers what it finds with its sources and origin", async () => {
     const t = await team();
     w.memory.requests.splice(0);
-    const found = { fact: randomUUID(), text: "Invoices from ACME go to ledger 4", about: [], kind: "fact", sources: [S("b2s")], origin: "task:p1:t1", learnedAt: w.at.toISOString(), why: {} };
+    const found = { fact: randomUUID(), text: "Invoices from ACME go to ledger 4", about: [], kind: "fact", sources: [S("b2s")], documents: [], origin: "task:p1:t1", learnedAt: w.at.toISOString(), why: {} };
     w.found = () => ({ facts: [found], documents: [], unassigned: [] });
     expect(await recall(t.base)).toEqual({ status: 200, body: { entries: [{ id: found.fact, text: found.text, about: [], sources: found.sources, origin: found.origin }], documents: [], unassigned: [] } });
     expect(w.memory.requests.map((r) => [r.headers["fairlead-team"], r.headers["fairlead-agent"]])).toEqual([[t.teamId, t.ledger]]);
