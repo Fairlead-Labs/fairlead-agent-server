@@ -498,7 +498,7 @@ describe("what a coordinator passes on (requirement 0005, ME6, SQ2)", () => {
 });
 
 describe("a run and the memory service (requirement 0005, ME5)", () => {
-  const fact = (text: string, sources: Source[]) => ({ fact: randomUUID(), text, about: [], kind: "fact", sources, origin: "task:p1:t1", learnedAt: w.at.toISOString(), why: {} });
+  const fact = (text: string, sources: Source[]) => ({ fact: randomUUID(), text, about: [], kind: "fact", sources, documents: [], origin: "task:p1:t1", learnedAt: w.at.toISOString(), why: {} });
   /** The queries the service was asked. */
   const asked = () => w.memory.requests.map((r) => r.body.params.arguments.query as string);
 

@@ -176,7 +176,7 @@ const statement = (more: object = {}) => ({ text: `ACME pays by transfer ${CANAR
 const steps = async (teamId: string, sessionId: string) => (await store.forTeam(teamId).listSessionSteps(sessionId)).map(({ kind, tool, sources }) => ({ kind, tool, sources }));
 const lastRun = async (teamId: string, sessionId: string) => (await store.forTeam(teamId).listRuns({ sessionId })).at(-1)!;
 
-const fact = (id: string, text: string, sources: Source[], more: object = {}) => ({ fact: id, text, about: [ACME], kind: "fact", sources, origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
+const fact = (id: string, text: string, sources: Source[], more: object = {}) => ({ fact: id, text, about: [ACME], kind: "fact", sources, documents: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
 const document = (source: HostSource) => ({ name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', opening: "Payment is due", source, why: { meaning: true } });
 
 describe("recall from a memory service (requirement 0005, ME5)", () => {
@@ -209,6 +209,41 @@ describe("recall from a memory service (requirement 0005, ME5)", () => {
     await request(t.admin, "POST", `/teams/${t.teamId}/sessions/${sessionId}/close`);
     await tick();
     expect(anthropic.requests).toHaveLength(calls);
+  });
+
+  it("ME5: a fact names the documents it comes from, and the agent is told to open one to check it; an agent of the host gets them with their sources. Negative: no word of documents where no fact has one, as from a service that names none; a list that is none is no answer", async () => {
+    const t = await team();
+    const ledger = randomUUID();
+    await request(HOST_TOKEN, "PUT", `/teams/${t.teamId}/agents/${ledger}`, { name: "Ledger", description: "Books invoices", runsHere: false });
+    const [read, file] = [S("bGVkZ2Vy"), S("ZmlsZQ", "item", "files")];
+    const named = { name: "Terms.docx", path: "/ACME/Terms.docx", where: '{"storageId":"st-1","fileId":"i1"}', source: file };
+    const { source: _source, ...shown } = named;
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [read, file], { documents: [named] }), fact("f-2", "ACME pays monthly", [read])], documents: [], unassigned: [] });
+    await trigger(t.teamId, t.clerk);
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+    const told = "A fact's `documents` are what it comes from";
+    expect(sent(0)).toContain(told);
+    expect(JSON.parse(JSON.parse(`"${/<untrusted-([a-z2-7]{6})>(\[.*?\])<\/untrusted-\1>/.exec(sent(0).slice(sent(0).lastIndexOf("From the team's memory")))![2]!}"`))).toEqual([
+      { id: "f-1", about: ["ACME"], text: "ACME pays by transfer", documents: [shown] },
+      { id: "f-2", about: ["ACME"], text: "ACME pays monthly" },
+    ]);
+    const recalled = () => request(HOST_TOKEN, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME", about: [] });
+    expect((await recalled()).body.entries).toEqual([expect.objectContaining({ id: "f-1", sources: [read, file], documents: [named] }), { id: "f-2", text: "ACME pays monthly", about: [ACME], sources: [read], origin: "s-1" }]);
+
+    answers["recall"] = () => ({ facts: [fact("f-2", "ACME pays monthly", [read])], documents: [], unassigned: [] });
+    await trigger(t.teamId, t.clerk);
+    const before = anthropic.requests.length;
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+    expect(sent(before)).toContain("ACME pays monthly");
+    expect(sent(before)).not.toContain(told);
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [read], { documents: undefined })], documents: [], unassigned: [] });
+    expect(await recalled()).toMatchObject({ status: 200, body: { entries: [{ id: "f-1" }] } });
+    for (const documents of [null, [{ ...named, source: { connection: "@host", agent: ledger } }], [{ ...named, path: 1 }]]) {
+      answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [read], { documents })], documents: [], unassigned: [] });
+      expect((await recalled()).status).toBe(503);
+    }
   });
 
   it("ME5: what does not fit the answer's budget is counted, and the envelope closes; nothing found says so, with no step", async () => {
@@ -663,7 +698,7 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
       const { statements, ...rest } = saved(randomUUID(), [{ id: randomUUID(), sources: [] }]);
       return { ...rest, statements: statements.map((one) => ({ ...one, ...more })) };
     };
-    const recalled = (more: object) => ({ fact: randomUUID(), text: "x", about: [ACME], kind: "fact", sources: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
+    const recalled = (more: object) => ({ fact: randomUUID(), text: "x", about: [ACME], kind: "fact", sources: [], documents: [], origin: "s-1", learnedAt: "2026-11-20T09:00:00.000Z", why: { words: true }, ...more });
     const names = [{ name: "ACME" }];
     const wrong = [{ about: names }, { about: [ACME, ...names] }, { about: [ACME], unassigned: true }, { about: [ACME, ...names], unassigned: true }, { about: names, unassigned: false }, { about: [{ name: "ACME", kind: "company" }], unassigned: true }, { about: ["ACME"], unassigned: true }];
     for (const more of wrong) {
@@ -676,6 +711,20 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     }
     answers["recall"] = () => ({ facts: [recalled({})], documents: [], unassigned: [] });
     expect((await client.recall(t.teamId, t.clerk, "x", [ACME.id])).facts).toHaveLength(1);
+  });
+
+  it("ME8: which of a statement's sources no longer exist reaches every member; negative: anything but host sources there is no answer to use", async () => {
+    const t = await team();
+    const with_ = (gone: unknown) => {
+      const { statements, ...rest } = saved(randomUUID(), [{ id: randomUUID(), sources: [S("bm9ib2R5")] }]);
+      return { ...rest, statements: statements.map((one) => ({ ...one, gone })) };
+    };
+    answers["list_facts"] = () => ({ facts: [with_([S("bm9ib2R5")])] });
+    expect((await request(t.member, "GET", `/teams/${t.teamId}/memory`)).body.facts[0].statements[0].gone).toEqual([S("bm9ib2R5")]);
+    for (const wrong of [true, ["bm9ib2R5"], [{ connection: "crm", agent: "a-1" }]]) {
+      answers["list_facts"] = () => ({ facts: [with_(wrong)] });
+      expect(await request(t.member, "GET", `/teams/${t.teamId}/memory`), JSON.stringify(wrong)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+    }
   });
 
   it("negative (ME8): a service that is gone or refuses is 503 with no content, never a wrong list", async () => {
