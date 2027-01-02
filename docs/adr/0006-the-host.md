@@ -67,6 +67,9 @@ installation already knows.
      already decides what any agent may read (its source check), so it
      learns through these only what the in-hand rule and recall pass to
      the agent it names;
+   - **choosing and asking the model of a space's memory**
+     ([ADR 0012](0012-a-memory-service.md), rule 11): each question is
+     paid for by the space, as its runs are;
    - **naming every agent of its teams**, its own and those run here
      ([ADR 0009](0009-agents-in-the-directory.md), rule 5);
    - **its own hold of a team**, beside its credit: while set, no run of
@@ -95,7 +98,8 @@ installation already knows.
    agent, state, slice end and latest step: what admitting a call as the
    run takes; and its session, to address a trigger to it),
    `agent_server.host_agents` (the id and team of the agents this server
-   runs, each space's coordinator marked; owner and removal are read in
+   runs, each space's coordinator and its memory's model marked; owner
+   and removal are read in
    `directory.agents`, [ADR 0009](0009-agents-in-the-directory.md)) and
    `agent_server.host_credit` (per team with credit or a hold: the
    monthly budget, threshold and largest grant the host set, the prepaid

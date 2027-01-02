@@ -15,6 +15,7 @@ import { hostSourcesOf } from "../sources.js";
 import { isSubjectId, openQuestion, recallIds, subjectRefOf, subjectsOf, type HostSubjects, type SubjectRef } from "../subjects.js";
 import { DECISIONS, isDay, MemoryServiceError, recalledEntry, VERDICTS, type MemoryDecision, type MemoryFact, type MemoryService, type MemoryVerdict } from "../memory-service.js";
 import type { Notes } from "../notes.js";
+import type { Runner } from "../runner.js";
 import { TRANSCRIPT_DAYS } from "../scheduler.js";
 import { INSTANCE_PROVIDERS, MAX_RECOMMENDED, type InstanceModel, type InstanceModelChanges, type InstanceModelSettings, type PostgresInstanceModelStore, type Price } from "../instance-models.js";
 import { PROFILE_PROVIDERS, type Profile, type ProfileSettings } from "../profiles.js";
@@ -64,6 +65,8 @@ export interface ApiDependencies {
   memoryService?: MemoryService;
   /** The notes of personal agents waiting for their owners (ME10), with a memory service. */
   notes?: Notes;
+  /** One call to the memory's model (ME17), with a memory service. */
+  answerMemory?: Runner["answerMemory"];
   /** The host's word on subjects; without it nobody recalls or files anything about somebody. */
   subjects?: HostSubjects;
   /** The installation's session settings and the teams' overrides (requirement 0004, *Session settings*). */
@@ -96,6 +99,15 @@ const WORD = (value: unknown): value is string => typeof value === "string" && /
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const KEY = /^[\x21-\x7e]{1,4096}$/;
+/** Half of a question to the memory's model (requirement 0005, ME17). */
+const QUESTION = (value: unknown): value is string => NAME(value, 50_000);
+const NO_ANSWER = {
+  "no-model": [409, "No model"],
+  "on-hold": [409, "Team on hold"],
+  "no-credit": [409, "No credit"],
+  "no-answer": [422, "No answer"],
+  unavailable: [503, "Model unavailable"],
+} as const;
 
 class Invalid extends Error {}
 const check = (ok: boolean) => {
@@ -514,7 +526,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (host.response) return { response: host.response };
     return { teamId: host.teamId, agentId: c.req.param("agentId")!, team: agents.forTeam(host.teamId) };
   };
-  const NAME_REFUSED = { taken: "Id taken", coordinator: "Agent is the coordinator", removed: "Agent removed", owner: "Owner fixed", "runs-here": "Where it runs is fixed" } as const;
+  const NAME_REFUSED = { taken: "Id taken", coordinator: "Agent is the coordinator", memory: "Agent is the memory", removed: "Agent removed", owner: "Owner fixed", "runs-here": "Where it runs is fixed" } as const;
 
   app.put("/teams/:teamId/agents/:agentId", async (c) => {
     const host = await namingHost(c);
@@ -536,7 +548,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!host) return next();
     if (host.response) return host.response;
     const removed = await host.team.removeAgent(host.agentId, now().toISOString());
-    if (removed === "coordinator") return c.json({ error: NAME_REFUSED.coordinator }, 409);
+    if (removed === "coordinator" || removed === "memory") return c.json({ error: NAME_REFUSED[removed] }, 409);
     // Its sessions close; what was parked with it goes back to the coordinator at the scheduler's next pass (rule 7).
     if (removed === "removed") for (const session of await store.forTeam(host.teamId).listSessions({ state: "open", agentId: host.agentId })) await work.closeSession(host.teamId, session.id, "agent-removed");
     return c.body(null, 204);
@@ -550,6 +562,44 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (!deps.coordination) return c.json({ error: "Not found" }, 404);
     await deps.coordination.configure(host.teamId, coordinatorChanges(await c.req.json().catch(() => undefined)));
     return c.json(await deps.coordination.view(host.teamId));
+  });
+
+  // The model that answers the memory's questions (requirement 0005, ME16): chosen by the host alone; a member reads it below the sign-in.
+  const memoryModelOf = async (teamId: string) => {
+    const memory = await agents.forTeam(teamId).findMemory();
+    return { profileId: memory?.profileId ?? null, agentId: memory?.id ?? null };
+  };
+
+  app.get("/teams/:teamId/memory/model", async (c, next) => {
+    const host = await hostCall(c);
+    if (!host) return next();
+    if (host.response) return host.response;
+    return deps.memoryService ? c.json(await memoryModelOf(host.teamId)) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.put("/teams/:teamId/memory/model", async (c) => {
+    const host = await hostCall(c);
+    if (!host) return c.json({ error: "Invalid credential" }, 401);
+    if (host.response) return host.response;
+    if (!deps.memoryService) return c.json({ error: "Not found" }, 404);
+    const given: unknown = await c.req.json().catch(() => undefined);
+    if (!isJson(given) || !only(given, ["profileId"]) || (given["profileId"] !== null && typeof given["profileId"] !== "string")) return c.json({ error: "Invalid request" }, 400);
+    await agents.forTeam(host.teamId).setMemoryProfile(given["profileId"], now().toISOString());
+    return c.json(await memoryModelOf(host.teamId));
+  });
+
+  // And one question to it (ME17), made up by the host for the memory service: nothing of it is kept or logged.
+  app.post("/teams/:teamId/memory/answers", async (c) => {
+    const host = await hostCall(c);
+    if (!host) return c.json({ error: "Invalid credential" }, 401);
+    if (host.response) return host.response;
+    if (!deps.answerMemory) return c.json({ error: "Not found" }, 404);
+    const given: unknown = await c.req.json().catch(() => undefined);
+    if (!isJson(given) || !only(given, ["system", "text"]) || !QUESTION(given["system"]) || !QUESTION(given["text"])) return c.json({ error: "Invalid request" }, 400);
+    const answered = await deps.answerMemory(host.teamId, given["system"], given["text"]);
+    if ("answer" in answered) return c.json(answered);
+    const [status, error] = NO_ANSWER[answered.none];
+    return c.json({ error }, status);
   });
 
   // A team's hold (ADR 0010, rule 6): the host sets and lifts its own, whatever it manages; an installation admin's call, the manual hold, goes on below the sign-in.
@@ -695,8 +745,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const role = await roleIn(c);
     if (!role) return { response: notFound(c, "Team not found") };
     const agent = await agents.forTeam(teamOf(c)).findAgent(c.req.param("agentId")!);
-    // The coordinator is no agent here: neither read, changed, paused, granted, removed nor given work as one (requirement 0005).
-    if (!agent || agent.removedAt !== null || agent.kind === "coordinator") return { response: notFound(c, "Agent not found") };
+    // The coordinator and the memory's row are no agents here: neither read, changed, paused, granted, removed nor given work as one (requirement 0005).
+    if (!agent || agent.removedAt !== null || agent.kind !== "agent") return { response: notFound(c, "Agent not found") };
     /** Who edits it: a team agent the team's admins, a personal agent its owner alone. */
     const edits = agent.ownerUserId === null ? role === "admin" : agent.ownerUserId === me(c);
     return { role, agent, edits };
@@ -954,6 +1004,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     if (found.response) return found.response;
     const outcome = await found.profiles.deleteProfile(found.profile.id);
     if (outcome === "coordinator") return c.json({ error: "The coordinator uses this profile: switch it off first" }, 409);
+    if (outcome === "memory") return c.json({ error: "The memory uses this profile: choose another one first" }, 409);
     return outcome === "in-use" ? c.json({ error: "An agent uses this profile" }, 409) : c.body(null, 204);
   });
 
@@ -1384,10 +1435,12 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const [facts, documents] = await Promise.all([deps.memoryService.facts(teamOf(c), about), about ? undefined : deps.memoryService.documents(teamOf(c))]);
     const settled = role === "admin" ? await settledFrom(c) : undefined;
     const from = settled && later(settled.get(me(c)));
-    // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
-    const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
+    // What somebody asked to delete, a password say, is no other member's to read on (ME14), nor beside the fact that took its place (ME19); an admin reads from when they can approve it.
+    const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null).map((fact, _, kept) => (fact.earlier && !kept.some((one) => one.id === fact.earlier!.id) ? { ...fact, earlier: null } : fact));
     return c.json({ service: true, facts: seen, ...(documents ? { documents } : {}), mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
   });
+
+  app.get("/teams/:teamId/memory/model", async (c) => (deps.memoryService && (await roleIn(c)) ? c.json(await memoryModelOf(teamOf(c))) : notFound(c, "Team not found")));
 
   /** Of these facts, those only the person's own agents saved (ME11): theirs to delete. */
   const ownFacts = async (c: Context<Env>, facts: readonly MemoryFact[]) => {
@@ -1449,18 +1502,18 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(answer);
   });
 
-  // ME12, ME13: a member's word only reports it, an admin's marks it, keeps it or takes it back.
+  // ME12, ME13, ME18, ME19: a member's word reports it or confirms one nobody has, an admin's marks it (and has back the one it replaced), keeps it or takes it back.
   app.post("/teams/:teamId/memory/facts/:factId/verdict", async (c) => {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
     if (!UUID.test(fact)) return notFound(c, "Fact not found");
     const given = await body(c);
-    const { verdict } = given;
-    check(only(given, ["verdict", "statements"]) && VERDICTS.includes(verdict as MemoryVerdict));
+    const { verdict, restore } = given;
+    check(only(given, ["verdict", "statements", "restore"]) && VERDICTS.includes(verdict as MemoryVerdict) && (restore === undefined || (typeof restore === "string" && UUID.test(restore) && verdict === "wrong")));
     const statements = shownOf(given["statements"]);
-    if (role !== "admin" && verdict !== "report") return forbidden(c, "Team admin required");
-    const { counted, ...answer } = await deps.memoryService.judge(teamOf(c), { fact, verdict: verdict as MemoryVerdict, statements, by: me(c) });
+    if (role !== "admin" && verdict !== "report" && verdict !== "confirm") return forbidden(c, "Team admin required");
+    const { counted, ...answer } = await deps.memoryService.judge(teamOf(c), { fact, verdict: verdict as MemoryVerdict, statements, by: me(c), ...(restore ? { restore: restore as string } : {}) });
     tellOfMany(c, counted);
     return c.json(answer);
   });
@@ -1807,7 +1860,7 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const id = c.req.param("subjectId")!;
     if (subject === "agent") {
       const agent = UUID.test(id) ? await agents.forTeam(teamOf(c)).findAgent(id) : undefined;
-      if (!agent || agent.removedAt !== null) return { response: notFound(c, "Agent not found") };
+      if (!agent || agent.removedAt !== null || agent.kind === "memory") return { response: notFound(c, "Agent not found") };
     } else if (subject === "user") {
       if (!(await directory.roleOf(teamOf(c), id))) return { response: notFound(c, "Member not found") };
     } else return { response: notFound(c) };

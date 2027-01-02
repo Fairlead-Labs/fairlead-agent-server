@@ -20,10 +20,12 @@ export const FACT_KINDS = ["practice", "decision", "fact", "lesson", "preference
 export type FactKind = (typeof FACT_KINDS)[number];
 export const DECISIONS = ["replace", "add", "reject"] as const;
 export type MemoryDecision = (typeof DECISIONS)[number];
-/** A person's word on a fact that counts, or on one marked as wrong: `report` is anyone's, the others an admin's. */
-export const VERDICTS = ["report", "wrong", "keep", "take_back"] as const;
+/** A person's word on a fact that counts, or on one marked as wrong: `report` and `confirm` (of one a model read from a document) are anyone's, the others an admin's. */
+export const VERDICTS = ["report", "confirm", "wrong", "keep", "take_back"] as const;
 export type MemoryVerdict = (typeof VERDICTS)[number];
 const STATES = ["current", "held", "replaced", "rejected", "wrong"] as const;
+/** What says of which day a passage is. */
+const DAY_FROM = ["signature", "text", "name"] as const;
 /** Why a fact waits for a person; `decided`: a person replaced or rejected it before. */
 const REASONS = ["replaces", "injection", "payment", "access", "deleted", "decided"] as const;
 type HeldReason = (typeof REASONS)[number];
@@ -47,6 +49,8 @@ export interface RecalledFact {
   why: FoundBy;
   /** Something newer contradicts it and waits for a person. */
   underReview?: true;
+  /** A model read it from a document and nobody has confirmed it. */
+  unconfirmed?: true;
 }
 /** A document: what it is called, and `where` what opens it. */
 export interface SourceDocument {
@@ -79,6 +83,8 @@ export interface MemoryStatement {
   sources: Source[];
   /** Those of them that no longer exist: no agent finds the statement. */
   gone?: HostSource[];
+  /** One a model read from a document: the passage it stands in, and the day that is of; `changed`: the document no longer says it like that. */
+  read?: { quote: string; day: { date: string; from: (typeof DAY_FROM)[number] } | null; changed?: true };
   origin: string;
   agent: string;
   learnedAt: string;
@@ -91,9 +97,16 @@ export interface MemoryFact {
   reason: HeldReason | null;
   replaces: string | null;
   replacedBy: string | null;
-  decision: MemoryDecision | null;
+  /** The fact whose place it took, null when the service has none to show. */
+  earlier?: { id: string; text: string } | null;
+  /** `newer`: no person's, a newer document's (`decidedBy` null). */
+  decision: MemoryDecision | "newer" | null;
   decidedBy: string | null;
   wrongBy: string | null;
+  /** A model read it from a document and nobody has confirmed it. */
+  unconfirmed?: true;
+  /** Whose word took that mark off. */
+  confirmed?: { by: string; at: string } | null;
   /** Who said that it is wrong, while no admin has decided. */
   reported: { by: string; at: string } | null;
   /** An admin's open request to delete it; `alone`: nobody else could approve it, so it is carried out at `until`. */
@@ -171,13 +184,14 @@ const word: Check = (value) => typeof value === "string" && /^[a-z_]{1,40}$/.tes
 
 const isTrue: Check = (value) => value === true;
 const statement = { text, about: each(subject), unassigned: absentOr(() => false), sources: each(source), origin: text, learnedAt: text };
-const listed = { ...statement, gone: absentOr(each(hostSource)), id: text, agent: text };
+const read = shape({ quote: text, day: orNull(shape({ date: (value) => isDay(value), from: oneOf(DAY_FROM) })), changed: absentOr(isTrue) });
+const listed = { ...statement, gone: absentOr(each(hostSource)), read: absentOr(read), id: text, agent: text };
 /** One saved before its subjects had ids: marked, with names and nothing else. Only the list for people has it. */
 const unassigned = shape({ ...listed, unassigned: isTrue, about: each((value) => shape({ name: text })(value) && Object.keys(value as object).length === 1) });
 const document = { name: text, path: text, where: text, source: hostSource };
 const pointer = shape({ ...document, opening: text, why: shape({}), unsettled: absentOr(isTrue) });
 const FOUND = shape({
-  facts: each(shape({ ...statement, documents: absentOr(each(shape(document))), fact: text, kind: oneOf(FACT_KINDS), why: shape({}) })),
+  facts: each(shape({ ...statement, documents: absentOr(each(shape(document))), fact: text, kind: oneOf(FACT_KINDS), why: shape({}), unconfirmed: absentOr(isTrue) })),
   documents: each(pointer),
   unassigned: each(pointer),
 });
@@ -185,7 +199,7 @@ const FACTS = shape({
   facts: each(
     shape({
       id: text, kind: oneOf(FACT_KINDS), state: oneOf(STATES), until: orNull(text), reason: orNull(oneOf(REASONS)), replaces: orNull(text), replacedBy: orNull(text),
-      decision: orNull(oneOf(DECISIONS)), decidedBy: orNull(text), wrongBy: orNull(text), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
+      earlier: absentOr(orNull(shape({ id: text, text }))), decision: orNull(oneOf([...DECISIONS, "newer"])), decidedBy: orNull(text), wrongBy: orNull(text), unconfirmed: absentOr(isTrue), confirmed: absentOr(orNull(shape({ by: text, at: text }))), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
       createdAt: text, endedAt: orNull(text), statements: each((value) => shape(listed)(value) || unassigned(value)),
     }),
   ),
@@ -261,8 +275,8 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. A replaced fact counts as taken out, as in `judge`. */
     decide: (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("decide", decision, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
-    /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. */
-    judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string }) =>
+    /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. `restore`, with `wrong`: the fact it replaced, as they were shown it, counts again; `stale` when that would be another by now. */
+    judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string; restore?: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
     /** An admin's word that the fact is about `to` where it was filed under `from`, every id that means that one, on the statements they were shown; `stale` too when its statements would then be about different subjects. */
     reassign: (teamId: string, what: { fact: string; statements: string[]; from: string[]; to: SubjectRef; by: string }) => call<{ outcome: "done" | "stale" }>("reassign_fact", what, shape({ outcome: oneOf(["done", "stale"]) }), teamId),
@@ -348,8 +362,10 @@ function fitting(entries: readonly object[], budget: number): { shown: object[];
   return { shown, left: entries.length - shown.length };
 }
 
-/** One recalled fact as an agent of the host gets it: its text at 2,000 characters, its sources at 2,000 with the rest counted as `moreSources`, and what of them are documents. */
-export function recalledEntry({ fact, text, about, sources, documents, origin, underReview }: RecalledFact) {
+const UNCONFIRMED = "A model read this from a document and nobody has confirmed it: open the document before you rely on it.";
+
+/** One recalled fact as an agent of the host gets it: its text at 2,000 characters, its sources at 2,000 with the rest counted as `moreSources`, what of them are documents, and whether nobody has confirmed it. */
+export function recalledEntry({ fact, text, about, sources, documents, origin, underReview, unconfirmed }: RecalledFact) {
   const kept: Source[] = [];
   let chars = 0;
   for (const source of sources) {
@@ -357,7 +373,7 @@ export function recalledEntry({ fact, text, about, sources, documents, origin, u
     if (chars > SOURCES_SHOWN) break;
     kept.push(source);
   }
-  return { id: fact, text: text.length > ENTRY_TEXT_MAX ? `${text.slice(0, ENTRY_TEXT_MAX)}…` : text, about, sources: kept, ...(kept.length < sources.length ? { moreSources: sources.length - kept.length } : {}), ...(documents.length > 0 ? { documents: documents.map(({ name, path, where, source }) => ({ name, path, where, source })) } : {}), origin, ...(underReview ? { underReview } : {}) };
+  return { id: fact, text: text.length > ENTRY_TEXT_MAX ? `${text.slice(0, ENTRY_TEXT_MAX)}…` : text, about, sources: kept, ...(kept.length < sources.length ? { moreSources: sources.length - kept.length } : {}), ...(documents.length > 0 ? { documents: documents.map(({ name, path, where, source }) => ({ name, path, where, source })) } : {}), origin, ...(underReview ? { underReview } : {}), ...(unconfirmed ? { unconfirmed, note: UNCONFIRMED } : {}) };
 }
 
 const pointerOf = ({ name, path, where, opening, unsettled }: RecalledDocument) => ({ name, path, where, opening, ...(unsettled ? { note: "It also has people or companies of whom it is not settled who they are: save nothing about them from it." } : {}) });
@@ -366,8 +382,9 @@ const COMES_FROM = "A fact's `documents` are what it comes from: to check it, re
 
 /** What the service found, as an agent reads it: enveloped, within `budget`, whom a fact is about by name and what is nobody's apart, and how many facts were `kept` from it for a name; undefined when nothing was. With it whom the facts in it are about, and what it says of documents, each once and with its source, of which the service does not say whom they name. */
 export function foundText({ facts, documents, unassigned }: Found, kept: number, budget: number): { text: string; about: Subject[]; pointers: { text: string; source: HostSource }[] } | undefined {
+  const noteOf = (f: RecalledFact) => [...(f.underReview ? ["Something newer contradicts this; a person has yet to decide."] : []), ...(f.unconfirmed ? [UNCONFIRMED] : [])].join(" ");
   const counted = [
-    ...facts.map((f) => ({ id: f.fact, about: f.about.map(({ name }) => name), text: f.text.slice(0, ENTRY_TEXT_MAX), ...(f.documents.length > 0 ? { documents: f.documents.map(({ name, path, where }) => ({ name, path, where })) } : {}), ...(f.underReview ? { note: "Something newer contradicts this; a person has yet to decide." } : {}) })),
+    ...facts.map((f) => ({ id: f.fact, about: f.about.map(({ name }) => name), text: f.text.slice(0, ENTRY_TEXT_MAX), ...(f.documents.length > 0 ? { documents: f.documents.map(({ name, path, where }) => ({ name, path, where })) } : {}), ...(noteOf(f) ? { note: noteOf(f) } : {}) })),
     ...documents.map(pointerOf),
   ];
   const { shown, left } = fitting([...counted, ...unassigned.map(pointerOf)], budget);

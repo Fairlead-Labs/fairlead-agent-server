@@ -55,8 +55,9 @@ product after a while and kept for good by the other.
    own rule.
 4. **Each product keeps only what is its own, keyed by that id.** This
    server's `agents` row (profile, limits, playbook) exists exactly for
-   the agents it runs and for a space's coordinator, with a foreign key
-   to `directory.agents`. Another product keeps its credentials and
+   the agents it runs, for a space's coordinator and for its memory's
+   model, with a foreign key to `directory.agents`. Another product keeps
+   its credentials and
    grants under the id and needs no agent row of its own. Name,
    description, owner and removal are read from the directory, never
    copied.
@@ -97,12 +98,14 @@ product after a while and kept for good by the other.
     nothing.
 11. **`agent_server.host_agents` says what the directory does not:** the
     agents this server runs (`id`, `team_id`) and, marked as such, each
-    space's coordinator, so that a host can tell where an agent runs and
-    leave the coordinator out of what it shows. Owner and removal leave
+    space's coordinator and its memory's model, so that a host can tell
+    where an agent runs and leave those two out of what it shows. Owner
+    and removal leave
     the view; a host reads them in the directory.
 12. **The coordinator is an agent of the directory too**, so its id is
     unique and nameable like any other (a host's log can name it). Which
     agent is a team's coordinator stays this server's (`coordinators`).
+    So is the row that a question to the memory's model is charged to.
 13. **Who may act as an agent of the host does not change:** the agent
     only ever signs in at the host, so this server still takes the host's
     word for which agent calls, through the host's agent caller (ADR 0006,

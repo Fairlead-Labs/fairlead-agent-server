@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { inTeam, TEAM_SETTING, withSettings, type SqlDatabase, type TransactionalSqlDatabase } from "./db/sql-database.js";
 import type { TeamScoped } from "./db/team-scoped.js";
 import type { Effort, ModelTarget } from "./model/index.js";
@@ -14,7 +15,7 @@ import { SESSION_SETTINGS } from "./session-settings.js";
  * An agent's name, description, owner and removal are its row in
  * `directory.agents` (ADR 0009), read with a join and written in the same
  * transaction as this server's own row, which exists for the agents it
- * runs and a space's coordinator. An agent a host names without running it
+ * runs, a space's coordinator and its memory's model. An agent a host names without running it
  * here has the directory's row alone (`nameAgent`).
  */
 
@@ -35,8 +36,11 @@ export const LIMIT_RANGES: Record<keyof RunLimits, [number, number]> = { steps: 
 export interface Agent {
   id: string;
   teamId: string;
-  /** `coordinator`: the space's coordinator (requirement 0005), at most one, never listed, granted or given work as an agent. */
-  kind: "agent" | "coordinator";
+  /**
+   * `coordinator`: the space's coordinator (requirement 0005), at most one, never listed, granted or given work as an
+   * agent. `memory`: what the memory's model is charged to (ME16), at most one, no agent at all.
+   */
+  kind: "agent" | "coordinator" | "memory";
   name: string;
   description: string;
   /** The user a personal agent belongs to; null for a team agent. */
@@ -82,11 +86,11 @@ export interface NamedAgent {
   runsHere: boolean;
 }
 
-/** Why a host's naming is refused: the id is another team's, the space's coordinator or a removed agent's; the owner or where it runs would change. */
-export type NameRefusal = "taken" | "coordinator" | "removed" | "owner" | "runs-here";
+/** Why a host's naming is refused: the id is another team's, the space's coordinator, its memory's or a removed agent's; the owner or where it runs would change. */
+export type NameRefusal = "taken" | "coordinator" | "memory" | "removed" | "owner" | "runs-here";
 
 export interface TeamAgentStore {
-  /** Live agents this server runs (not removed), oldest first; the coordinator only when asked, then first. */
+  /** Live agents this server runs (not removed), oldest first; the coordinator only when asked, then first; never the memory's. */
   listAgents(query?: { coordinator?: boolean }): Promise<Agent[]>;
   /** Removed ones too. */
   findAgent(id: string): Promise<Agent | undefined>;
@@ -101,7 +105,11 @@ export interface TeamAgentStore {
    */
   nameAgent(given: NamedAgent, at: string): Promise<{ agent: NamedAgent; created: boolean } | NameRefusal>;
   /** Removed once (a run-here agent left without a profile); `none` for an unknown or another team's id. */
-  removeAgent(id: string, at: string): Promise<"removed" | "none" | "coordinator">;
+  removeAgent(id: string, at: string): Promise<"removed" | "none" | "coordinator" | "memory">;
+  /** The memory's row (requirement 0005, ME16); undefined until its model is first set. */
+  findMemory(): Promise<Agent | undefined>;
+  /** Sets the memory's model (null for none), its row made the first time. */
+  setMemoryProfile(profileId: string | null, at: string): Promise<Agent>;
 
   /** The team's organization's profiles, oldest first. */
   listProfiles(): Promise<Profile[]>;
@@ -115,10 +123,10 @@ export interface OrganizationProfileStore {
   insertProfile(profile: Profile): Promise<void>;
   updateProfile(id: string, version: number, changes: ProfileChanges): Promise<Profile | undefined>;
   /**
-   * `in-use` while an agent of any of its teams names it; `coordinator` while a team's coordinator is on with it. A
-   * coordinator that is off is left without it (requirement 0005).
+   * `in-use` while an agent of any of its teams names it; `coordinator` while a team's coordinator is on with it, `memory`
+   * while it is the model of a team's memory. A coordinator that is off is left without it (requirement 0005).
    */
-  deleteProfile(id: string): Promise<"deleted" | "in-use" | "coordinator" | "not-found">;
+  deleteProfile(id: string): Promise<"deleted" | "in-use" | "coordinator" | "memory" | "not-found">;
 }
 
 export type AgentStore = TeamScoped<TeamAgentStore> & { forOrganization(organizationId: string): OrganizationProfileStore };
@@ -232,7 +240,7 @@ class PostgresTeamAgents implements TeamAgentStore {
   }
 
   async listAgents(query: { coordinator?: boolean } = {}) {
-    const kinds = query.coordinator ? "" : "AND agents.kind = 'agent'";
+    const kinds = query.coordinator ? "AND agents.kind <> 'memory'" : "AND agents.kind = 'agent'";
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(`SELECT ${AGENT_READ} FROM ${AGENT_FROM} WHERE agents.team_id = $1 AND d.removed_at IS NULL ${kinds} ORDER BY agents.kind = 'agent', agents.created_at, agents.id`, [this.teamId]),
     );
@@ -337,7 +345,7 @@ class PostgresTeamAgents implements TeamAgentStore {
       );
       const row = rows[0]!;
       if (row.team_id !== this.teamId) return "taken";
-      if (row.kind === "coordinator") return "coordinator";
+      if (row.kind === "coordinator" || row.kind === "memory") return row.kind;
       if (row.removed_at !== null) return "removed";
       if (row.owner_user_id !== given.ownerUserId) return "owner";
       if ((row.kind !== null) !== given.runsHere) return "runs-here";
@@ -351,12 +359,38 @@ class PostgresTeamAgents implements TeamAgentStore {
     if (!UUID.test(id)) return "none" as const;
     return this.tx(async (tx) => {
       const own = (await tx.query<{ kind: Agent["kind"] }>("SELECT kind FROM agents WHERE team_id = $1 AND id = $2", [this.teamId, id])).rows[0];
-      if (own?.kind === "coordinator") return "coordinator" as const;
+      if (own && own.kind !== "agent") return own.kind;
       const { rows } = await tx.query("UPDATE directory.agents SET removed_at = $3, updated_at = $3 WHERE team_id = $1::text::uuid AND id = $2 AND removed_at IS NULL RETURNING id", [this.teamId, id, at]);
       if (rows.length === 0) return "none" as const;
       if (own) await tx.query("UPDATE agents SET profile_id = NULL, updated_at = $3, version = version + 1 WHERE team_id = $1 AND id = $2", [this.teamId, id, at]);
       return "removed" as const;
     });
+  }
+
+  async findMemory() {
+    const { rows } = await this.tx((tx) => tx.query<Row>(`SELECT ${AGENT_READ} FROM ${AGENT_FROM} WHERE agents.team_id = $1 AND agents.kind = 'memory'`, [this.teamId]));
+    return rows[0] && agentOf(rows[0]);
+  }
+
+  async setMemoryProfile(profileId: string | null, at: string) {
+    try {
+      await this.tx(async (tx) => {
+        await this.profileOfTeam(tx, profileId);
+        // An agent of the directory too (ADR 0009, rule 12); gone again when the space has one already.
+        const id = randomUUID();
+        await this.insertDirectoryRow(tx, { id, name: "Memory", description: "", ownerUserId: null, createdAt: at, updatedAt: at, removedAt: null });
+        const { rows } = await tx.query<{ id: string }>(
+          `INSERT INTO agents (id, team_id, kind, profile_id, limits, created_at, updated_at, version) VALUES ($1, $2, 'memory', $3, '{}', $4, $4, 1)
+           ON CONFLICT (team_id) WHERE kind = 'memory' DO UPDATE SET profile_id = $3, updated_at = $4, version = agents.version + 1 RETURNING id`,
+          [id, this.teamId, profileId, at],
+        );
+        if (rows[0]!.id !== id) await tx.query("DELETE FROM directory.agents WHERE id = $1", [id]);
+      });
+    } catch (error) {
+      if (unknownProfile(error)) throw new UnknownProfileError();
+      throw error;
+    }
+    return (await this.findMemory())!;
   }
 
   async listProfiles() {
@@ -446,14 +480,17 @@ class PostgresOrganizationProfiles implements OrganizationProfileStore {
       return rows.length === 1 ? ("deleted" as const) : ("not-found" as const);
     } catch (error) {
       if (code(error) !== "23503") throw error;
-      let coordinator = false;
+      const kinds = new Set<Agent["kind"]>();
       await this.tx((tx) =>
         this.inEachTeam(tx, async (teamId) => {
-          const { rows } = await tx.query("SELECT 1 FROM agents a JOIN coordinators c ON c.team_id = a.team_id AND c.agent_id = a.id WHERE a.team_id = $1 AND a.profile_id = $2 AND c.enabled", [teamId, id]);
-          coordinator ||= rows.length > 0;
+          const { rows } = await tx.query<{ kind: Agent["kind"] }>(
+            "SELECT kind FROM agents WHERE team_id = $1 AND profile_id = $2 AND (kind <> 'coordinator' OR EXISTS (SELECT 1 FROM coordinators c WHERE c.team_id = $1 AND c.enabled))",
+            [teamId, id],
+          );
+          for (const { kind } of rows) kinds.add(kind);
         }),
       );
-      return coordinator ? ("coordinator" as const) : ("in-use" as const);
+      return kinds.has("coordinator") ? ("coordinator" as const) : kinds.has("memory") ? ("memory" as const) : ("in-use" as const);
     }
   }
 }

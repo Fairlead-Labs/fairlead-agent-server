@@ -779,10 +779,11 @@ export function createCoordination(deps: CoordinationDependencies) {
   /**
    * The space's agents of the host (ADR 0009, rule 6), oldest first: live
    * agents of the directory's team without an owner that this server does
-   * not run.
+   * not run, the memory's row (ME16) none of them.
    */
   async function hostAgents(teamId: string): Promise<DirectoryAgent[]> {
-    const here = new Set((await agents.forTeam(teamId).listAgents({ coordinator: true })).map((a) => a.id));
+    const team = agents.forTeam(teamId);
+    const here = new Set([...(await team.listAgents({ coordinator: true })), await team.findMemory()].map((a) => a?.id));
     return (await directory.agents(teamId, { ownerUserId: null })).filter((a) => !here.has(a.id));
   }
 

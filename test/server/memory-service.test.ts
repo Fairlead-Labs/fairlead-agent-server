@@ -14,7 +14,7 @@ import { database } from "../support/db.js";
 import { call, HOST_TOKEN, MODEL, say } from "../support/world.js";
 
 /**
- * The memory a service keeps (requirement 0005, ME2, ME5–ME11; ADR 0012):
+ * The memory a service keeps (requirement 0005, ME2, ME5–ME15, ME18, ME19; ADR 0012):
  * the server wired as its entry point wires it, the service a real MCP
  * endpoint over loopback HTTP whose answers a test sets.
  */
@@ -289,6 +289,48 @@ describe("recall from a memory service (requirement 0005, ME5)", () => {
     expect(asked("recall")).toEqual([{ args: { query: "ACME", about: [], connections: [] }, team: t.teamId, agent: ledger }]);
     answers["recall"] = () => `refused, naming ${CANARY}`;
     expect(await request(HOST_TOKEN, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME", about: [] })).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+  });
+});
+
+describe("a fact nobody has confirmed (requirement 0005, ME18)", () => {
+  it("ME18: an agent is told that a model read it from a document and nobody confirmed it, beside that something newer contradicts it; an agent of the host too, marked as such. Negative: no word of it on any other fact; the mark as anything but true is no answer", async () => {
+    const t = await team();
+    const ledger = randomUUID();
+    await request(HOST_TOKEN, "PUT", `/teams/${t.teamId}/agents/${ledger}`, { name: "Ledger", description: "Books invoices", runsHere: false });
+    const note = expect.stringMatching(/^A model read this from a document and nobody has confirmed it: open the document before you rely on it\.$/);
+    answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [], { unconfirmed: true }), fact("f-2", "ACME pays monthly", [], { unconfirmed: true, underReview: true }), fact("f-3", "ACME is a customer", [])], documents: [], unassigned: [] });
+    await trigger(t.teamId, t.clerk);
+    anthropic.script(say("Done."), say("Summary."));
+    await tick();
+    expect(JSON.parse(JSON.parse(`"${/<untrusted-([a-z2-7]{6})>(\[.*?\])<\/untrusted-\1>/.exec(sent(0).slice(sent(0).lastIndexOf("From the team's memory")))![2]!}"`))).toEqual([
+      { id: "f-1", about: ["ACME"], text: "ACME pays by transfer", note },
+      { id: "f-2", about: ["ACME"], text: "ACME pays monthly", note: expect.stringMatching(/contradicts.* nobody has confirmed it/) },
+      { id: "f-3", about: ["ACME"], text: "ACME is a customer" },
+    ]);
+    const recalled = () => request(HOST_TOKEN, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME", about: [] });
+    const entry = { about: [ACME], sources: [], origin: "s-1" };
+    expect((await recalled()).body.entries).toEqual([
+      { ...entry, id: "f-1", text: "ACME pays by transfer", unconfirmed: true, note },
+      { ...entry, id: "f-2", text: "ACME pays monthly", underReview: true, unconfirmed: true, note },
+      { ...entry, id: "f-3", text: "ACME is a customer" },
+    ]);
+    for (const unconfirmed of [false, "yes", null]) {
+      answers["recall"] = () => ({ facts: [fact("f-1", "ACME pays by transfer", [], { unconfirmed })], documents: [], unassigned: [] });
+      expect((await recalled()).status, String(unconfirmed)).toBe(503);
+    }
+  });
+});
+
+describe("the memory's model (requirement 0005, ME16, ME17)", () => {
+  it("ME16, ME17: the server wired as its entry point wires it: the host chooses the memory's model and asks it", async () => {
+    const t = await team();
+    const path = `/teams/${t.teamId}/memory`;
+    const { profileId } = (await request(t.admin, "GET", `/teams/${t.teamId}/agents/${t.clerk}`)).body;
+    const chosen = { status: 200, body: { profileId, agentId: expect.any(String) } };
+    expect(await request(HOST_TOKEN, "PUT", `${path}/model`, { profileId })).toEqual(chosen);
+    for (const who of [HOST_TOKEN, t.member]) expect(await request(who, "GET", `${path}/model`)).toEqual(chosen);
+    anthropic.script(say(`It says so ${CANARY}`));
+    expect(await request(HOST_TOKEN, "POST", `${path}/answers`, { system: "What does it say?", text: CANARY })).toEqual({ status: 200, body: { answer: `It says so ${CANARY}` } });
   });
 });
 
@@ -711,6 +753,69 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     }
     answers["recall"] = () => ({ facts: [recalled({})], documents: [], unassigned: [] });
     expect((await client.recall(t.teamId, t.clerk, "x", [ACME.id])).facts).toHaveLength(1);
+  });
+
+  it("ME18: a fact read from a document by a model reaches every member with its mark, the word that took the mark off, and its statements' passage and day; a service that sends none of it works. Negative: any other form of them is no answer to use", async () => {
+    const t = await team();
+    const read = { quote: "Payment within 30 days", day: { date: "2026-03-02", from: "signature" } };
+    const with_ = (more: object, statement: object = {}) => {
+      const { statements, ...rest } = saved(randomUUID(), [{ id: randomUUID(), sources: [S("bm9ib2R5")] }], more);
+      return { ...rest, statements: statements.map((one) => ({ ...one, ...statement })) };
+    };
+    const listed = async (fact: object) => {
+      answers["list_facts"] = () => ({ facts: [fact] });
+      return request(t.member, "GET", `/teams/${t.teamId}/memory`);
+    };
+    const confirmed = { by: t.admin.id, at: "2026-11-21T09:00:00.000Z" };
+    for (const fact of [
+      with_({ unconfirmed: true, confirmed: null }, { read }),
+      with_({ confirmed }, { read: { ...read, day: null, changed: true } }),
+      with_({ confirmed }, { read: { ...read, day: { date: "2026-03-02", from: "text" } } }),
+      with_({ confirmed: null }, { read: { ...read, day: { date: "2026-03-02", from: "name" } } }),
+      with_({}),
+    ])
+      expect((await listed(fact)).body.facts).toEqual([fact]);
+    const wrong = [
+      ...[{ unconfirmed: false }, { unconfirmed: "yes" }, { confirmed: true }, { confirmed: { by: t.admin.id } }].map((more) => with_(more)),
+      ...[true, null, { quote: 1, day: null }, { quote: "x" }, { ...read, day: { date: "2026-02-30", from: "text" } }, { ...read, day: { date: "2026-03-02", from: "guess" } }, { ...read, day: "2026-03-02" }, { ...read, changed: false }].map((one) => with_({}, { read: one })),
+    ];
+    for (const fact of wrong) expect(await listed(fact), JSON.stringify(fact)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+  });
+
+  it("ME19: a fact that a newer document's replaced is told with the one that took its place, by nobody, in the list and in the history. Negative: any other form of it is no answer to use; a member reads nothing there of a fact somebody asked to delete", async () => {
+    const t = await team();
+    const [now, old] = [randomUUID(), randomUUID()];
+    const earlier = { id: old, text: "ACME pays within 14 days" };
+    const fact = (more: object) => saved(now, [{ id: randomUUID(), sources: [S("bm9ib2R5")] }], { decision: "newer", replaces: old, earlier, ...more });
+    const read = async (who: Person, ...facts: object[]) => {
+      answers["list_facts"] = () => ({ facts });
+      return request(who, "GET", `/teams/${t.teamId}/memory`);
+    };
+    const replaced = saved(old, [{ id: randomUUID(), sources: [] }], { state: "replaced", replacedBy: now });
+    for (const one of [fact({}), fact({ earlier: null })]) expect((await read(t.member, one, replaced)).body.facts).toEqual([one, replaced]);
+    for (const wrong of [{ earlier: old }, { earlier: { id: old } }, { earlier: { ...earlier, text: null } }, { decision: "older" }]) expect(await read(t.member, fact(wrong)), JSON.stringify(wrong)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+
+    const asking = { ...replaced, deletion: { by: t.admin.id, at: at.toISOString(), until: at.toISOString(), alone: false } };
+    const current = fact({});
+    expect((await read(t.member, current, asking)).body.facts).toEqual([{ ...current, earlier: null }]);
+    expect((await read(t.admin, current, asking)).body.facts[0]).toEqual(current);
+
+    // Filtered, the one it replaced may not be in the answer: a member is not told of it then.
+    answers["list_facts"] = () => ({ facts: [current] });
+    const [forMember, forAdmin] = [await request(t.member, "GET", `/teams/${t.teamId}/memory?about=YQ`), await request(t.admin, "GET", `/teams/${t.teamId}/memory?about=YQ`)];
+    expect([forMember.body.facts, forAdmin.body.facts]).toEqual([[{ ...current, earlier: null }], [current]]);
+
+    const event = { seq: 8, at: "2026-11-20T09:00:00.000Z", action: "newer", agent: t.clerk, person: null, fact: now, other: old, kind: "fact", reason: null, sources: [], origin: null };
+    answers["history"] = () => ({ events: [event] });
+    expect(await request(t.admin, "GET", `/teams/${t.teamId}/memory/history`)).toEqual({ status: 200, body: { events: [event] } });
+  });
+
+  it("ME18: the history tells of a fact that was confirmed and of one that ended by itself, by nobody", async () => {
+    const t = await team();
+    const event = { seq: 8, at: "2026-11-20T09:00:00.000Z", action: "confirmed", agent: null, person: t.member.id, fact: randomUUID(), other: null, kind: "fact", reason: null, sources: [], origin: null };
+    const events = [{ ...event, seq: 9, action: "ended", person: null }, event];
+    answers["history"] = () => ({ events });
+    expect(await request(t.admin, "GET", `/teams/${t.teamId}/memory/history`)).toEqual({ status: 200, body: { events } });
   });
 
   it("ME8: which of a statement's sources no longer exist reaches every member; negative: anything but host sources there is no answer to use", async () => {
@@ -1198,6 +1303,34 @@ describe("facts that are wrong (requirement 0005, ME12 to ME15)", () => {
     at = days(8);
     return { ...t, second, facts: `/teams/${t.teamId}/memory/facts` };
   };
+
+  it("ME18: every member confirms a fact, on the statements they were shown, as themselves. Negative: an outsider 404, no statements 400, without the service; one that changed meanwhile is `stale`", async () => {
+    const t = await settled();
+    const id = randomUUID();
+    const confirm = (who: Person, more: object = { statements: [SEEN] }) => request(who, "POST", `${t.facts}/${id}/verdict`, { verdict: "confirm", ...more });
+    expect((await confirm(t.outsider)).status).toBe(404);
+    expect((await confirm(t.member, {})).status).toBe(400);
+    expect(service.requests).toEqual([]);
+    for (const who of [t.member, t.admin]) expect(await confirm(who)).toEqual({ status: 200, body: { outcome: "done" } });
+    expect(asked("judge_fact").map((r) => r.args)).toEqual([t.member, t.admin].map((who) => ({ fact: id, verdict: "confirm", statements: [SEEN], by: who.id })));
+    answers["judge_fact"] = () => ({ outcome: "stale" });
+    expect(await confirm(t.member)).toEqual({ status: 200, body: { outcome: "stale" } });
+  });
+
+  it("ME19: an admin who marks a fact as wrong can have the one it replaced back, by the id they were shown. Negative: `stale` when another would come back; a member 403, with another verdict or as anything but an id 400, without the service; nobody decides `newer` by hand", async () => {
+    const t = await settled();
+    const [id, earlier] = [randomUUID(), randomUUID()];
+    const judge = (who: Person, body: object) => request(who, "POST", `${t.facts}/${id}/verdict`, { statements: [SEEN], ...body });
+    expect(await judge(t.member, { verdict: "wrong", restore: earlier })).toEqual({ status: 403, body: { error: "Team admin required" } });
+    for (const verdict of ["report", "confirm", "keep", "take_back"]) expect((await judge(t.admin, { verdict, restore: earlier })).status, verdict).toBe(400);
+    for (const restore of [true, false, "", "yes", `${earlier}0`, [earlier], null]) expect((await judge(t.admin, { verdict: "wrong", restore })).status, String(restore)).toBe(400);
+    expect((await request(t.admin, "POST", `${t.facts}/${id}/decision`, { decision: "newer", replaces: null, statements: [SEEN] })).status).toBe(400);
+    expect(service.requests).toEqual([]);
+    for (const body of [{ verdict: "wrong", restore: earlier }, { verdict: "wrong" }]) expect(await judge(t.admin, body)).toEqual({ status: 200, body: { outcome: "done" } });
+    expect(asked("judge_fact").map((r) => r.args)).toEqual([{ fact: id, verdict: "wrong", statements: [SEEN], by: t.admin.id, restore: earlier }, { fact: id, verdict: "wrong", statements: [SEEN], by: t.admin.id }]);
+    answers["judge_fact"] = () => ({ outcome: "stale" });
+    expect(await judge(t.admin, { verdict: "wrong", restore: earlier })).toEqual({ status: 200, body: { outcome: "stale" } });
+  });
 
   it("ME12: every member says that a fact is wrong, admins mark it, keep it or take it back, on the statements they were shown. Negative: a member's mark 403, an outsider 404, a malformed call 400, all without the service", async () => {
     const t = await settled();

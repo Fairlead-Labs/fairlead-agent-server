@@ -147,8 +147,15 @@ describe("without a memory service (requirement 0005, ME1)", () => {
       ["DELETE", `/facts/${id}`, undefined],
     ] as const)
       expect((await request(t.admin, method, `/teams/${t.teamId}/memory${path}`, body)).status, `${method} ${path}`).toBe(404);
-    const ledger = randomUUID();
     const host = { token: HOST_TOKEN, id: "" };
+    for (const [who, method, path, body] of [
+      [t.admin, "GET", "/model", undefined],
+      [host, "GET", "/model", undefined],
+      [host, "PUT", "/model", { profileId: null }],
+      [host, "POST", "/answers", { system: "What does it say?", text: "x" }],
+    ] as const)
+      expect((await request(who, method, `/teams/${t.teamId}/memory${path}`, body)).status, `${method} ${path}`).toBe(404);
+    const ledger = randomUUID();
     await request(host, "PUT", `/teams/${t.teamId}/agents/${ledger}`, { name: "Ledger", description: "Books invoices", runsHere: false });
     expect(await request(host, "POST", `/teams/${t.teamId}/outside-agents/${ledger}/recall`, { query: "ACME", about: [] })).toEqual({ status: 404, body: { error: "Not found" } });
   });

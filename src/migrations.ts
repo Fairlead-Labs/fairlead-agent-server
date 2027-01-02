@@ -947,6 +947,17 @@ const NEXT_WORK = [
         ) AS due_at`,
 ];
 
+/**
+ * The model that answers the memory's questions (requirement 0005, ME16): a
+ * row of `agents` of its own kind, at most one per team, and in
+ * `host_agents`, whose grants stay, a column that says which it is.
+ */
+const MEMORY_MODEL = [
+  `ALTER TABLE agents DROP CONSTRAINT agents_kind_check, ADD CONSTRAINT agents_kind_check CHECK (kind IN ('agent', 'coordinator', 'memory'))`,
+  `CREATE UNIQUE INDEX agents_one_memory ON agents (team_id) WHERE kind = 'memory'`,
+  `CREATE OR REPLACE VIEW host_agents AS SELECT id, team_id, kind = 'coordinator' AS coordinator, kind = 'memory' AS memory FROM agents`,
+];
+
 export const MIGRATIONS: readonly Migration[] = [
   { name: "0001-server", statements: SERVER },
   { name: "0002-host-views-active-sessions", statements: HOST },
@@ -975,6 +986,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "0025-memory-notes", statements: NOTES },
   { name: "0026-session-subjects", statements: SUBJECTS },
   { name: "0027-host-next-work", statements: NEXT_WORK },
+  { name: "0028-memory-model", statements: MEMORY_MODEL },
 ];
 
 /** Brings the database to this version's tables: the directory, then the server's own. Answers the names applied now. */

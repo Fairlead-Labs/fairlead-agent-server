@@ -113,8 +113,9 @@ product-specific: no profile, credential, kind or "where it runs".
   validation holds for every product.
 - **Each product keeps only its own, keyed by the id.** This server's
   `agents` row (profile, limits, playbook) exists exactly for the agents
-  it runs and for a space's coordinator, which has a row here too, named
-  `Coordinator`; it references the directory's row of its own team.
+  it runs, for a space's coordinator and for its memory's model, which have
+  a row here too, named `Coordinator` and `Memory`; it references the
+  directory's row of its own team.
   Name, description, owner and removal are read from the directory,
   never copied.
 - **Removal is one mark**, `removed_at`: from that moment the agent is

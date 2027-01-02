@@ -132,8 +132,10 @@ const SUMMARY_INSTRUCTION =
 export const SUMMARY_LEAD_MS = 90_000;
 /** … and only above this conversation size (where a cold resume costs about the same). */
 export const SUMMARY_MIN_TOKENS = 30_000;
-/** The question about a shared note is cut off after this long, well before the note is tried again. */
+/** A question of the memory (about a shared note, or the memory service's own) is cut off after this long, well before the note is tried again. */
 export const NOTE_DEADLINE_MS = 5 * 60_000;
+/** What the memory's model may write for one answer: thinking first, and about 4,000 tokens of answer after it. */
+const MEMORY_OUTPUT_TOKENS = 16_000;
 /** The question whether a statement is known: its answer is a few words, a model that thinks first included, and the run waits for it. */
 const JUDGE_OUTPUT_TOKENS = 2_000;
 const JUDGE_DEADLINE_MS = 60_000;
@@ -195,6 +197,9 @@ const textOf = (parts: readonly AssistantPart[]) =>
     .filter((p): p is Extract<AssistantPart, { type: "text" }> => p.type === "text")
     .map((p) => p.text)
     .join("\n");
+
+/** Why a question of the memory has no answer (requirement 0005, ME17): no usable model, a held team or no credit, nothing usable answered, or a model or this server that failed or was too slow. */
+export type MemoryNoAnswer = "no-model" | "on-hold" | "no-credit" | "no-answer" | "unavailable";
 
 /** Why the agent may not run now: removed, paused, or a personal agent whose owner left the team. */
 export async function agentHold(agent: Agent | undefined, directory: Pick<Directory, "roleOf">): Promise<"removed" | "paused" | "owner-left" | undefined> {
@@ -1574,11 +1579,50 @@ export function createRunner(deps: RunnerDependencies) {
   }
 
   /**
+   * One model call of no run, without tools, charged to the agent (its usage
+   * and credit; a reserve of no run) and no step of any run; cut off after
+   * `NOTE_DEADLINE_MS`. Its reserve is always charged or given back. The
+   * answer, "" when it was refused or cut off (charged all the same); or why
+   * there is none: no `credit` (no call made), the status with which the
+   * provider refused the request itself (a 4xx but 429), an `unread` answer
+   * (none this server knows), a `late` one, or the call `failed`.
+   */
+  async function askOnce(
+    teamId: string,
+    agent: Agent,
+    choice: ModelChoice,
+    { cacheKey, capUserId, userId, ...sent }: { cacheKey: string; capUserId: string | null; userId: string | null; maxOutputTokens: number },
+    system: string,
+    text: string,
+  ): Promise<string | { none: "credit" | "unread" | "late" | "failed" | number }> {
+    const client = clientOf(choice, { teamId, cacheKey });
+    const request: ModelRequest = { system: [system], messages: [{ role: "user", content: [{ type: "text", text }] }], tools: [], ...sent, signal: AbortSignal.timeout(NOTE_DEADLINE_MS) };
+    const calledAt = now();
+    const reserved = await reserveCall(teamId, null, agent, capUserId, choice, request, calledAt);
+    if (!("id" in reserved)) return { none: "credit" };
+    let turn: ModelTurn;
+    try {
+      turn = await client.complete(request);
+    } catch (error) {
+      await release(teamId, reserved);
+      if (error instanceof ModelHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) return { none: error.status };
+      return { none: error instanceof ModelProtocolError ? "unread" : request.signal!.aborted ? "late" : "failed" };
+    }
+    try {
+      const step = await metered(choice, turn.usage, calledAt);
+      await bill(teamId, reserved.id, { agentId: agent.id, capUserId, calledAt }, userId, step);
+    } catch (error) {
+      // Not billed: its reserve is given back, so it does not hold the team's month until the question is asked again.
+      await release(teamId, reserved).catch(() => undefined);
+      throw error;
+    }
+    return turn.stop === "refusal" || turn.stop === "cut_off" ? "" : textOf(turn.parts);
+  }
+
+  /**
    * The model call that asks whether a shared note is known (requirement
-   * 0005, ME10): one call on the session's agent's model, no tools, charged to that agent
-   * (its usage and credit; a reserve of no run) and no step of any run, so
-   * a run still ending keeps its own numbering; its output limit the
-   * runner's, as its runs'; cut off after `NOTE_DEADLINE_MS`. `false` (no call
+   * 0005, ME10): one call (`askOnce`) on the session's agent's model, charged
+   * to that agent, its output limit the runner's, as its runs'. `false` (no call
    * made, tried again uncounted) while the agent is paused or its owner
    * left, and when its model or the credit is not available; undefined
    * (failed, tried again) when the call failed; "" (the same, but paid for)
@@ -1597,46 +1641,46 @@ export function createRunner(deps: RunnerDependencies) {
     const choice = await modelOf(teamId, agent!);
     if (choice === "unavailable") return false;
     if (typeof choice !== "object") return null;
-    const client = clientOf(choice, { teamId, cacheKey: `memory-${sessionId}` });
-    const request: ModelRequest = {
-      system: [system],
-      messages: [{ role: "user", content: [{ type: "text", text }] }],
-      tools: [],
-      maxOutputTokens,
-      signal: AbortSignal.timeout(NOTE_DEADLINE_MS),
-    };
-    const calledAt = now();
-    const capUserId = capUserOf(agent!, session);
-    const reserved = await reserveCall(teamId, null, agent!, capUserId, choice, request, calledAt);
-    if (!("id" in reserved)) return false;
-    let turn: ModelTurn;
+    const answer = await askOnce(teamId, agent!, choice, { cacheKey: `memory-${sessionId}`, capUserId: capUserOf(agent!, session), userId: session.startedByUserId, maxOutputTokens }, system, text);
+    if (typeof answer === "string") return answer;
+    if (answer.none === "credit") return false;
+    if (answer.none === "failed") return undefined;
+    if (typeof answer.none !== "number") return "";
+    log(`fairlead-agent-server: the question about a shared note of session ${sessionId} was refused by the model provider (${answer.none})`);
+    return null;
+  }
+
+  /**
+   * A question of the memory service's, asked by the host (requirement 0005,
+   * ME17): one call (`askOnce`) on the memory's model, charged to the
+   * memory's row and no user. The answer, or why there is none: a 401, 402, 403
+   * or 404 of the provider's is the profile's fault (its key, account or model), not
+   * the question's, and a fault here (the key service, the database) passes.
+   */
+  async function answerMemory(teamId: string, system: string, text: string): Promise<{ answer: string } | { none: MemoryNoAnswer }> {
     try {
-      turn = await client.complete(request);
+      const memory = await deps.agents.forTeam(teamId).findMemory();
+      const choice = memory && (await modelOf(teamId, memory));
+      if (typeof choice !== "object") return { none: "no-model" };
+      if ((await deps.store.forTeam(teamId).held()) !== null) return { none: "on-hold" };
+      const answer = await askOnce(teamId, memory!, choice, { cacheKey: `memory-${teamId}`, capUserId: null, userId: null, maxOutputTokens: MEMORY_OUTPUT_TOKENS }, system, text);
+      if (typeof answer === "string") return answer.trim() ? { answer } : { none: "no-answer" };
+      if (answer.none === "credit") return { none: "no-credit" };
+      if (answer.none === "late" || answer.none === "failed") return { none: "unavailable" };
+      if (answer.none === "unread") return { none: "no-answer" };
+      log(`fairlead-agent-server: a question of the memory of team ${teamId} was refused by the model provider (${answer.none})`);
+      return { none: [401, 402, 403, 404].includes(answer.none) ? "no-model" : "no-answer" };
     } catch (error) {
-      await release(teamId, reserved);
-      if (error instanceof ModelHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
-        log(`fairlead-agent-server: the question about a shared note of session ${sessionId} was refused by the model provider (${error.status})`);
-        return null;
-      }
-      return error instanceof ModelProtocolError || request.signal!.aborted ? "" : undefined;
+      log(`fairlead-agent-server: a question of the memory of team ${teamId} failed here (${error instanceof Error ? error.name : "Error"}); to be asked again`);
+      return { none: "unavailable" };
     }
-    try {
-      const step = await metered(choice, turn.usage, calledAt);
-      await bill(teamId, reserved.id, { agentId: agent!.id, capUserId, calledAt }, session.startedByUserId, step);
-    } catch (error) {
-      // Not billed: its reserve is given back, so it does not hold the team's month until the note is tried again.
-      await release(teamId, reserved).catch(() => undefined);
-      throw error;
-    }
-    // A refused or cut-off answer is none: charged, and tried again.
-    if (turn.stop === "refusal" || turn.stop === "cut_off") return "";
-    return textOf(turn.parts);
   }
 
   return {
     work,
     summarize,
     noteCall,
+    answerMemory,
     /** From now on no run takes another step (RN21). */
     drain() {
       draining = true;

@@ -276,9 +276,11 @@ export interface UsageRow {
   costMicros: number;
   /** The space's coordinator's (requirement 0005, LP3). */
   coordinator: boolean;
+  /** Its memory's model's (requirement 0005, ME17). */
+  memory: boolean;
 }
 /** An instance model's share of a day's usage (requirement 0006). */
-export interface InstanceUsageRow extends Pick<UsageRow, "day" | "agentId" | "userId" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros" | "coordinator"> {
+export interface InstanceUsageRow extends Pick<UsageRow, "day" | "agentId" | "userId" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros" | "coordinator" | "memory"> {
   instanceModelId: string;
 }
 export type UsageDelta = Partial<Pick<UsageRow, "sessions" | "runs" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cacheWriteTokens" | "costMicros">>;
@@ -465,8 +467,8 @@ export function newRun(fields: Pick<Run, "id" | "teamId" | "sessionId" | "agentI
 }
 
 type Row = Record<string, unknown>;
-/** A usage row's agent is the space's coordinator (requirement 0005, LP3). */
-const COORDINATOR_ROW = "EXISTS (SELECT 1 FROM agents a WHERE a.team_id = u.team_id AND a.id = u.agent_id AND a.kind = 'coordinator') AS coordinator";
+/** A usage row's agent is the space's coordinator (requirement 0005, LP3) or its memory's model (ME17). */
+const KIND_OF_ROW = ["coordinator", "memory"].map((kind) => `EXISTS (SELECT 1 FROM agents a WHERE a.team_id = u.team_id AND a.id = u.agent_id AND a.kind = '${kind}') AS ${kind}`).join(", ");
 const tokensOf = (row: Row) => ({
   inputTokens: Number(row["input_tokens"]),
   outputTokens: Number(row["output_tokens"]),
@@ -1172,21 +1174,21 @@ class PostgresTeamRunStore implements TeamRunStore {
   async listUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        `SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${COORDINATOR_ROW} FROM usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id`,
+        `SELECT day, agent_id, user_id, sessions, runs, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${KIND_OF_ROW} FROM usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id`,
         [this.teamId, from, to],
       ),
     );
-    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, sessions: Number(row["sessions"]), runs: Number(row["runs"]), coordinator: row["coordinator"] as boolean }));
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, sessions: Number(row["sessions"]), runs: Number(row["runs"]), coordinator: row["coordinator"] as boolean, memory: row["memory"] as boolean }));
   }
 
   async listInstanceUsage(from: string, to: string) {
     const { rows } = await this.tx((tx) =>
       tx.query<Row>(
-        `SELECT day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${COORDINATOR_ROW} FROM instance_usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id`,
+        `SELECT day, agent_id, user_id, instance_model_id, input_tokens, output_tokens, cached_read_tokens, cache_write_tokens, cost_micros, ${KIND_OF_ROW} FROM instance_usage u WHERE team_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, agent_id, user_id, instance_model_id`,
         [this.teamId, from, to],
       ),
     );
-    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string, coordinator: row["coordinator"] as boolean }));
+    return rows.map((row) => ({ ...tokensOf(row), day: day(row["day"])!, agentId: row["agent_id"] as string, userId: row["user_id"] as string, instanceModelId: row["instance_model_id"] as string, coordinator: row["coordinator"] as boolean, memory: row["memory"] as boolean }));
   }
 
   async purgeTranscripts(before: Date, { at = new Date() }: { at?: Date } = {}) {

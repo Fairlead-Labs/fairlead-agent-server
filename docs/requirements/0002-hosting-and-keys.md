@@ -91,8 +91,8 @@ scheduler in the same process.
   `agent_server.host_runs` instead: `id`, `team_id`, `agent_id`, `state`,
   `slice_ends_at`, `step_id` (the run's latest step), `session_id`, `session_origin` (an identifier, never content), no content; and the
   agents this server runs in `agent_server.host_agents`: `id`, `team_id`,
-  `coordinator` (true for a space's coordinator, which a host shows
-  nowhere) ([ADR 0006](../adr/0006-the-host.md) §5, [ADR 0009](../adr/0009-agents-in-the-directory.md)).
+  `coordinator` and `memory` (true for a space's coordinator and for its
+  memory's model, which a host shows nowhere) ([ADR 0006](../adr/0006-the-host.md) §5, [ADR 0009](../adr/0009-agents-in-the-directory.md)).
   An agent's name, owner and removal are in `directory.agents`
   ([requirement 0003](0003-directory.md), *Agents*). A team's credit and
   holds are in `agent_server.host_credit`: `team_id`, `monthly_micros`,
@@ -121,7 +121,8 @@ scheduler in the same process.
   and its own hold of a team ([requirement 0004](0004-agents-sessions-connections.md),
   *A team's hold*), names every agent of a team ([requirement 0004](0004-agents-sessions-connections.md),
   *Agents a host names*), speaks for its own agents ([requirement 0005](0005-coordinators-and-memory.md),
-  *Agents of the host*) and, while it manages the coordinator, writes a
+  *Agents of the host*), chooses and asks the model of a space's memory
+  (requirement 0005, *The memory*) and, while it manages the coordinator, writes a
   space's coordinator setting ([requirement 0005](0005-coordinators-and-memory.md));
   it may do nothing else through the API, and never acts as a person.
 - **The host webhook.** Where one is configured (`HOST_WEBHOOK_URL`), the
@@ -192,7 +193,7 @@ do.
 | HK11 | The database is migrated at the start, each migration once and recorded; the server starts with no host at all. Negative: a migration changed after it was applied, an unknown one or a failing one stops it and changes nothing; a database that cannot be reached stops the start, its URL never echoed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK12 | The server's tables and ledger are in the schema `agent_server`, the directory's in `directory`, each connection finding the server's own. Negative: another product's tables in `public`, `agents` and `schema_migrations` among them, are neither read nor changed | `test/migrations.test.ts`, `test/server/startup-config.test.ts` |
 | HK13 | `CORS_ORIGINS`' origins get their preflights answered and their calls' `Access-Control-Allow-Origin`, on the agents' API and the directory's. Negative: another origin, or any while none is configured, gets no CORS header; a value that is not https (http only on loopback), has a path, a query or an empty entry, or is not a URL stops the start, never echoed | `test/server/api.test.ts`, `test/server/startup-config.test.ts` |
-| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator, for every agent this server runs and each coordinator; `host_credit` team, monthly budget, threshold, largest grant, prepaid balance and the two holds (its rows: requirement 0006, CR12); read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
+| HK14 | The host views list exactly their columns: `host_runs` id, team, agent, state, slice end, latest step, session, the session's origin; `host_agents` id, team and whether it is the space's coordinator or its memory's model, for every agent this server runs and each of these; `host_credit` team, monthly budget, threshold, largest grant, prepaid balance and the two holds (its rows: requirement 0006, CR12); read across teams. Negative: no content column; a role granted only the views reads no table of the schema | `test/migrations.test.ts` |
 | HK15 | The package export `./server` boots the server from options (health, CORS, sign-in, agents, the host's trigger worked to its end), reading no environment | `test/server/server-export.test.ts` |
 | HK16 | A lost database connection does not end the server. Negative: an idle one is one line naming at most the error's code, never its text; one lost inside a transaction fails that call alone; the next call gets a new connection | `test/server/startup-config.test.ts` |
 | HK17 | `host_next_work` is one row, `due_at`: a working run's slice start until it stops, a queued run's turn, a long waiting conversation's summary, a parked hand-over's end, six hours after the last hourly pass (now without one), the earliest across teams; the scheduler records each hourly pass. Negative: a run waiting on a person or on credit, a queued run of a held team or of an agent paused, removed or without its owner, and a hand-over not parked are not due; a role granted only the view reads no table | `test/next-work.test.ts`, `test/migrations.test.ts`, `test/server/server-export.test.ts` |
