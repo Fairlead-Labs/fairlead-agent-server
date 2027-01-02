@@ -1435,8 +1435,8 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     const [facts, documents] = await Promise.all([deps.memoryService.facts(teamOf(c), about), about ? undefined : deps.memoryService.documents(teamOf(c))]);
     const settled = role === "admin" ? await settledFrom(c) : undefined;
     const from = settled && later(settled.get(me(c)));
-    // What somebody asked to delete, a password say, is no other member's to read on (ME14); an admin reads from when they can approve it.
-    const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null);
+    // What somebody asked to delete, a password say, is no other member's to read on (ME14), nor beside the fact that took its place (ME19); an admin reads from when they can approve it.
+    const seen = settled ? facts.map((fact) => (fact.deletion ? { ...fact, deletion: { ...fact.deletion, from: approvableFrom(settled, fact.deletion.by, me(c)) } } : fact)) : facts.filter((fact) => fact.deletion === null).map((fact, _, kept) => (fact.earlier && !kept.some((one) => one.id === fact.earlier!.id) ? { ...fact, earlier: null } : fact));
     return c.json({ service: true, facts: seen, ...(documents ? { documents } : {}), mayDecide: role === "admin", mayDelete: (await ownFacts(c, seen)).filter((fact) => mayForget(role, fact)).map((fact) => fact.id), ...(from ? { approvesFrom: from } : {}) });
   });
 
@@ -1502,18 +1502,18 @@ export function createApiApp(deps: ApiDependencies): Hono<Env> {
     return c.json(answer);
   });
 
-  // ME12, ME13, ME18: a member's word reports it or confirms one nobody has, an admin's marks it, keeps it or takes it back.
+  // ME12, ME13, ME18, ME19: a member's word reports it or confirms one nobody has, an admin's marks it (and has back the one it replaced), keeps it or takes it back.
   app.post("/teams/:teamId/memory/facts/:factId/verdict", async (c) => {
     const role = await roleIn(c);
     if (!deps.memoryService || !role) return notFound(c, "Team not found");
     const fact = c.req.param("factId");
     if (!UUID.test(fact)) return notFound(c, "Fact not found");
     const given = await body(c);
-    const { verdict } = given;
-    check(only(given, ["verdict", "statements"]) && VERDICTS.includes(verdict as MemoryVerdict));
+    const { verdict, restore } = given;
+    check(only(given, ["verdict", "statements", "restore"]) && VERDICTS.includes(verdict as MemoryVerdict) && (restore === undefined || (typeof restore === "string" && UUID.test(restore) && verdict === "wrong")));
     const statements = shownOf(given["statements"]);
     if (role !== "admin" && verdict !== "report" && verdict !== "confirm") return forbidden(c, "Team admin required");
-    const { counted, ...answer } = await deps.memoryService.judge(teamOf(c), { fact, verdict: verdict as MemoryVerdict, statements, by: me(c) });
+    const { counted, ...answer } = await deps.memoryService.judge(teamOf(c), { fact, verdict: verdict as MemoryVerdict, statements, by: me(c), ...(restore ? { restore: restore as string } : {}) });
     tellOfMany(c, counted);
     return c.json(answer);
   });

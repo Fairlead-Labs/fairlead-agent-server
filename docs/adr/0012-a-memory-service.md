@@ -111,7 +111,10 @@ an agent that could never have read where it came from.
     model keys are. It is charged to a row of its own, which is no agent.
     What a model read and nobody has confirmed is shown as such to people
     and agents alike, and every member may confirm it: whoever reads the
-    passage can tell, and taking a fact out stays an admin's.
+    passage can tell, and taking a fact out stays an admin's. Of two such
+    facts the service lets the newer document's replace the other without
+    a person (rule 4 is for every other contradiction): nobody vouched for
+    either, and an admin has the replaced one back with one decision.
 
 ## Rejected
 

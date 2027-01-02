@@ -97,7 +97,10 @@ export interface MemoryFact {
   reason: HeldReason | null;
   replaces: string | null;
   replacedBy: string | null;
-  decision: MemoryDecision | null;
+  /** The fact whose place it took, null when the service has none to show. */
+  earlier?: { id: string; text: string } | null;
+  /** `newer`: no person's, a newer document's (`decidedBy` null). */
+  decision: MemoryDecision | "newer" | null;
   decidedBy: string | null;
   wrongBy: string | null;
   /** A model read it from a document and nobody has confirmed it. */
@@ -196,7 +199,7 @@ const FACTS = shape({
   facts: each(
     shape({
       id: text, kind: oneOf(FACT_KINDS), state: oneOf(STATES), until: orNull(text), reason: orNull(oneOf(REASONS)), replaces: orNull(text), replacedBy: orNull(text),
-      decision: orNull(oneOf(DECISIONS)), decidedBy: orNull(text), wrongBy: orNull(text), unconfirmed: absentOr(isTrue), confirmed: absentOr(orNull(shape({ by: text, at: text }))), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
+      earlier: absentOr(orNull(shape({ id: text, text }))), decision: orNull(oneOf([...DECISIONS, "newer"])), decidedBy: orNull(text), wrongBy: orNull(text), unconfirmed: absentOr(isTrue), confirmed: absentOr(orNull(shape({ by: text, at: text }))), reported: orNull(shape({ by: text, at: text })), deletion: orNull(shape({ by: text, at: text, until: text, alone: flag })),
       createdAt: text, endedAt: orNull(text), statements: each((value) => shape(listed)(value) || unassigned(value)),
     }),
   ),
@@ -272,8 +275,8 @@ export function createMemoryService({ url, token, connections, timeoutMs = 30_00
     /** A person's decision on a held fact, on the statements and the old fact they were shown; `stale` when it is not held like that any more. A replaced fact counts as taken out, as in `judge`. */
     decide: (teamId: string, decision: { fact: string; decision: MemoryDecision; replaces: string | null; statements: string[]; by: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("decide", decision, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
-    /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. */
-    judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string }) =>
+    /** A person's word on a fact, on the statements they were shown. `waits`: beyond what one person takes out in 24 hours, for another admin; `counted`: how many that makes with this one. `restore`, with `wrong`: the fact it replaced, as they were shown it, counts again; `stale` when that would be another by now. */
+    judge: (teamId: string, what: { fact: string; verdict: MemoryVerdict; statements: string[]; by: string; restore?: string }) =>
       call<{ outcome: "done" | "waits" | "stale"; counted?: number }>("judge_fact", what, shape({ outcome: oneOf(["done", "waits", "stale"]), counted: absentOr(number) }), teamId),
     /** An admin's word that the fact is about `to` where it was filed under `from`, every id that means that one, on the statements they were shown; `stale` too when its statements would then be about different subjects. */
     reassign: (teamId: string, what: { fact: string; statements: string[]; from: string[]; to: SubjectRef; by: string }) => call<{ outcome: "done" | "stale" }>("reassign_fact", what, shape({ outcome: oneOf(["done", "stale"]) }), teamId),
