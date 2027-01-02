@@ -53,7 +53,9 @@
   asked with `?include=coordinator`, and every other agent route answers
   404 for it, as every session and run route does for its sessions and
   runs, which the sessions list leaves out. Every agent in the list carries
-  its `kind`.
+  its `kind`. What the model of a space's memory is charged to is a row of
+  the kind `memory` and no agent: in no list, asked or not, and 404 on
+  every agent route.
 - **Its owner leaving the team** disables it at once: it starts no run, and
   a working run is stopped at its next save. It stays in the team, and
   works again if its owner is invited back. Whether it is disabled is read
@@ -106,10 +108,11 @@
   are no profiles of a team or a member. A team only ever finds its own
   organization's profiles, so no agent uses another organization's
   (400 `Unknown profile`); one profile is deleted only while no agent of
-  any of its teams names it. A profile goes with its organization.
+  any of its teams and no team's memory names it. A profile goes with its
+  organization.
   A team moved to another organization leaves the old one's profiles with
   the move: its agents have none until one of the new organization's is
-  chosen, and its coordinator is switched off.
+  chosen, its memory no model, and its coordinator is switched off.
   (A vendor's app subscription is
   not API access; a profile needs an API address and key, or a cloud
   account of the space.) A profile may instead name one of the
@@ -158,7 +161,8 @@ host's agent caller may.
 - Refused: an id that is not a UUID or a malformed body `400 Invalid
   request`; an owner who is not a member of the team `400 Owner not a
   member`; another team's agent `409 Id taken`; the space's coordinator
-  `409 Agent is the coordinator` (on `DELETE` too); a removed agent `409
+  `409 Agent is the coordinator` and the row of its memory's model `409
+  Agent is the memory` (on `DELETE` too); a removed agent `409
   Agent removed` (a removal is final); a team the directory does not have
   `404`; without the host's credential `401`. A `DELETE` without it is a
   person's (*Spaces and agents*: a team admin, or a personal agent's

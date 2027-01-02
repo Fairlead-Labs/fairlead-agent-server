@@ -50,23 +50,23 @@ describe("migrations (requirement 0002)", () => {
     const columns = async (view: string) =>
       (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [SERVER_SCHEMA, view])).rows.map((r) => r.column_name);
     expect(await columns("host_runs")).toEqual(["id", "team_id", "agent_id", "state", "slice_ends_at", "step_id", "session_id", "session_origin"]);
-    expect(await columns("host_agents")).toEqual(["id", "team_id", "coordinator"]);
+    expect(await columns("host_agents")).toEqual(["id", "team_id", "coordinator", "memory"]);
     expect(await columns("host_credit")).toEqual(["team_id", "monthly_micros", "low_micros", "grant_max_micros", "prepaid_micros", "host_held", "manual_held"]);
 
     expect(await columns("host_next_work")).toEqual(["due_at"]);
 
-    const [teamA, teamB, agentA, agentB, coordinatorB, owner, session, run, idle, firstStep, lastStep] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const [teamA, teamB, agentA, agentB, coordinatorB, memoryB, owner, session, run, idle, firstStep, lastStep] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const limits = JSON.stringify({ steps: 30, inputTokens: null, runsPerTrigger: 10 });
     await db.query("INSERT INTO directory.users (id, issuer, subject, created_at) VALUES ($1, 'i', 's', now())", [owner]);
     await db.query("INSERT INTO directory.teams (id, name, created_at) VALUES ($1, 'A', now()), ($2, 'B', now())", [teamA, teamB]);
     await db.query(
       `INSERT INTO directory.agents (id, team_id, name, owner_user_id, created_at, updated_at, removed_at) VALUES
-         ($1, $3, 'Clerk', NULL, now(), now(), NULL), ($2, $4, 'Helper', $5, now(), now(), '2026-11-22T10:00:00Z'), ($6, $4, 'Coordinator', NULL, now(), now(), NULL)`,
-      [agentA, agentB, teamA, teamB, owner, coordinatorB],
+         ($1, $3, 'Clerk', NULL, now(), now(), NULL), ($2, $4, 'Helper', $5, now(), now(), '2026-11-22T10:00:00Z'), ($6, $4, 'Coordinator', NULL, now(), now(), NULL), ($7, $4, 'Memory', NULL, now(), now(), NULL)`,
+      [agentA, agentB, teamA, teamB, owner, coordinatorB, memoryB],
     );
     await db.query(
-      `INSERT INTO ${SERVER_SCHEMA}.agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $3, 'agent', $5, now(), now(), 1), ($2, $4, 'agent', $5, now(), now(), 1), ($6, $4, 'coordinator', $5, now(), now(), 1)`,
-      [agentA, agentB, teamA, teamB, limits, coordinatorB],
+      `INSERT INTO ${SERVER_SCHEMA}.agents (id, team_id, kind, limits, created_at, updated_at, version) VALUES ($1, $3, 'agent', $5, now(), now(), 1), ($2, $4, 'agent', $5, now(), now(), 1), ($6, $4, 'coordinator', $5, now(), now(), 1), ($7, $4, 'memory', $5, now(), now(), 1)`,
+      [agentA, agentB, teamA, teamB, limits, coordinatorB, memoryB],
     );
     await db.query(`INSERT INTO ${SERVER_SCHEMA}.sessions (id, team_id, agent_id, state, created_at, updated_at, last_activity_at, version, origin) VALUES ($1, $2, $3, 'open', now(), now(), now(), 1, $4)`, [session, teamA, agentA, "task:p1:t1"]);
     await db.query(
@@ -85,12 +85,13 @@ describe("migrations (requirement 0002)", () => {
       { id: run, team_id: teamA, agent_id: agentA, state: "working", slice_ends_at: new Date("2026-11-23T09:15:00Z"), step_id: lastStep, session_id: session, session_origin: "task:p1:t1" },
       { id: idle, team_id: teamA, agent_id: agentA, state: "completed", slice_ends_at: null, step_id: null, session_id: session, session_origin: "task:p1:t1" },
     ]);
-    // Where an agent runs and which is a space's coordinator; whose it is and its removal are the directory's.
+    // Where an agent runs and which is a space's coordinator or its memory's model; whose it is and its removal are the directory's.
     expect((await db.query(`SELECT * FROM ${SERVER_SCHEMA}.host_agents`)).rows).toEqual(
       expect.arrayContaining([
-        { id: agentA, team_id: teamA, coordinator: false },
-        { id: agentB, team_id: teamB, coordinator: false },
-        { id: coordinatorB, team_id: teamB, coordinator: true },
+        { id: agentA, team_id: teamA, coordinator: false, memory: false },
+        { id: agentB, team_id: teamB, coordinator: false, memory: false },
+        { id: coordinatorB, team_id: teamB, coordinator: true, memory: false },
+        { id: memoryB, team_id: teamB, coordinator: false, memory: true },
       ]),
     );
     // Negative: no table of the schema, the ledger included, is readable through the views' grant.
@@ -333,7 +334,7 @@ describe("migrations (requirement 0002)", () => {
     await expect(db.query("INSERT INTO directory.agents (id, team_id, name, description, created_at, updated_at) VALUES ($1, $2, 'Long', $3, now(), now())", [randomUUID(), team, "x".repeat(1001)])).rejects.toMatchObject({ code: "23514" });
 
     await db.exec("SET ROLE host");
-    expect((await db.query(`SELECT * FROM ${s}.host_agents WHERE id = $1`, [coordinator])).rows, "the grant kept").toEqual([{ id: coordinator, team_id: team, coordinator: true }]);
+    expect((await db.query(`SELECT * FROM ${s}.host_agents WHERE id = $1`, [coordinator])).rows, "the grant kept").toEqual([{ id: coordinator, team_id: team, coordinator: true, memory: false }]);
     await expect(db.query("SELECT 1 FROM directory.agents"), "the directory's grants are the installation's").rejects.toThrow(/permission denied/);
     await db.close();
   });

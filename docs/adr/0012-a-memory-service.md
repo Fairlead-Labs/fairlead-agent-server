@@ -103,6 +103,15 @@ an agent that could never have read where it came from.
     needs to know nothing of it. The host hears of
     many facts taken out, and of a request, as ids and numbers, and tells
     the people it concerns.
+11. **The host puts the service's other questions to a model of the
+    space**, as when a fact is read from a document: no agent's work asks
+    them, so there is no run to bill and no agent's model to ask. The host
+    chooses one of the organization's profiles for them and asks it here,
+    one call without tools, where the space's credit, its holds and its
+    model keys are. It is charged to a row of its own, which is no agent.
+    What a model read and nobody has confirmed is shown as such to people
+    and agents alike, and every member may confirm it: whoever reads the
+    passage can tell, and taking a fact out stays an admin's.
 
 ## Rejected
 

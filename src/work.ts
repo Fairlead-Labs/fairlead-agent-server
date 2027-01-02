@@ -210,8 +210,8 @@ export function createWork({
       if (input.actorUserId !== undefined) await inTeamOrAbove(input.teamId, [input.actorUserId]);
       const agent = await agents.forTeam(input.teamId).findAgent(input.agentId);
       if ((await agentHold(agent, directory)) === "removed") throw new WorkError("not-found");
-      // The coordinator takes work only from the coordination (requirement 0005): no person or host gives it any.
-      if (agent!.kind === "coordinator" && input.sender !== "coordinator") throw new WorkError("not-found");
+      // The coordinator takes work only from the coordination (requirement 0005): no person or host gives it any. The memory's row takes none (ME16).
+      if (agent!.kind === "memory" || (agent!.kind === "coordinator" && input.sender !== "coordinator")) throw new WorkError("not-found");
       const runs = store.forTeam(input.teamId);
       if (input.ownerUserIds) {
         if (input.ownerUserIds.length > 50) throw new WorkError("invalid");

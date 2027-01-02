@@ -28,6 +28,8 @@ export const CHANGING_ROUTES: Readonly<Record<string, Entry>> = {
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/take": null,
   "POST /teams/:teamId/outside-agents/:agentId/hand-overs/:handOverId/decline": null,
   "POST /teams/:teamId/outside-agents/:agentId/recall": null,
+  "PUT /teams/:teamId/memory/model": null,
+  "POST /teams/:teamId/memory/answers": null,
 
   // agents: making an agent, its name and description, removing it; its other settings and its pause stay people's.
   "PUT /teams/:teamId/agents/:agentId": "agents",

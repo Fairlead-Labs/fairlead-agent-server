@@ -135,7 +135,7 @@ export function createServer(options: ServerOptions): AgentServer {
   // After the health check: the host's triggers and the OAuth callback, then a signed-in user's calls (requirements 0003, 0004).
   app.route(
     "/",
-    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, ...(memoryService && notes ? { memoryService, notes } : {}), ...(subjects ? { subjects } : {}), sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
+    createApiApp({ directory, verify, store, agents, connections, sealer, work, coordination, ...(memoryService && notes ? { memoryService, notes, answerMemory: runner.answerMemory } : {}), ...(subjects ? { subjects } : {}), sessionSettings: new PostgresSessionSettingsStore(db), senders: options.senders ?? noSenders, ...(options.agentCallers ? { agentCallers: options.agentCallers } : {}),
       instance: { models: instanceModels, credit, keyNames: [...instanceKeys.keys()], identity: options.instanceIdentity !== undefined },
       ...(options.accountDeletionCallers ? { accountDeletion: { callers: options.accountDeletionCallers, deleteUser: createAccountDeletion({ db, directory, work, now }) } } : {}),
       managed, notifier, publicUrl: options.publicUrl, now, ...(options.corsOrigins ? { corsOrigins: options.corsOrigins } : {}) }),
