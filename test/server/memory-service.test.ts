@@ -782,6 +782,23 @@ describe("people and a memory service (requirement 0005, ME8)", () => {
     for (const fact of wrong) expect(await listed(fact), JSON.stringify(fact)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
   });
 
+  it("ME20: of a fact read from a mail every member learns who wrote it, by id, or that no subject did, and the mail's day. Negative: any other form of it is no answer to use", async () => {
+    const t = await team();
+    const read = { quote: "Payment within 30 days", day: { date: "2026-03-02", from: "mail" } };
+    const listed = async (by: unknown) => {
+      const { statements, ...rest } = saved(randomUUID(), [{ id: randomUUID(), sources: [S("bm9ib2R5")] }]);
+      const fact = { ...rest, statements: statements.map((one) => ({ ...one, read: { ...read, by } })) };
+      answers["list_facts"] = () => ({ facts: [fact] });
+      return { fact, answer: await request(t.member, "GET", `/teams/${t.teamId}/memory`) };
+    };
+    for (const by of [{ kind: ACME.kind, id: ACME.id }, null]) {
+      const { fact, answer } = await listed(by);
+      expect(answer.body.facts).toEqual([fact]);
+    }
+    for (const by of [ACME.id, {}, { id: ACME.id }, { kind: ACME.kind, id: "" }, { kind: ACME.kind, id: ACME.id, name: "ACME" }])
+      expect((await listed(by)).answer, JSON.stringify(by)).toEqual({ status: 503, body: { error: "Memory unavailable" } });
+  });
+
   it("ME19: a fact that a newer document's replaced is told with the one that took its place, by nobody, in the list and in the history. Negative: any other form of it is no answer to use; a member reads nothing there of a fact somebody asked to delete", async () => {
     const t = await team();
     const [now, old] = [randomUUID(), randomUUID()];

@@ -3,7 +3,7 @@ import { createMcpClient, MCP_REVISION, McpAuthError, McpError, type CallOutcome
 import type { FunctionTool, JsonObject } from "./model/index.js";
 import { envelope } from "./prompt.js";
 import { heldConnections, hostSourcesOf, RECALL, REMEMBER, type HostSource, type Source } from "./sources.js";
-import { nameFrom, NAMES_MAX, SUBJECT_NAME_MAX, subjectOf, wordsAmong, type NamedSubject, type Subject, type SubjectRef } from "./subjects.js";
+import { nameFrom, NAMES_MAX, SUBJECT_NAME_MAX, subjectOf, subjectRefOf, wordsAmong, type NamedSubject, type Subject, type SubjectRef } from "./subjects.js";
 
 /**
  * The spaces' memory, kept by a memory service (requirement 0005,
@@ -24,8 +24,8 @@ export type MemoryDecision = (typeof DECISIONS)[number];
 export const VERDICTS = ["report", "confirm", "wrong", "keep", "take_back"] as const;
 export type MemoryVerdict = (typeof VERDICTS)[number];
 const STATES = ["current", "held", "replaced", "rejected", "wrong"] as const;
-/** What says of which day a passage is. */
-const DAY_FROM = ["signature", "text", "name"] as const;
+/** What says of which day a passage is; `mail`: the day the mail was sent. */
+const DAY_FROM = ["signature", "text", "name", "mail"] as const;
 /** Why a fact waits for a person; `decided`: a person replaced or rejected it before. */
 const REASONS = ["replaces", "injection", "payment", "access", "deleted", "decided"] as const;
 type HeldReason = (typeof REASONS)[number];
@@ -83,8 +83,8 @@ export interface MemoryStatement {
   sources: Source[];
   /** Those of them that no longer exist: no agent finds the statement. */
   gone?: HostSource[];
-  /** One a model read from a document: the passage it stands in, and the day that is of; `changed`: the document no longer says it like that. */
-  read?: { quote: string; day: { date: string; from: (typeof DAY_FROM)[number] } | null; changed?: true };
+  /** One a model read from a document: the passage it stands in, and the day that is of; `changed`: the document no longer says it like that. `by`: who wrote it, null for no subject. */
+  read?: { quote: string; day: { date: string; from: (typeof DAY_FROM)[number] } | null; changed?: true; by?: SubjectRef | null };
   origin: string;
   agent: string;
   learnedAt: string;
@@ -184,7 +184,7 @@ const word: Check = (value) => typeof value === "string" && /^[a-z_]{1,40}$/.tes
 
 const isTrue: Check = (value) => value === true;
 const statement = { text, about: each(subject), unassigned: absentOr(() => false), sources: each(source), origin: text, learnedAt: text };
-const read = shape({ quote: text, day: orNull(shape({ date: (value) => isDay(value), from: oneOf(DAY_FROM) })), changed: absentOr(isTrue) });
+const read = shape({ quote: text, day: orNull(shape({ date: (value) => isDay(value), from: oneOf(DAY_FROM) })), changed: absentOr(isTrue), by: absentOr(orNull((value) => subjectRefOf(value) !== undefined)) });
 const listed = { ...statement, gone: absentOr(each(hostSource)), read: absentOr(read), id: text, agent: text };
 /** One saved before its subjects had ids: marked, with names and nothing else. Only the list for people has it. */
 const unassigned = shape({ ...listed, unassigned: isTrue, about: each((value) => shape({ name: text })(value) && Object.keys(value as object).length === 1) });
